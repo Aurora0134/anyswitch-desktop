@@ -1,0 +1,43 @@
+{
+  "name": "anyswitch",
+  "version": "0.7.5",
+  "description": "Local AI credential relay for Windows: funnels OpenAI-compatible upstreams into a loopback relay with DPAPI-sealed API keys",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.15.0 <23 || >=23.8.0"
+  },
+  "os": [
+    "win32"
+  ],
+  "keywords": [
+    "relay",
+    "api-credentials",
+    "llm",
+    "openai-compatible",
+    "anthropic",
+    "dpapi",
+    "windows",
+    "localhost"
+  ],
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "build:desktop": "node tools/build-desktop.mjs",
+    "stage:desktop": "node tools/build-desktop.mjs --stage-only"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-unicode11": "^0.9.0",
+    "@xterm/addon-webgl": "0.18.0",
+    "@xterm/xterm": "^5.5.0",
+    "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aurora0134/Anyswitch.git"
+  }
+}

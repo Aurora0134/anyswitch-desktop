@@ -1,0 +1,179 @@
+# Anyswitch Desktop — 架构说明
+
+## 1. 项目简介
+
+Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 OpenAI 兼容上游（以及经由协议转换的 Anthropic 客户端）统一收口到本地 relay 进行凭据隔离、渠道路由、终端托管与面板监控。核心目标：
+
+- **凭据不出本机**：上游 API Key 用 Windows DPAPI（CurrentUser 作用域，单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`）按提供方封存，relay 仅在请求时即时解密，**从不落盘明文**。解密结果是否在本进程内保留由设置项「缓存上游密钥」决定（`credentialCacheEnabled`，默认开）：关闭时用后即焚、每个请求重新解密；开启时按**凭据密文哈希**复用已解出的值，密文一变（轮换密钥／改 `credentialFile`／换 store）立即失效，开关关掉的当下即清空内存中的明文。
+- **store 即唯一真相源**：一份 `store.json` 描述全部 provider、模型目录、路由链与号池元数据，relay 路由纯靠它，管理面（panel）写、relay 与各端点配置写手读。
+- **无感多地址退避 + 协议透传**：主地址失败自动按序重试备用地址（180s 生成预算、5xx 透传）；Anthropic 客户端经 relay 无缝对接 OpenAI 兼容上游。
+- **桌面独立运行与受控生命周期**：由 Electron 主壳（`desktop/main.cjs` / `desktop/runtime.cjs`）托管 `panel`（`47920`）、`relay`（`47921`）与 `terminal`（`47923`）三个环回服务进程，面板与托盘菜单分离管理各进程生命周期；支持免管理员权限开机自启（登录任务 **Anyswitch Desktop Panel**）。
+
+## 2. 架构分层
+
+全部运行时能力与桌面服务共享同一份桌面数据目录（位于 `%LOCALAPPDATA%\Anyswitch Desktop\`）与安装目录（位于 `%LOCALAPPDATA%\Programs\Anyswitch Desktop\`）：
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  Anyswitch Desktop 数据根  %LOCALAPPDATA%\Anyswitch Desktop\         │
+│    store.json        —— 路由/模型/号池元数据（不含任何秘密）          │
+│    credentials\      —— 每提供方一个 DPAPI 密文文件                   │
+│    settings.json     —— relay 与面板持久设置                         │
+│    prompts.json      —— 提示词预设与端点开关                         │
+│    skills.json       —— Skills 仓库配置                              │
+│    relay-token*      —— 本地环回服务鉴权令牌与轮换链                 │
+│    client-mirror\    —— 桌面端客户端配置写入与 shim 隔离镜像         │
+└───────┬───────────────────────────────────┬──────────────────────────┘
+        │ 只读 + 请求时解密                  │ 只读（同步写各家配置）
+        ▼                                   ▼
+┌───────────────────────────────┐  ┌────────────────────────────────────┐
+│  relay（127.0.0.1:47921）     │  │  端点配置写手（src/launchers/*）   │
+│  loopback HTTP 服务：鉴权/    │  │  把托管渠道写进各端点配置文件      │
+│  路由/协议转换/退避/流式转发  │  │  （zcode/dsh/pi/kimi/qoder/        │
+│  与稳定性监控                 │  │   codex/opencode/grok/workbuddy）  │
+└───────────────────────────────┘  └────────────────────────────────────┘
+        ▲                                   ▲
+        └───────────────┬───────────────────┘
+                        │ 托管与 IPC 控制
+┌───────────────────────┴──────────────────────────────────────────────┐
+│  Desktop Shell（desktop/main.cjs + desktop/runtime.cjs）             │
+│  Electron 托盘/窗口 + 内置更新器（desktop/updater.cjs）              │
+│  控制面面板（panel-host 127.0.0.1:47920）+ 终端宿主（127.0.0.1:47923）│
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- **Desktop Shell**：`desktop/main.cjs` 与 `desktop/runtime.cjs` 负责单实例锁、托盘控制、内嵌面板窗口与受控子进程管理，并通过 `desktop/updater.cjs` 承接签名校验的桌面应用更新。
+- **relay**：启动后读 `store.json`，把客户端请求路由到对应上游；不持有任何持久秘密，会话 token 随进程生灭。
+- **端点配置写手**：store 变更即把托管渠道（号池归并后）整体重建进各家配置文件（受桌面写入隔离护栏 `src/shared/desktop-client-guardrail.mjs` 约束）。
+- 解耦点就是 store：管理面（panel）写、relay 与配置写手读，路由完全由 store 决定（不内置任何 provider 列表）。
+
+## 3. 核心特性
+
+1. **多 BaseURL 无感退避**
+   provider 可配置 `fallbackURLs`（string[]）。请求时按 `baseURL` + `fallbackURLs` 顺序逐个尝试：每次 180s 生成超时预算、指数退避（1s/2s/4s 封顶）、4xx 视为终态不重试、5xx 切下一个备用地址；端点耗尽时透传最后一次上游真实 5xx 状态码，纯网络/传输失败返回 502。
+
+2. **reasoning 元数据采集**
+   discovery（`GET /v1/models`）正确采集并映射各模型的 `contextWindow`、`maxOutputTokens`、`supportsReasoning`（布尔）；store-schema 接受 per-model 的 `supportsReasoning`/`reasoningEffortLevels`/`defaultEffort` 与 provider 级模板 `reasoningVariants`；catalog-resolver 透传这些字段；所有 provider 的模型目录只解析显式 `models` 映射，不合并 opencode 的 `whitelist`。
+
+3. **opencode 托管渠道外部注入**
+   托管 provider（baseURL 指向 relay、apiKey 用 `{file:...}` 引用数据根 `relay-token` 文件、静态 `x-agent-id` 头 + `{env:ANYSWITCH_AGENT_INSTANCE}` 实例头）与 reasoning variants 由 `src/launchers/opencode-merge-config.mjs` 整体重建进 `~/.config/opencode/opencode.json`（纯 JSON 托管文件；opencode 会把它与用户手写的 `opencode.jsonc` 合并加载，后者永不被 anyswitch 触碰）。策略：号池经 `deriveVisibleChannels` 归并为单渠道、成员吸收；`supportsReasoning:false` 硬豁免；无显式 wire 值的 `off` 档不出 variants。
+
+4. **协议透传**
+   Anthropic Messages API ↔ OpenAI Chat Completions 双向转换（仅翻译 Claude Code 实际发出的允许字段，其余丢弃，思考深度不在允许字段内）。Claude Code 点名的档位（`output_config.effort`／顶层 `reasoning_effort`／顶层 `effort`）因此只在原始 Anthropic body 里可见，由请求面注入层读出、夹到该模型已知挡位后写成上游的 `reasoning_effort`；只表示「要思考」而没给档的（`thinking.type=adaptive`、只带 `budget_tokens`）仍按库默认代填，`thinking.type=disabled`／`off`／`none` 则既不转发也不代填。详见下条请求面规则。
+
+5. **兜底档位映射**
+   catalog 生成阶段用关键词档位映射推断上下文窗口（各端点写入器与 Codex 模型目录共用 `src/catalog/context-fallback.mjs`）：GPT-5.x/GPT-6 → 1.05M，Claude Opus 4.6 起/Sonnet 5/Sonnet 4.6/Fable → 1M，Opus 4.5 与 Sonnet 4.5/Haiku → 200K，Kimi K3 → 1048576、Kimi K2 → 262144，Grok 4.5–4.7 → 500000，SenseNova 6.7/6.8 → 262144；未命中关键词的模型统一给 `1M` 兜底（而非 128K 硬编码或 999M 假数值）。
+
+6. **DSH 推理挡位知识库兜底**
+   DSH 对自定义 provider route 只认配置里显式声明的 `reasoningEfforts`（`dsh-llm-pi-ai` 的 `resolveModelReasoning` 对非 catalog route 恒 `reasoning: false`），线上发现协议（`LlmDiscoveredModel`）也不携带推理字段——两层都断供。`src/catalog/reasoning-fallback.mjs` 读取 DSH 自带安装的 pi-ai 模型知识库（`@earendil-works/pi-ai/dist/providers/data/*.json`，与 DSH dispatch 同源），按模型 id（含 `go/` 等网关前缀的末段回退）解析 `thinkingLevelMap` wire 拼写与 `compat.thinkingFormat`，作为 store 字段/provider 模板之后的第 3 级兜底注入该 profile 的 `cordis.patch.yml`。厂商条目优先于网关镜像；无 map 条目按 pi-ai 基础五挡语义展开；`enabled/off` 二值开关折叠为 `off/low`。fail-open：知识库缺失时返回空索引，不阻塞配置同步。
+
+7. **store 单一真相源 + 写保护**
+   `store.json` 是唯一真相源，relay 路由纯靠它。写保护两道：(a) CAS 哈希写——`writeStore` 基于读取时拿到的内容哈希做 compare-and-swap（`casWriteFile` + 跨进程文件锁），并发改写会以 `PreconditionFailed` 失败而非静默覆盖；(b) generation digest——discovery 记录“决定请求去哪的 store 字段”的内容摘要，`POST /v1/messages` 重算并失配即返 409，防止路由漂移。
+
+8. **思考强度挡位库（两面注入）**
+   上游 `/models` 不声明推理挡位能力，客户端也大多不发 `reasoning_effort`，端点里的挡位区因此对中转站渠道整体失效。anyswitch 自持一份「模型 → 可选挡位」库补齐两面：
+
+   - **数据**：运行时首先读取 `%LOCALAPPDATA%\Anyswitch Desktop\thinking-efforts.db.json`，该文件不入库。缺失且进程无上次可用副本时，读取随包分发的 `thinking-efforts-baseline.json`。`src/catalog/effort-catalog.mjs` 逐条校验模型和挡位，解析失败时沿用上次可用副本。
+   - **配置面**：把挡位写进各端点自己的模型能力配置，让选择器出真挡位。pi `thinkingLevelMap`+`compat.thinkingFormat`、ZCode `reasoning{enabled,variants,defaultVariant}`、kimi `support_efforts`/`default_effort`/`reasoning` 与 `capabilities = ["thinking"]`——后一项是桌面端与网页端唯一认的「这个模型会思考」：它们那张模型目录表里没有 `reasoning` 这个键，而自动补 thinking 只在 anthropic 协议上发生，托管渠道一律是 `type = "openai"`，所以缺这一行就是「终端能选档、桌面端写着不支持思考强度」。声明与 kimi 自探的能力取并集，只加不减，故不影响工具调用等既有能力；`always_thinking` 永不写入（那是连关掉思考都不许）。这三家过 `modelEffortSurface` 按各自词表裁剪。DSH 在 store 标注 / 渠道模板 / pi-ai 知识库之后追加一级兜底（不参与路由级方言判定），兜底级同样按 DSH 词表裁剪（dsh-llm-pi-ai 对 `reasoningEfforts` 键做固定集合校验，词表外的挡位名会让整份 profile 配置拒载）。词表共八档 `off/light/minimal/low/medium/high/xhigh/max`：`light` 是 gpt-5.6 及以上独有的最轻挡，pi/DSH 两家的固定档位集不含它、裁剪时剔除，其余端点原样渲染。Qoder 只取"有无挡位"的布尔（`capabilities.thinking` 必须是裸布尔——其运行时严格按布尔解析，对象形状会静默落成 false），挡位只能走请求面到达。
+   - **请求面**：`src/catalog/effort-injection.mjs` 在出上游前补写思考深度（OpenAI 路径与 Anthropic 路径共用一个注入器实例）。五条规则——客户端自己把字段写在 body 里（含显式 `null`）一律不覆盖；客户端以别的协议形状点名档位（Anthropic 面没有 `reasoning_effort`）则转成上游字段，先夹到该模型已知挡位表内最接近的一档（保证发出去的值一定被接受、不会误触渠道拒收）；代填值取库 `default`，现库默认只落 `high`/`xhigh`、无 `max`，库与仓根基线都不可用时乐观默认 `high`（不给 `max`：部分上游网关对超长深思考请求设墙钟上限并照常计费）；上游 400/422 报文提到该参数则去字段重试一次并把渠道记为拒收。拒收集是**进程内存态**：`store.json` 归 panel 进程写（CAS+删除日志），relay 写它会与 UI 抢盘，重启丢一个标记只多一次重试。
+   - **开关**：面板设置项「注入思考强度」（`settings.json` 的 `injectThinkingEffort`，默认开）同时管请求面注入与 kimi 全局 `[thinking]` 接管；关闭后请求原样透传。kimi 的 `[thinking]` 只改已存在的表：把 `enabled` 就地翻 true（表内没有该键时在表内补一行），找不到该表或值不是裸布尔就拒改并落日志（重复定义 `[thinking]` 会让 kimi 整份配置解析失败），改前由 `writeKimiConfigTomlWithBackup` 落带时间戳备份。
+   - fail-open 贯穿两面：挡位解析失败绝不拖垮 relay 请求或配置同步。
+
+## 4. 目录结构
+
+### store / 真相源层
+- `src/store/store-core.mjs` — store 管理的纯函数：渠道注册、模型发现结果的分类与合并、刷新语义、错误面判定，全部无 IO；面板写侧与诊断共用这一份判定，避免两处各自解释 store 形状。
+- `src/store/store-service.mjs` — 面板写侧的 store 服务：把 `store-core` 的纯函数接到 `store-io`/DPAPI/catalog 上，承载注册、刷新、删除事务（先落删除日志、再动 store、最后动密文，任一步失败可判定该继续还是保留凭据）与路由链/号池写入。
+- `src/store/store-io.mjs` — 存储 IO 层：加载校验 `store.json`（返回内容哈希供 CAS），在固定 `credentials` 根下解析 `credentialFile`、读取密文；`writeStore` 支持 CAS 乐观并发。
+- `src/store/store-schema.mjs` — store 纯函数校验器：强制“store 不含秘密”不变量，校验 providers/models/`credentialFile` 引用/`fallbackURLs`/`contextWindow`/`maxOutputTokens`/`reasoningVariants`。
+- `src/store/credential-ref.mjs` — `credentialFile` 引用纯函数校验器：拒绝绝对路径/盘符/UNC/父级穿越/分隔符/Windows 保留设备名，确保引用无法逃出 credentials 目录。
+- `src/store/atomic-write.mjs` — 原子写助手：`atomicWriteFile`（temp+rename）、`casWriteFile`（基于内容哈希的 CAS + 跨进程文件锁）、`contentHash`（sha256 CAS 比较）。
+- `src/store/data-bundle.mjs` — 配置导出与导入：使用桌面专属 `edition: "anyswitch-desktop"` 与 `anyswitch-desktop-export` 前缀，保留同机 DPAPI 可移植性、明文密钥外发边界检查与 `pre-import` 备份恢复。
+- `src/catalog/catalog-generation.mjs` — 路由摘要（generation digest）：对决定“请求去哪”的 store 字段取哈希；discovery 记录、请求时重算失配返 409。
+- `src/catalog/catalog-resolver.mjs` — 模型目录解析器：把模型条目解析为 Store 模型对象，透传 `contextWindow`/`maxOutputTokens`/`supportsReasoning` 等元数据。
+- `src/catalog/context-fallback.mjs` — 上下文分层兜底规则（tier-based context fallback）。
+- `src/catalog/reasoning-fallback.mjs` — 推理挡位知识库兜底：按模型 id 查询 DSH 内置 pi-ai 模型数据库（`thinkingLevelMap`/`thinkingFormat`），产出 DSH `reasoningEfforts` wire 映射。
+- `src/catalog/effort-catalog.mjs` — 思考强度挡位库的唯一读入口（`%LOCALAPPDATA%\Anyswitch Desktop\thinking-efforts.db.json`）：模型 id 归一化 + 点横拼写候选、条目级校验、mtime+体积热加载、解析失败沿用旧副本，并按端点词表裁剪挡位；库缺失时给乐观默认 `high,xhigh,max`。
+- `src/catalog/effort-injection.mjs` — 请求面注入：客户端未发挡位时补库默认，上游 400/422 提到该参数则去字段重试一次并把渠道记为拒收（进程内存态，不写 store）；受「注入思考强度」开关控制，OpenAI 与 Anthropic 两条路径共用一个实例。
+
+### 协议与流处理层
+- `src/relay/protocol.mjs` — Anthropic ↔ OpenAI 兼容协议互转（纯函数）。
+- `src/relay/wire-id.mjs` — 规范线缆 ID 打包/解包（`provider/model` 与 `anthropic/<provider>/<model>`），严格单次剥离、按首个 `/` 切分；`buildWireCatalog` 检测 wire ID 碰撞。
+- `src/channels/claude-tier-mapping.mjs` — Claude Code 档位入口名（Sonnet/Opus/Fable/Haiku）→ 托管模型的映射判据（纯函数）：剔 `[1m]` 后缀、认档位词本身与 `claude-` 家族段，两个档位词同现即不接管，未配置的档位不降级、不塌默认。判据与设置归一（`parseClaudeTierMappings`）同处一个模块，中继与设置层共用。
+- `src/relay/stream.mjs` — SSE 流翻译（纯状态机）：把上游 OpenAI `chat.completion.chunk` 流翻译为 Anthropic Messages SSE 事件序列。
+- `src/relay/openai-stream-guard.mjs` — OpenAI 流式响应守卫（坏流过滤、孤儿 tool_call 拦截、reasoning 字段即时放行）；可选的信封补齐（`fillChunkEnvelope`，仅 grok 开启）为缺 `id`/`created`/`model` 的数据块补字段并回显首值。
+
+### relay / 服务层
+- `src/relay/handler.mjs` — Anthropic 路径请求处理器：恒定时间 token 鉴权 → 加载 store → 档位映射接管预检（仅 Claude 端点、仅严格解析已拒的档位名）→ 解包 wire ID → generation 校验 → 解密凭据 → 协议转换 → fallback URL 列表发上游；除该预检外全程 fail-closed。两条请求路径（本模块与原生路径处理器）在凭据取不到时都会落一条带端点名、原因分类与耗时的 error 日志，并把这次失败计入 relay 自检——客户端只看到一句泛化的 502，日志不含任何密钥材料。
+- `src/relay/openai-handler.mjs` — OpenAI 原生路径处理器：`/v1/models` 与 `/chat/completions` 直通到 OpenAI 兼容上游（不做协议翻译）。
+- `src/relay/openai-path.mjs` — OpenAI relay 路径解析。
+- `src/relay/server.mjs` — Anthropic 前端 loopback HTTP 服务（127.0.0.1、随机会话 token）。
+- `src/relay/openai-server.mjs` — OpenAI 前端 loopback HTTP 服务（服务身份标记 `anyswitch-relay`）。
+- `src/launchers/launch.mjs` — 生产装配线：组装 loadStore + DPAPI loadCredential + `createRetryingFetch`（180s 超时/指数退避/5xx 透传/502 兜底）。密钥加载独立成 `createCredentialLoader`：复用判据是**凭据密文的哈希**而非 mtime 或时间窗，因此轮换密钥、改 `credentialFile`、换 store 全部自动失效；失败按 `src/ops/dpapi.mjs` 的固定错误码归类成可落日志的原因，绝不回显底层文本。
+- `src/shared/service-health.mjs` — relay 自检：只统计「中继自身原因」的失败（取不到凭据、store 读不了或校验不过），连续 5 次即 `degraded`；清零信号是「真的把请求送到了上游」（它同时证明凭据读得出、网络出得去），客户端 4xx 与上游 429/5xx 都不计。结论随根路由下发，面板据此判断 relay 是否可正常服务。
+- 端口归属判定（`src/relay/openai-server.mjs` 的 `listenLoopback` + 根路由自检字段）— 启动时端口被占**重试 4 次、间隔 750ms**再判归属，确认当前监听端口的 `service` 标记是否为自家 `anyswitch-relay`，未命中时归因记录 `RELAY_PORT_FOREIGN`。
+- `src/launchers/launcher.mjs` — Claude 启动器：注入端点与 token、设置 NO_PROXY、剥离继承 API Key；设置页「以 bypassPermissions 启动」开关注入的 `--dangerously-skip-permissions` 也在这里现读现用（用户已手带则不重复）。
+
+### 桌面壳与控制面层
+- `desktop/main.cjs` / `desktop/runtime.cjs` / `desktop/runtime-host.mjs` — Electron 主壳与服务运行时宿主：管理桌面单实例锁、托盘、主窗口与 `panel`（47920）/ `relay`（47921）/ `terminal`（47923）子进程。
+- `desktop/desktop-dispatch.mjs` — `anyswitch.cmd` 入口的桌面调度器：注入 `ANYSWITCH_INSTALL_ROOT`、`ANYSWITCH_APP_ROOT`、桌面端口与版本构建身份，拉起 `src/.../*.mjs` 启动器。
+- `desktop/updater.cjs` / `desktop/update-provider.cjs` / `desktop/update-manifest.cjs` / `desktop/update-recovery.mjs` — Anyswitch Desktop 自更新面：从安装包内配置读取更新源与 Ed25519 公钥，通过 `electron-updater` 校验签名、暂存下载、并在用户确认「应用更新」后保留离线恢复事务执行安装。
+- `src/shared/desktop-runtime.mjs` / `src/shared/desktop-client-guardrail.mjs` — 桌面常量与运行环境契约（数据根 `Anyswitch Desktop`、安装根 `Programs\Anyswitch Desktop`、端口 `47920/47921/47923`、隔离沙箱与 `client-mirror` 写入护栏）。
+- `src/relay/relay-host.mjs` — 常驻 relay 宿主（`127.0.0.1:47921`）。同时是唯一把运行日志落盘的进程（`logs/relay-host.log`），运行日志开关的活闸门装在这里；崩溃记录（`uncaughtException` / `unhandledRejection` 经 `appendCrashLog`）走直写路径，不受开关管。
+- `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 停止时面板仍可用。
+- `src/panel/panel.mjs` — 面板路由（`/panel` 与 `/panel/api/*`），与 `desktop/runtime.cjs` 协同处理应用信息、托盘/IPC 更新路由（`/panel/api/updates*`、`/panel/api/self-update*`）、开机自启（`/panel/api/autostart*`）、桌面快捷方式（`/panel/api/desktop-shortcut/create`）、客户端环境检测与升级（`/panel/api/environment*`）及 store/stats/skills/presets/terminal 接口。
+- `panel-ui/panel.html` / `panel-ui/panel.css` / `panel-ui/panel.js` — 桌面控制面板前端资源（含桌面标题栏控件、实时监测、渠道管理、Skills、提示词预设、使用统计、终端与设置视图）。
+- `src/agents/agent-discovery.mjs` — 无启动副作用的客户端路径发现，供启动器和本地环境检测共享；除 Grok Build 与 Qoder CLI 各一次有界 `--version` 自报外，检测不得调用启动器或目标客户端。
+- `src/ops/environment-service.mjs` — 关于页本地环境服务：读取十个客户端选定安装的公开包元数据、包装脚本目标、必要的 PE/ASAR 产品资料及 Microsoft Store 包注册信息；返回 Windows、当前面板 Node 版本、安装发现状态与版本来源。Codex、Qoder 与 ZCode 一张卡各呈现两条安装记录；DSH 的终端形态由本体 harness 与界面插件 dsh-tui 构成；只发现安装不代表可运行、已登录或已接入 relay。
+- `src/agents/client-update-journal.mjs` / `src/agents/client-update-worker.mjs` — 关于页第三方客户端安装/更新的存活面：面板把请求登记后拉起脱离进程，进度与结果落在数据目录，面板重启不中断任务。
+- `src/agents/client-lifecycle.mjs` — 关于页第三方客户端安装/更新的执行面，由更新 worker 调用，与只读检测分开，白名单管控包名与执行路径，不依赖 PATH。
+- `src/ops/version-check.mjs` / `src/ops/release-service.mjs` — 第三方客户端官方版本比较与查询（远端缓存 10 分钟、本地检测缓存 1 分钟）。
+- `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
+- `src/relay/relay-process-manager.mjs` — relay 生命周期管理（探针探测、状态查询）。
+- `src/agents/agent-sync.mjs` — store 变更毫秒级同步下游 agent 配置（zcode/dsh/pi/kimi/qoder/codex/opencode/grok/workbuddy）。
+- `src/relay/relay-settings.mjs` — 持久设置（`%LOCALAPPDATA%\Anyswitch Desktop\settings.json`，原子写）：keep-alive（`mode: "off" | "on"`、`maxRetries`、`backoffMs`、`endpoints`）、`updateChannel`、Claude 四档接管开关（`claudeTierMappingsEnabled`）、bypassPermissions 启动开关（`claudeBypassPermissions`）、运行日志总开关（`loggingEnabled`）、最低显示级别（`logLevel`）与上游密钥缓存开关（`credentialCacheEnabled`）等，由现读闸门即时生效、不按 mtime 缓存。
+- `src/agents/instance-socket-owner.mjs` — relay 侧 socket→PID 兜底数据源：解析 netstat 输出维护「连接对端端口 → 客户端进程 PID」缓存，openai 服务器在请求无 `x-agent-instance` 头时用它合成 `<agentId>-<PID>` 实例 id。
+- `src/ops/autostart.mjs` / `src/ops/desktop-shortcut.mjs` — 桌面版开机登录任务（**Anyswitch Desktop Panel**）与桌面快捷方式（**Anyswitch Desktop.lnk**）管理。
+
+### 关于页的版本来源边界
+- 本地版本来自所选安装的产品资料；例外是两家没有可读产品版本资源的原生二进制——Grok Build 与 Qoder CLI，各由一次带超时、无 shell 的 `--version` 自报取值，探测不达时呈现「已安装但无法运行」，文件消失则回落未找到。其余情形不运行客户端的 `--version`，也不以安装证据推断登录或接入状态。Codex 一张卡两条安装记录：CLI 行读 npm 全局 `@openai/codex` 的 package.json，桌面行读 Microsoft Store 包 `OpenAI.Codex` 的注册版本；Qoder CLI 行认 `qodercli.exe` 自报、桌面行读版本目录里的实际安装。Claude Code 的包与 PE 产品版本冲突保留提示；OpenCode 的 Bun 版本不作为产品版本。Kimi Code 的 npm 包与旧 Python `kimi-cli` 分开识别；ZCode 以 ASAR 中的产品版本为准；桌面应用的 ASAR 取实际会运行的那一份安装。
+- 官方查询限定产品来源：Claude Code、OpenCode、Pi、Kimi Code、DSH 取对应 npm 包的 `latest`；Codex CLI 取 `@openai/codex` 的 `latest`，Codex 桌面查 Microsoft Store 更新清单；Grok Build 取 `@xai-official/grok` 的 `latest`；ZCode 查官方 stable manifest；Qoder CLI 取 `@qoder-ai/qodercli` 的 `latest`，Qoder 桌面查官方桌面清单。
+- Qoder 是双形态条目：独立 CLI 是 `~/.qoder/bin/qodercli/qodercli.exe`，与桌面 IDE 共用 `~/.qoder` 家目录；`~/.qoder/entry/qoder.cmd` 只是命令调度器，不作检测对象。Qoder 桌面本地版本取 `.qoder-versions/<版本>/` 中版本最大且执行体与 ASAR 都在的一份安装。
+- 关于页的版本比对与链接是只读的；安装/更新只走 `src/agents/client-lifecycle.mjs` 的白名单执行面，不接受调用方传入任意包名、版本或命令。
+
+### 客户端集成
+- `src/launchers/codex-launcher.mjs` / `opencode-launcher.mjs` / `pi-launcher.mjs` / `zcode-launcher.mjs` / `dsh-launcher.mjs` / `kimi-launcher.mjs` / `qoder-launcher.mjs` / `grok-launcher.mjs` / `workbuddy-launcher.mjs` / `zcode-cli-launcher.mjs` — 各客户端启动器：探测或拉起 relay、同步托管配置，按各客户端约定提供鉴权与实例标识，并设置 NO_PROXY 后启动客户端。`src/launchers/zcode-cli-launcher.mjs` 使用独立槽位 `%LOCALAPPDATA%\Anyswitch Desktop\zcode-cli`。
+- `src/launchers/qoder-cdp-refresh.mjs` — Qoder 模型目录重载：带只绑 127.0.0.1 的 DevTools 端口拉起并通知渲染进程重载目录（尽力而为，不阻塞启动）。
+- opencode 启动器经 `writeOpencodeConfig` 同步 `~/.config/opencode/opencode.json`、注入 `ANYSWITCH_AGENT_INSTANCE`（`<cwd基名>-<launcher pid>`），直启无该环境变量时由 relay 走 socket→PID 兜底。
+- 消费侧（collector.startRequest 内的 `normalizeInstanceId`）按进程血缘将 `<cwd基名>-<launcher pid>` 归一为规范的 `<agentId>-<客户端pid>`。
+- `src/launchers/kimi-merge-config.mjs` / `zcode-merge-config.mjs` / `dsh-merge-config.mjs` / `pi-merge-models.mjs` / `qoder-merge-config.mjs` / `opencode-merge-config.mjs` / `grok-merge-config.mjs` / `workbuddy-merge-models.mjs` — 各家客户端配置合并（写入位置受 `client-mirror` 隔离护栏约束）。
+- `src/launchers/codex-merge-config.mjs` — codex 客户端配置合并：写入 `~/.codex/config.toml` 的 `[model_providers.anyswitch-*]` 表并生成模型目录 `~/.codex/model-catalogs/anyswitch-models.json`（模板取自 `codex-model-catalog-template.json`）。
+- `src/launchers/merge-common.mjs` — sidecar 读写契约：记录 anyswitch 托管了哪些条目，解除托管时据此精确剥离、不碰用户自有条目。
+- 不经启动器直接启动客户端（例如在终端里跑 `kimi`）时，直连请求由 relay 侧 socket→PID 兜底归组，实例 id 形如 `kimi-<PID>`。
+- DSH 进程分 engine/family 两集，`procCounts.dsh`、实例行与存活判定一律只看 engine 集；每会话真值仍走 `src/agents/session-scan.mjs` 的 `~/.dsh/sessions` 适配器。
+- Kimi Code 三界面（终端 `kimi`、`kimi web`、原生桌面端 `Kimi Code.exe`）共用 `~/.kimi-code` 家目录；桌面端主进程记入 engine 集并托管分面（`src/launchers/kimi-server-registry.mjs`），插件帮手豁免不算会话。
+- Claude 三层边界：`endpointId=claude`，`clientForm=cli|desktop`，`transport=per-launch|resident`，`identitySource=reporter|socket-pid|process-scan`；卡片下发统一的 `instances[]` 与 `surfaces[]`。
+
+### 路由决策层
+- `src/channels/pool-providers.mjs` — 可见渠道派生的唯一源头（`deriveVisibleChannels`）：算出端点应当看到哪些渠道与模型（号池吸收其成员、按池展示），运行时 wire 目录与各客户端配置合并模块都从这里取数，避免多处各自实现导致口径漂移。
+- `src/channels/pool-routing.mjs` — 号池路由原语（纯函数＋一张进程内存粘性表）：号池把 2–5 个 provider 收在自己的 id 下，请求命中池 id 时按粘性成员分发，成员失败则退避到下一档。无 IO，store 由调用方传入。
+- `src/channels/chain-routing.mjs` — 自动路由链与虚拟模型路由原语：多跳渠道/号池顺序退避与链粘性状态管理。
+
+### 会话与终端管理层
+- `src/agents/session-scan.mjs` / `src/agents/session-scan-worker.mjs` — 各端点本地会话历史只读扫描。
+- `src/terminal/terminal-host.mjs` / `src/terminal/terminal-rail-store.mjs` / `src/terminal/terminal-process-manager.mjs` / `src/terminal/terminal-attribution.mjs` — 内置虚拟终端宿主（`127.0.0.1:47923`）、会话分文件存储、左侧栏分组持久化（`version: 1` schema）与终端进程归属。
+
+### 凭据、鉴权与安装/打包运维
+- `src/ops/dpapi.mjs` / `dpapi.ps1` — DPAPI 桥：`protect(plaintext, providerId)` / `unprotect(ciphertext, providerId)`，不缓存不记录、自分配缓冲区退出清零；使用单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`。失败仅返固定错误码，绝不回显底层文本。
+- `src/launchers/pi-relay-token.mjs` — 常驻 relay 令牌的生成与读取：在数据根下管理 `relay-token`、`relay-token-chain.json` 与 `relay-token-usage.json`（每 7 天轮换、闲置 24 小时退役、最多保留 8 代），供无法自带鉴权头的客户端复用。
+- `src/ops/backup-location.mjs` — 配置备份目录迁移与 EXDEV 安全回退管理。
+- `src/agents/shim-manager.mjs` / `src/agents/shim-reconcile.mjs` — 管理安装根目录下的分发入口 `anyswitch.cmd` 与客户端镜像侧 shim 状态对账。
+- `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `tools/sign-desktop-update.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、NSIS 安装恢复脚本与更新包签名工具。
+
+## 5. 安全模型（概要）
+
+- **DPAPI 加密**：上游 API Key 用 Windows DPAPI 按提供方熵封存（单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`），密文存于 `%LOCALAPPDATA%\Anyswitch Desktop\credentials\` 下每提供方一个独立文件。
+- **`store.json` 不含秘密**：schema 校验递归拒绝任何类似密钥的字段；唯一关联是通过严格路径校验的 `credentialFile`（禁止穿越、盘符、UNC 与设备名）。
+- **fail-closed**：无默认 provider、无模糊匹配、解密失败不回退；错误信息泛化，不泄露 URL、凭据、响应体与栈。
+- **仅环回**：relay / panel / terminal 只监听 `127.0.0.1`（默认端口 `47921` / `47920` / `47923`），panel 写接口只认本地面板（可信 `Origin`/`Referer` + `X-AnySwitch-Panel`）；强制 `NO_PROXY`；relay 与 terminal 宿主使用数据根下的 `relay-token` 鉴权（每 7 天自动轮换一代、闲置 24 小时退役、最多保留 8 代）；per-process 会话 token 由 CSPRNG 生成、不落盘不记录。
+- **不直接落盘第三方全局配置之外的敏感信息**：对外部客户端的写操作受桌面隔离护栏（`client-mirror`）约束，且删除/恢复事务先写日志、再操作 store 与密文。

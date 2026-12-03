@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+  <title>Anyswitch</title>
+  <style>
+    :root { --bg-page: #f8fafc; --surface-hover: #e2e8f0; --text: #1e293b; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg-page: #10131a; --surface-hover: #273142; --text: #e2e8f0; }
+    }
+    body { margin: 0; height: 100vh; display: grid; grid-template-rows: 32px 1fr; background: var(--bg-page); color: var(--text); }
+    header { display: flex; }
+    .drag { flex: 1; -webkit-app-region: drag; }
+    button { width: 42px; border: 0; background: transparent; color: inherit; -webkit-app-region: no-drag; }
+    button:hover, button:focus-visible { background: var(--surface-hover); }
+    button:focus-visible { outline: 1px solid currentColor; outline-offset: -2px; }
+    svg { display: block; margin: auto; }
+    [hidden] { display: none; }
+    main { display: grid; place-items: center; }
+    img { width: 104px; height: 104px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="drag"></div>
+    <button type="button" id="minimize" title="最小化" aria-label="最小化"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"><path d="M3 8h10"/></svg></button>
+    <button type="button" id="maximize" title="最大化" aria-label="最大化">
+      <svg id="maximizeIcon" aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"><rect x="3.5" y="3.5" width="9" height="9"/></svg>
+      <svg id="restoreIcon" aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" hidden><path d="M5.5 5.5v-3h8v8h-3"/><rect x="2.5" y="5.5" width="8" height="8"/></svg>
+    </button>
+    <button type="button" id="hide" title="关闭到托盘" aria-label="关闭到托盘"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
+  </header>
+  <main><img src="../docs/assets/logo.png" alt=""></main>
+  <script>
+    const controls = window.anyswitchDesktop;
+    if (controls) {
+      const byId = id => document.getElementById(id);
+      const maximize = byId("maximize");
+      function syncMaximized(state) {
+        maximize.title = state ? "还原" : "最大化";
+        maximize.setAttribute("aria-label", maximize.title);
+        byId("maximizeIcon").toggleAttribute("hidden", state);
+        byId("restoreIcon").toggleAttribute("hidden", !state);
+      }
+      byId("minimize").onclick = () => void controls.minimize().catch(console.error);
+      maximize.onclick = () => void controls.toggleMaximize().catch(console.error);
+      byId("hide").onclick = () => void controls.hide().catch(console.error);
+      controls.onMaximized(syncMaximized);
+      void controls.isMaximized().then(syncMaximized).catch(console.error);
+    }
+  </script>
+</body>
+</html>

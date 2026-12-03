@@ -1,0 +1,30 @@
+Anyswitch
+---------
+
+Third-party trademarks
+----------------------
+
+The control panel displays the names, logos, icons and brand colors of the
+third-party products it integrates with: ZCode, Claude Code, DeepSeek (DSH),
+Kimi Code, Qoder, OpenCode, and Pi. Anyswitch also reads and writes
+configuration files belonging to these products on the user's own machine.
+
+These names, logos, icons and brand colors are trademarks of their respective
+owners. They are used solely to identify the products Anyswitch integrates
+with. Anyswitch is not affiliated with, sponsored by, or endorsed by the owners
+of any of these marks, and no such relationship should be inferred.
+
+`anyswitch.ico` is original artwork created for this project. It is used for
+Anyswitch application and shortcut icons.
+
+Codex model catalog template
+----------------------------
+
+`codex-model-catalog-template.json` is adapted from the gpt-5.5 entry in
+`codex-rs/models-manager/models.json` in OpenAI Codex. Its base instructions
+match upstream revision d63a9b8344cfe58bc78bbe319b560378fc8756ef.
+https://github.com/openai/codex/blob/d63a9b8344cfe58bc78bbe319b560378fc8756ef/codex-rs/models-manager/models.json
+
+OpenAI Codex
+Copyright 2025 OpenAI
+Licensed under the Apache License, Version 2.0 (see LICENSE).

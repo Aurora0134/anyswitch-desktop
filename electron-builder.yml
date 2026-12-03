@@ -1,0 +1,57 @@
+appId: com.anyswitch.desktop
+productName: Anyswitch Desktop
+electronVersion: 45.5.0
+artifactName: anyswitch-desktop-v${version}-win-x64-setup.exe
+asar: true
+npmRebuild: false
+publish: null
+toolsets:
+  nsis: 1.2.1
+directories:
+  app: .stage-desktop/app
+  output: .stage-desktop/out
+  buildResources: installer/desktop
+files:
+  - package.json
+  - desktop/*.cjs
+  - desktop/update-recovery.mjs
+  - desktop/splash.html
+  - anyswitch.ico
+  - docs/assets/logo.png
+  - LICENSE
+  - NOTICE
+extraResources:
+  - from: .stage-desktop/resources
+    to: .
+    filter:
+      - desktop-build.json
+      - node/node.exe
+      - node/LICENSE
+      - service/**/*
+      - installer/restore.ps1
+extraFiles:
+  - from: .stage-desktop/root-files
+    to: .
+    filter:
+      - anyswitch.cmd
+win:
+  executableName: AnyswitchDesktop
+  icon: anyswitch.ico
+  target:
+    - target: nsis
+      arch: x64
+nsis:
+  include: installer/desktop/installer.nsh
+  oneClick: true
+  perMachine: false
+  selectPerMachineByDefault: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: false
+  runAfterFinish: false
+  packElevateHelper: false
+  createDesktopShortcut: false
+  createStartMenuShortcut: false
+  deleteAppDataOnUninstall: false
+  differentialPackage: false
+  installerIcon: anyswitch.ico
+  uninstallerIcon: anyswitch.ico

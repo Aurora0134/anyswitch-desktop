@@ -1,0 +1,40 @@
+# 安装 Anyswitch Desktop
+
+## Windows 安装
+
+在 Windows x64 上，以日常使用 Anyswitch 的 Windows 用户运行安装包。安装包包含桌面程序、面板、Node.js 和终端组件，可无需管理员权限、全局 Node.js 或 Git 安装。
+
+桌面版安装在 `%LOCALAPPDATA%\Programs\Anyswitch Desktop`，用户数据单独保存在 `%LOCALAPPDATA%\Anyswitch Desktop`。桌面版作为全新独立桌面应用运行，不读取或迁移旧历史格式数据与密文，默认使用端口 `47920`（Panel）、`47921`（Relay）和 `47923`（Terminal）。
+
+安装后可从桌面或开始菜单的 **Anyswitch Desktop.lnk** 启动应用。登录任务 **Anyswitch Desktop Panel** 用于登录后启动到托盘。安装根目录还提供 `anyswitch.cmd` 分发入口，例如：
+
+~~~powershell
+anyswitch.cmd src/launchers/codex-launcher.mjs
+~~~
+
+当前桌面版使用单向隔离护栏：客户端配置写入与 shim 镜像到 `%LOCALAPPDATA%\Anyswitch Desktop\client-mirror`，不直接改写隔离边界之外的全局客户端环境。
+
+## 卸载
+
+卸载前请先从托盘退出应用。卸载会清理本安装拥有的 **Anyswitch Desktop.lnk** 和 **Anyswitch Desktop Panel** 登录任务，并删除桌面程序文件；若快捷方式或任务已被用户改写，卸载会保留它。用户数据、凭据和客户端镜像均保留在 `%LOCALAPPDATA%\Anyswitch Desktop`。
+
+## 从源码打包
+
+使用 Windows x64、Node.js 22 或 24 与 npm。从包含桌面入口的完整源码树运行：
+
+~~~powershell
+npm ci --ignore-scripts
+npm run build:desktop
+~~~
+
+交付文件为 `dist/desktop/anyswitch-desktop-v<版本>-win-x64-setup.exe`。传入 `-- --dir` 只生成解包目录，传入 `-- --stage-only` 只准备和检查随包资源。构建不会发布到远端。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| ANYSWITCH_DESKTOP_NODE_ZIP | 本地官方 Node.js v22.23.5 Windows x64 ZIP；构建会校验固定 SHA-256。未设置时从官方站点下载。 |
+| ANYSWITCH_DESKTOP_ELECTRON_DIST | 官方 Electron 45.5.0 Windows x64 ZIP 所在目录或已解压的发行目录。 |
+| ANYSWITCH_DESKTOP_BUILD_ID | 上报和验证所用的构建编号；未设置时生成 UUID，与产品版本独立。 |
+| ANYSWITCH_DESKTOP_FEED_URL | 预先确定的 HTTPS 更新目录。 |
+| ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE | 与更新目录配套的 Ed25519 SPKI PEM 公钥路径；未同时提供两项时不能启用更新。两项均未设置时不配置更新源。 |
+
+electron-builder 可复用 ELECTRON_BUILDER_NSIS_DIR、ELECTRON_BUILDER_NSIS_RESOURCES_DIR、ELECTRON_BUILDER_RCEDIT_PATH 和 ELECTRON_BUILDER_7ZIP_PATH 指定的预取工具。签名私钥不用于打包，也不进入桌面产物。
