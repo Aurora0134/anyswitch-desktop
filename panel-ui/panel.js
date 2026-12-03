@@ -4224,7 +4224,7 @@ async function api(method, path, body, signal) {
         const url = new URL(raw);
         if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
         const path = decodeURIComponent(url.pathname).replace(/\/$/, "");
-        if (id === "app") return url.hostname === "github.com" && /^\/Aurora0134\/Anyswitch\/releases\/tag\/[^/]+$/.test(path) ? url.href : null;
+        if (id === "app") return url.hostname === "github.com" && /^\/Aurora0134\/anyswitch-desktop\/releases\/tag\/[^/]+$/.test(path) ? url.href : null;
         const [repo, pkg] = products[id] || [];
         if (url.hostname === "github.com" && repo && (path === `/${repo}` || path.startsWith(`/${repo}/releases`))) return url.href;
         if (url.hostname === "www.npmjs.com" && pkg && path === `/package/${pkg}`) return url.href;

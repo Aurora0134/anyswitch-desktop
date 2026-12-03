@@ -1,17 +1,85 @@
+<sub>🌐 <b>中文</b> · <a href="README.en.md">English</a></sub>
+
+<div align="center">
+
+<p><img src="docs/assets/logo.png" alt="Anyswitch Desktop" width="96"></p>
+
 # Anyswitch Desktop
 
-[English](README.en.md)
+**Windows 独立本地 AI 模型路由与桌面控制面板**
 
-Anyswitch Desktop 在 Windows 上集中管理模型渠道、转发请求，并提供独立桌面控制面板与内置终端。
+集中管理模型渠道，将客户端请求经本地环回中继转发到指定上游，并在独立桌面窗口与内置终端中查看路由、用量与会话。
 
-- 数据目录：`%LOCALAPPDATA%\Anyswitch Desktop`（默认与旧 Web 数据相互独立）
-- 安装目录：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
-- 桌面服务端口：Panel `47920` / Relay `47921` / Terminal `47923`
+[下载 Windows x64 安装包](https://github.com/Aurora0134/anyswitch-desktop/releases/download/v1.0.0/anyswitch-desktop-v1.0.0-win-x64-setup.exe) · [v1.0.0 源码](https://github.com/Aurora0134/anyswitch-desktop/tree/v1.0.0) · [发布说明](https://github.com/Aurora0134/anyswitch-desktop/releases/tag/v1.0.0)
 
-## 安装
+Windows 10/11 x64。安装器未作代码签名，首次运行时 Windows 可能提示发布者未知。
 
-运行 Windows x64 安装包，或按[安装指南](docs/desktop-install.md)从源码构建。
+</div>
 
-- [架构 · Architecture](docs/architecture.md)
-- [Security](SECURITY.md)
-- [License](LICENSE) · [Third-party notices](NOTICE)
+## 运行环境与目录布局
+
+Anyswitch Desktop 通过 Electron 桌面主壳与托盘托管控制面板、中继与终端三个环回服务，随包附带 Node.js 与虚拟终端运行组件，安装和运行均无需管理员权限。
+
+- **安装目录**：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
+- **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（默认与早期浏览器版相互独立，不迁移或改写旧版数据与凭据）
+- **本地服务端口**：Panel `47920` / Relay `47921` / Terminal `47923`（仅监听 `127.0.0.1`）
+- **客户端隔离镜像**：`%LOCALAPPDATA%\Anyswitch Desktop\client-mirror`（单向隔离护栏：托管配置写入与 shim 对账限定在镜像目录内，不直接改写隔离边界之外的全局客户端配置）
+- **开机自启与入口**：安装后可通过桌面或开始菜单快捷方式 **Anyswitch Desktop.lnk** 启动应用，或通过登录任务 **Anyswitch Desktop Panel** 登录后启动到托盘；安装根目录提供 `anyswitch.cmd` 调度入口，例如 `anyswitch.cmd src/launchers/codex-launcher.mjs`。
+
+## 发出第一条请求
+
+1. 安装后启动 **Anyswitch Desktop**，在桌面窗口打开控制台（也可通过托盘菜单的「在浏览器中打开」访问 `http://127.0.0.1:47920/panel`）。
+2. 在 **模型管理** 中新增渠道，填写渠道 ID、上游 Base URL 与 API Key；上游密钥由 Windows DPAPI 按当前用户及提供方熵 `AnyswitchDesktop|DPAPI|<ProviderId>` 封存，不以明文落盘。
+3. 保存渠道并等待模型发现；上游不返回模型列表时可手动补充模型 ID。
+4. 确认 **看板 → 服务状态** 中的中继服务处于运行状态。
+5. 打开 **虚拟终端** 新建标签页并启动受支持客户端，或在安装根目录通过 `anyswitch.cmd` 拉起对应启动器，发送消息后可在 **看板** 与 **使用统计** 查看请求记录和延迟指标。
+
+## 受管客户端与功能范围
+
+Anyswitch Desktop 面向下列本地 AI 客户端提供配置同步、状态检测或启动器集成（未安装的端点自动跳过，不创建空配置）：
+
+| 客户端 | 接入形态 | 启动器 / 配置同步模块 |
+| --- | --- | --- |
+| Claude Code | CLI / Desktop | [launcher.mjs](src/launchers/launcher.mjs) · [claude-merge-config.mjs](src/launchers/claude-merge-config.mjs) |
+| Codex | CLI / Desktop | [codex-launcher.mjs](src/launchers/codex-launcher.mjs) · [codex-merge-config.mjs](src/launchers/codex-merge-config.mjs) |
+| OpenCode | CLI | [opencode-launcher.mjs](src/launchers/opencode-launcher.mjs) · [opencode-merge-config.mjs](src/launchers/opencode-merge-config.mjs) |
+| Pi | CLI | [pi-launcher.mjs](src/launchers/pi-launcher.mjs) · [pi-merge-models.mjs](src/launchers/pi-merge-models.mjs) |
+| Kimi Code | CLI / Desktop / Web | [kimi-launcher.mjs](src/launchers/kimi-launcher.mjs) · [kimi-merge-config.mjs](src/launchers/kimi-merge-config.mjs) |
+| DeepSeek Harness | CLI / Desktop | [dsh-launcher.mjs](src/launchers/dsh-launcher.mjs) · [dsh-merge-config.mjs](src/launchers/dsh-merge-config.mjs) |
+| ZCode | Desktop / CLI | [zcode-launcher.mjs](src/launchers/zcode-launcher.mjs) · [zcode-cli-launcher.mjs](src/launchers/zcode-cli-launcher.mjs) · [zcode-merge-config.mjs](src/launchers/zcode-merge-config.mjs) |
+| Qoder | CLI / Desktop | [qoder-launcher.mjs](src/launchers/qoder-launcher.mjs) · [qoder-merge-config.mjs](src/launchers/qoder-merge-config.mjs) |
+| Grok Build | CLI | [grok-launcher.mjs](src/launchers/grok-launcher.mjs) · [grok-merge-config.mjs](src/launchers/grok-merge-config.mjs) |
+| WorkBuddy | Desktop / CLI | [workbuddy-launcher.mjs](src/launchers/workbuddy-launcher.mjs) · [workbuddy-merge-models.mjs](src/launchers/workbuddy-merge-models.mjs) |
+
+注：ZCode CLI 形态需自行准备发行文件，并通过 `ZCODE_CLI_EXECUTABLE` 显式指定入口 `bin\zcode.mjs`。
+
+主要能力：
+
+- **多地址退避与协议透传**：支持配置 `fallbackURLs` 顺序退避与重试，支持 Anthropic Messages API 与 OpenAI Chat Completions / Responses 双向转换。
+- **号池与自动路由**：支持将多个上游渠道组合为号池，或为自定义虚拟模型配置多跳路由链。
+- **使用统计与本地会话**：记录请求量、Token 消耗、首字响应时间（TTFT）、生成速率（TPS）与 90 天热力图，并支持只读浏览各客户端本地会话历史。
+- **内置终端、Skills 与预设**：在虚拟终端中运行 PowerShell 或已安装客户端，集中管理共享提示词预设，并通过本地仓库与 NTFS junction 部署 Skills。
+
+## 从源码构建
+
+在 Windows x64 上安装 Node.js（`>=22.15.0 <23 || >=23.8.0`）与 npm，在仓库根目录执行：
+
+```powershell
+npm ci --ignore-scripts
+npm run build:desktop
+```
+
+构建产物输出在 `dist/desktop/anyswitch-desktop-v<版本>-win-x64-setup.exe`。传入 `-- --dir` 可仅生成解包目录，传入 `-- --stage-only` 可仅检查并准备随包资源。预取离线 Node.js / Electron 发行包与签名公钥注入等构建变量说明见 [桌面版安装与打包说明](docs/desktop-install.md)。
+
+## 更新与卸载
+
+- **应用内更新**：在 **设置 → 关于** 检查可用更新，或在 **设置 → 通用** 开启后台自动下载；更新包下载后会校验发布清单与 Ed25519 签名，并由用户在关于页确认「立即更新」后执行安装与回滚保护。若更新确认后出现未完成状态，可按 [桌面更新与离线恢复](docs/desktop-updates.md#安装结果未确认时的离线恢复) 处理。
+- **卸载**：卸载前请先从托盘菜单退出 **Anyswitch Desktop**。卸载程序会清理自身创建的快捷方式、**Anyswitch Desktop Panel** 登录任务与安装目录，用户数据、凭据和 `client-mirror` 保留在 `%LOCALAPPDATA%\Anyswitch Desktop`。
+
+## 相关文档
+
+- [架构说明](docs/architecture.md) · [安全模型与漏洞报告](SECURITY.md)
+- [桌面版安装与打包说明](docs/desktop-install.md) · [桌面更新与离线恢复](docs/desktop-updates.md)
+- [用量统计规格](docs/stats-spec.md) · [运行日志规格](docs/runtime-log-spec.md)
+- [贡献指南](CONTRIBUTING.md) · [问题反馈](https://github.com/Aurora0134/anyswitch-desktop/issues)
+- [Apache-2.0](LICENSE) · [第三方声明](NOTICE)
