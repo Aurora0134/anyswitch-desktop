@@ -1,6 +1,6 @@
 {
   "name": "anyswitch",
-  "version": "0.7.5",
+  "version": "1.0.0",
   "description": "Local AI credential relay for Windows: funnels OpenAI-compatible upstreams into a loopback relay with DPAPI-sealed API keys",
   "license": "Apache-2.0",
   "engines": {
@@ -38,6 +38,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Aurora0134/Anyswitch.git"
+    "url": "git+https://github.com/Aurora0134/anyswitch-desktop.git"
   }
 }
