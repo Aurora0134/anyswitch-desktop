@@ -135,7 +135,7 @@ function releaseUrl(value, repository, tag) {
   } catch { throw new ReleaseError("unsafe_url"); }
 }
 
-const APP_RELEASES = "https://api.github.com/repos/Aurora0134/Anyswitch/releases";
+const APP_RELEASES = "https://api.github.com/repos/Aurora0134/anyswitch-desktop/releases";
 
 function nextPage(link, page) {
   if (!link) return null;
@@ -289,7 +289,7 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
           const parsed = parseVersion(version);
           if (!parsed) throw new ReleaseError("invalid_response");
           if (typeof item.published_at !== "string" || !Number.isFinite(Date.parse(item.published_at))) throw new ReleaseError("invalid_response");
-          const url = releaseUrl(item.html_url, "Aurora0134/Anyswitch", item.tag_name);
+          const url = releaseUrl(item.html_url, "Aurora0134/anyswitch-desktop", item.tag_name);
           const candidate = { version, tag: item.tag_name, prerelease: item.prerelease || parsed.prerelease.length > 0, url, publishedAt: item.published_at };
           if (candidate.prerelease) { if (!preview || compareVersions(version, preview.version) === 1) preview = candidate; }
           else if (!stable || compareVersions(version, stable.version) === 1) stable = candidate;

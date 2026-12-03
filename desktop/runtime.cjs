@@ -117,7 +117,7 @@ function createDesktopRuntime({
   const isAutomaticSandbox = !isPackaged && base.ANYSWITCH_DESKTOP_SANDBOX_ROOT === undefined;
   const isolated = base.ANYSWITCH_DESKTOP_SANDBOX_ROOT !== undefined || isAutomaticSandbox;
   const ports = readPorts(base, isolated);
-  const version = build.version ?? (!isPackaged ? "0.7.5" : null);
+  const version = build.version ?? (!isPackaged ? "1.0.0" : null);
   const buildId = build.buildId ?? (!isPackaged ? "development" : null);
   if (typeof version !== "string" || !version || typeof buildId !== "string" || !buildId) {
     throw new Error("desktop build identity is missing");
