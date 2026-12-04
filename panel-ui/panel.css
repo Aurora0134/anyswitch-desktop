@@ -330,7 +330,7 @@
   .desktop-titlebar button:hover, .desktop-titlebar .rail-collapse-btn:hover { color: var(--text); background: var(--surface-hover); }
   .desktop-titlebar button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; box-shadow: none; }
   .desktop-titlebar #railCollapseBtn :is(#railIcoCollapse, #railIcoExpand) { display: none; }
-  .desktop-titlebar #railCollapseBtn .desktop-rail-icon { width: 24px; height: 24px; }
+  .desktop-titlebar #railCollapseBtn .desktop-rail-icon { width: 20px; height: 20px; }
   .desktop-rail-fill { opacity: 0; }
   #railCollapseBtn[aria-expanded="true"] .desktop-rail-fill { opacity: 0.2; }
 
@@ -392,6 +392,9 @@
        动画途中栏内容暂比栏宽，会蹦出一条 10px 横向滚条。 */
     overflow-y: auto; overflow-x: hidden;
   }
+  /* 栏体与终端会话列表始终保留滚动，只隐藏原生滚动条。 */
+  #panelRail, #panelRail .rail-term-scroll { scrollbar-width: none; }
+  #panelRail::-webkit-scrollbar, #panelRail .rail-term-scroll::-webkit-scrollbar { width: 0; height: 0; }
   /* 32px 托底使窄栏的收展钮在 48px 页头高度内居中。 */
   .rail-brand { display: flex; align-items: center; gap: 12px; padding: 0 6px; flex-shrink: 0; min-height: 32px; }
   /* 主 tab 组贴栏底：free space 全落在这条 auto 上边距里，栏顶到 tab 组之间留白 */
@@ -649,23 +652,12 @@
   /* ── 中段唯一滚动层 ──
      两个段都在里面滚：flex:1 + min-height:0 吃剩余空间，
      空间不够时它先缩——定高块（新建钮/段头/行）都不参与收缩，「行压段头」的旧缺陷
-     （e160790 修过的）才不会复现。scrollbar-gutter:stable 预留滚动条槽位，有无
-     滚动条布局都不跳。padding-bottom:16px 列表底部留白。 */
+     （e160790 修过的）才不会复现。padding-bottom:16px 列表底部留白。 */
   .rail-term-scroll {
     position: relative; display: flex; flex-direction: column;
     flex: 1 1 auto; min-height: 0; overflow-y: auto;
-    scrollbar-gutter: stable; padding-bottom: 16px;
+    padding-bottom: 16px;
   }
-  /* 滚动条：5px、圆角 thumb、track 透明。指针感知的自动隐退挂在 JS
-     （pointerenter/leave + 2s 滞留）：thumb 颜色走变量，隐退＝变量替换成 transparent
-     ——瞬时消失，无淡出（写了 transition 就错）。标准属性一并写（Firefox 不认
-     ::-webkit-scrollbar，退化到 scrollbar-width/color 同款变量）。 */
-  .rail-term-scroll { scrollbar-width: thin; scrollbar-color: var(--rail-term-scrollbar-thumb, var(--border-strong)) transparent; }
-  .rail-term-scroll::-webkit-scrollbar { width: 5px; }
-  .rail-term-scroll::-webkit-scrollbar-thumb { background: var(--rail-term-scrollbar-thumb, var(--border-strong)); border-radius: 999px; }
-  .rail-term-scroll::-webkit-scrollbar-track { background: transparent; }
-  /* 离开列 2s 后的隐退态：变量一换即透明（无过渡） */
-  #railTerminalDir[data-quiet] { --rail-term-scrollbar-thumb: transparent; }
   /* 行：hover/选中 0ms 硬切——规则里不写 transition（写了就错） */
   .rail-term-row {
     appearance: none; border: 0; background: transparent; color: var(--text-2);
@@ -852,23 +844,11 @@
      见 wallpaper-theme.js 的 SURFACE_SPEC），栏底读成一道黑带。改挂滚动层自身的 mask：
      淡出由内容自己承担，底下是什么（栏底色 / 玻璃 / 照片）都只透出一层，任何皮肤都不会
      多叠一块，列表不满时也不再凭空画一条带。
-     第二层是滚条槽那 6px 的满不透明块：单层 mask 会把 thumb 尾部一起淡掉，而这块地方在
-     早先的色块里本就是让开的（5px 滚条 + 1px 余量）。mask 只看 alpha 通道，故用 black
-     而非色值 token——渐隐不是颜色决策。
+     mask 只看 alpha 通道，故用 black 而非色值 token。
      不吃点击、无过渡；渐隐贴的是滚动层底边而非内容行，内容滚动时它不动。 */
   .rail-term-scroll {
-    -webkit-mask-image:
-      linear-gradient(to bottom, black calc(100% - 24px), transparent),
-      linear-gradient(black, black);
-    -webkit-mask-size: 100% 100%, 6px 100%;
-    -webkit-mask-position: 0 0, right 0;
-    -webkit-mask-repeat: no-repeat;
-    mask-image:
-      linear-gradient(to bottom, black calc(100% - 24px), transparent),
-      linear-gradient(black, black);
-    mask-size: 100% 100%, 6px 100%;
-    mask-position: 0 0, right 0;
-    mask-repeat: no-repeat;
+    -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 24px), transparent);
+    mask-image: linear-gradient(to bottom, black calc(100% - 24px), transparent);
   }
   @media (prefers-reduced-motion: reduce) {
     .rail-term-group-arrow { transition: none; }
@@ -1008,22 +988,16 @@
      落点之间的空窗冒出来，窗口期覆盖不住，故改为常驻。 */
   :root body.terminal-mode .terminal-screen { overflow-x: clip; }
 
-  /* 收起态（72 图标栏）两处细节：
-     ① 隐栏内滚条——全局 ::-webkit-scrollbar 是 10px，72px 栏被啃掉七分之一还顺带把
-        居中的图标推歪（栏体 overflow-y 恒 auto，矮窗口才真滚，滚轮与键盘照常可达）；
-        展开态不隐，矮窗口时那条滚条是「栏还能滚」的线索。
-     ② 栏内图标放大一档 15→17px（约 +13%）——文字没了，
-        图标独自承担识别。主 tab 组、设置目录、栏底两钮同批（都是 .rail .rail-tab svg），
-        栏顶收起钮不吃（它另有 28px 安静钮形制，见下）。
+  /* 收起态（72 图标栏）栏内图标放大一档 15→17px：文字没了，图标独自承担识别。
+     主 tab 组、设置目录、栏底两钮同批（都是 .rail .rail-tab svg），
+     栏顶收起钮不吃（它另有 28px 安静钮形制，见下）。
      收起态在 CSS 里有两个来处，各挂一条、互不遮蔽：窄栏（<1200）是自动档默认形态，
      用 :not([data-rail="expanded"]) 把手动展开的那一档整体让开（无需再写反向召回）；
      宽档只有手动态 collapsed 才是图标栏。 :not() 提级到与手动态块同档，稳吃基座规则。 */
   @media (max-width: 1199px) {
-    :root:not([data-rail="expanded"]) .rail::-webkit-scrollbar { width: 0; }
     :root:not([data-rail="expanded"]) .rail .rail-tab svg { width: 17px; height: 17px; }
   }
   @media (min-width: 1200px) {
-    :root[data-rail="collapsed"] .rail::-webkit-scrollbar { width: 0; }
     :root[data-rail="collapsed"] .rail .rail-tab svg { width: 17px; height: 17px; }
   }
 
@@ -1157,6 +1131,7 @@
   }
   .icon-btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); }
   .icon-btn svg { width: 15px; height: 15px; display: block; }
+  #railCollapseBtn :is(#railIcoCollapse, #railIcoExpand) { width: 12.5px; height: 12.5px; }
   .icon-btn svg[hidden] { display: none !important; }
 
   /* 呼吸指示灯 */

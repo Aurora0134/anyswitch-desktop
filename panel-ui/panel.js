@@ -16505,40 +16505,11 @@ async function api(method, path, body, signal) {
       });
   }
 
-  // 滚动条指针感知的自动隐退：指针在列内 thumb 可见，离开 2s 后隐退
-  // ——变量替换瞬时消失，无淡出（写了 transition 就错）。挂栏体（#panelRail）而不是
-  // 滚动层：整列都算「在列内」，指针挪到底栏那排钮时 thumb 照旧可见。初态即隐退：
-  // 进终端视图时指针多半不在列内，不先隐就会常亮一条thumb。
-  const TERMINAL_RAIL_SCROLLBAR_LINGER_MS = 2000;
-  let terminalRailQuietTimer = null;
-  function setTerminalRailQuiet(quiet) {
-    const dir = $("railTerminalDir");
-    if (dir && typeof dir.toggleAttribute === "function") dir.toggleAttribute("data-quiet", !!quiet);
-  }
-
-  function initTerminalRailScrollbarQuiet() {
-    const rail = $("panelRail");
-    if (!rail || typeof rail.addEventListener !== "function") return;
-    setTerminalRailQuiet(true);
-    rail.addEventListener("pointerenter", () => {
-      if (terminalRailQuietTimer) { clearTimeout(terminalRailQuietTimer); terminalRailQuietTimer = null; }
-      setTerminalRailQuiet(false);
-    });
-    rail.addEventListener("pointerleave", () => {
-      if (terminalRailQuietTimer) clearTimeout(terminalRailQuietTimer);
-      terminalRailQuietTimer = setTimeout(() => {
-        terminalRailQuietTimer = null;
-        setTerminalRailQuiet(true);
-      }, TERMINAL_RAIL_SCROLLBAR_LINGER_MS);
-    });
-  }
-
   function initTerminalRail() {
     const dir = $("railTerminalDir");
     if (!dir) return;
     loadTerminalRailViewPrefs(); // 视图偏好先进状态再首渲（localStorage 读回）
     loadTerminalRailCollapsedGroups(); // 组折叠态同层读回：首帧就是存档形态，不先全展开再跳
-    initTerminalRailScrollbarQuiet();
     // 首次真实指针/键盘交互才武装 FLIP（armed 门，走捕获相）：
     // 合成点击（element.click()）不派发 pointerdown——进页首帧、自动化测量都瞬时
     // 落位。监听挂整个会话栏而非仅历史列表：新建按钮也在列内，它的首次点击同样
