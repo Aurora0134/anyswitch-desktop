@@ -21,9 +21,9 @@ Windows 10/11 x64。安装器未作代码签名，首次运行时 Windows 可能
 Anyswitch Desktop 通过 Electron 桌面主壳与托盘托管控制面板、中继与终端三个环回服务，随包附带 Node.js 与虚拟终端运行组件，安装和运行均无需管理员权限。
 
 - **安装目录**：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
-- **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（默认与早期浏览器版相互独立，不迁移或改写旧版数据与凭据）
+- **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（独立于浏览器版数据目录 `%LOCALAPPDATA%\Anyswitch`，互不迁移或改写各自的 store、凭据与配置）
 - **本地服务端口**：Panel `47920` / Relay `47921` / Terminal `47923`（仅监听 `127.0.0.1`）
-- **客户端隔离镜像**：`%LOCALAPPDATA%\Anyswitch Desktop\client-mirror`（单向隔离护栏：托管配置写入与 shim 对账限定在镜像目录内，不直接改写隔离边界之外的全局客户端配置）
+- **客户端配置与 shim**：直接管理真实用户目录下的受支持客户端配置与 `%USERPROFILE%\.config\anyswitch-bin` shim（并同步维护当前用户的 `HKCU` `Path`）。若同一台机器同时运行浏览器版与桌面版，两边会读写同一批真实客户端配置，后同步的一方会覆盖先同步的一方，需自行控制两边 Relay 的启停与同步时序
 - **开机自启与入口**：安装后可通过桌面或开始菜单快捷方式 **Anyswitch Desktop.lnk** 启动应用，或通过登录任务 **Anyswitch Desktop Panel** 登录后启动到托盘；安装根目录提供 `anyswitch.cmd` 调度入口，例如 `anyswitch.cmd src/launchers/codex-launcher.mjs`。
 
 ## 发出第一条请求
@@ -74,7 +74,7 @@ npm run build:desktop
 ## 更新与卸载
 
 - **应用内更新**：在 **设置 → 关于** 检查可用更新，或在 **设置 → 通用** 开启后台自动下载；更新包下载后会校验发布清单与 Ed25519 签名，并由用户在关于页确认「立即更新」后执行安装与回滚保护。若更新确认后出现未完成状态，可按 [桌面更新与离线恢复](docs/desktop-updates.md#安装结果未确认时的离线恢复) 处理。
-- **卸载**：卸载前请先从托盘菜单退出 **Anyswitch Desktop**。卸载程序会清理自身创建的快捷方式、**Anyswitch Desktop Panel** 登录任务与安装目录，用户数据、凭据和 `client-mirror` 保留在 `%LOCALAPPDATA%\Anyswitch Desktop`。
+- **卸载**：卸载前请先从托盘菜单退出 **Anyswitch Desktop**。卸载程序会清理自身创建的快捷方式、**Anyswitch Desktop Panel** 登录任务与安装目录，用户数据与凭据保留在 `%LOCALAPPDATA%\Anyswitch Desktop`。
 
 ## 相关文档
 

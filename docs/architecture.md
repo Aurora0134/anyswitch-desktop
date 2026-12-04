@@ -22,7 +22,6 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 │    prompts.json      —— 提示词预设与端点开关                         │
 │    skills.json       —— Skills 仓库配置                              │
 │    relay-token*      —— 本地环回服务鉴权令牌与轮换链                 │
-│    client-mirror\    —— 桌面端客户端配置写入与 shim 隔离镜像         │
 └───────┬───────────────────────────────────┬──────────────────────────┘
         │ 只读 + 请求时解密                  │ 只读（同步写各家配置）
         ▼                                   ▼
@@ -44,7 +43,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 - **Desktop Shell**：`desktop/main.cjs` 与 `desktop/runtime.cjs` 负责单实例锁、托盘控制、内嵌面板窗口与受控子进程管理，并通过 `desktop/updater.cjs` 承接签名校验的桌面应用更新。
 - **relay**：启动后读 `store.json`，把客户端请求路由到对应上游；不持有任何持久秘密，会话 token 随进程生灭。
-- **端点配置写手**：store 变更即把托管渠道（号池归并后）整体重建进各家配置文件（受桌面写入隔离护栏 `src/shared/desktop-client-guardrail.mjs` 约束）。
+- **端点配置写手**：store 变更即把托管渠道（号池归并后）整体重建进各家真实用户配置文件（如 `~/.codex/config.toml`、`~/.config/opencode/opencode.json` 等），行为与 Web 版生产直管一致；`src/shared/desktop-client-guardrail.mjs` 中的隔离镜像开关默认关闭。
 - 解耦点就是 store：管理面（panel）写、relay 与配置写手读，路由完全由 store 决定（不内置任何 provider 列表）。
 
 ## 3. 核心特性
@@ -118,7 +117,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `desktop/main.cjs` / `desktop/runtime.cjs` / `desktop/runtime-host.mjs` — Electron 主壳与服务运行时宿主：管理桌面单实例锁、托盘、主窗口与 `panel`（47920）/ `relay`（47921）/ `terminal`（47923）子进程。
 - `desktop/desktop-dispatch.mjs` — `anyswitch.cmd` 入口的桌面调度器：注入 `ANYSWITCH_INSTALL_ROOT`、`ANYSWITCH_APP_ROOT`、桌面端口与版本构建身份，拉起 `src/.../*.mjs` 启动器。
 - `desktop/updater.cjs` / `desktop/update-provider.cjs` / `desktop/update-manifest.cjs` / `desktop/update-recovery.mjs` — Anyswitch Desktop 自更新面：从安装包内配置读取更新源与 Ed25519 公钥，通过 `electron-updater` 校验签名、暂存下载、并在用户确认「应用更新」后保留离线恢复事务执行安装。
-- `src/shared/desktop-runtime.mjs` / `src/shared/desktop-client-guardrail.mjs` — 桌面常量与运行环境契约（数据根 `Anyswitch Desktop`、安装根 `Programs\Anyswitch Desktop`、端口 `47920/47921/47923`、隔离沙箱与 `client-mirror` 写入护栏）。
+- `src/shared/desktop-runtime.mjs` / `src/shared/desktop-client-guardrail.mjs` — 桌面常量与运行环境契约（数据根 `Anyswitch Desktop`、安装根 `Programs\Anyswitch Desktop`、端口 `47920/47921/47923`、测试隔离沙箱契约与默认关闭的历史护栏开关）。
 - `src/relay/relay-host.mjs` — 常驻 relay 宿主（`127.0.0.1:47921`）。同时是唯一把运行日志落盘的进程（`logs/relay-host.log`），运行日志开关的活闸门装在这里；崩溃记录（`uncaughtException` / `unhandledRejection` 经 `appendCrashLog`）走直写路径，不受开关管。
 - `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 停止时面板仍可用。
 - `src/panel/panel.mjs` — 面板路由（`/panel` 与 `/panel/api/*`），与 `desktop/runtime.cjs` 协同处理应用信息、托盘/IPC 更新路由（`/panel/api/updates*`、`/panel/api/self-update*`）、开机自启（`/panel/api/autostart*`）、桌面快捷方式（`/panel/api/desktop-shortcut/create`）、客户端环境检测与升级（`/panel/api/environment*`）及 store/stats/skills/presets/terminal 接口。
@@ -146,7 +145,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/launchers/qoder-cdp-refresh.mjs` — Qoder 模型目录重载：带只绑 127.0.0.1 的 DevTools 端口拉起并通知渲染进程重载目录（尽力而为，不阻塞启动）。
 - opencode 启动器经 `writeOpencodeConfig` 同步 `~/.config/opencode/opencode.json`、注入 `ANYSWITCH_AGENT_INSTANCE`（`<cwd基名>-<launcher pid>`），直启无该环境变量时由 relay 走 socket→PID 兜底。
 - 消费侧（collector.startRequest 内的 `normalizeInstanceId`）按进程血缘将 `<cwd基名>-<launcher pid>` 归一为规范的 `<agentId>-<客户端pid>`。
-- `src/launchers/kimi-merge-config.mjs` / `zcode-merge-config.mjs` / `dsh-merge-config.mjs` / `pi-merge-models.mjs` / `qoder-merge-config.mjs` / `opencode-merge-config.mjs` / `grok-merge-config.mjs` / `workbuddy-merge-models.mjs` — 各家客户端配置合并（写入位置受 `client-mirror` 隔离护栏约束）。
+- `src/launchers/kimi-merge-config.mjs` / `zcode-merge-config.mjs` / `dsh-merge-config.mjs` / `pi-merge-models.mjs` / `qoder-merge-config.mjs` / `opencode-merge-config.mjs` / `grok-merge-config.mjs` / `workbuddy-merge-models.mjs` — 各家客户端配置合并（直接写入真实用户配置目录；未显式传入沙箱覆盖时与 Web 版生产直管路径一致）。
 - `src/launchers/codex-merge-config.mjs` — codex 客户端配置合并：写入 `~/.codex/config.toml` 的 `[model_providers.anyswitch-*]` 表并生成模型目录 `~/.codex/model-catalogs/anyswitch-models.json`（模板取自 `codex-model-catalog-template.json`）。
 - `src/launchers/merge-common.mjs` — sidecar 读写契约：记录 anyswitch 托管了哪些条目，解除托管时据此精确剥离、不碰用户自有条目。
 - 不经启动器直接启动客户端（例如在终端里跑 `kimi`）时，直连请求由 relay 侧 socket→PID 兜底归组，实例 id 形如 `kimi-<PID>`。
@@ -167,7 +166,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/dpapi.mjs` / `dpapi.ps1` — DPAPI 桥：`protect(plaintext, providerId)` / `unprotect(ciphertext, providerId)`，不缓存不记录、自分配缓冲区退出清零；使用单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`。失败仅返固定错误码，绝不回显底层文本。
 - `src/launchers/pi-relay-token.mjs` — 常驻 relay 令牌的生成与读取：在数据根下管理 `relay-token`、`relay-token-chain.json` 与 `relay-token-usage.json`（每 7 天轮换、闲置 24 小时退役、最多保留 8 代），供无法自带鉴权头的客户端复用。
 - `src/ops/backup-location.mjs` — 配置备份目录迁移与 EXDEV 安全回退管理。
-- `src/agents/shim-manager.mjs` / `src/agents/shim-reconcile.mjs` — 管理安装根目录下的分发入口 `anyswitch.cmd` 与客户端镜像侧 shim 状态对账。
+- `src/agents/shim-manager.mjs` / `src/agents/shim-reconcile.mjs` — 管理安装根目录下的分发入口 `anyswitch.cmd` 与真实用户目录 `%USERPROFILE%\.config\anyswitch-bin` 下的客户端 shim、`HKCU` `Path` 状态对账及 `WM_SETTINGCHANGE` 环境广播。
 - `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `tools/sign-desktop-update.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、NSIS 安装恢复脚本与更新包签名工具。
 
 ## 5. 安全模型（概要）
@@ -176,4 +175,4 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - **`store.json` 不含秘密**：schema 校验递归拒绝任何类似密钥的字段；唯一关联是通过严格路径校验的 `credentialFile`（禁止穿越、盘符、UNC 与设备名）。
 - **fail-closed**：无默认 provider、无模糊匹配、解密失败不回退；错误信息泛化，不泄露 URL、凭据、响应体与栈。
 - **仅环回**：relay / panel / terminal 只监听 `127.0.0.1`（默认端口 `47921` / `47920` / `47923`），panel 写接口只认本地面板（可信 `Origin`/`Referer` + `X-AnySwitch-Panel`）；强制 `NO_PROXY`；relay 与 terminal 宿主使用数据根下的 `relay-token` 鉴权（每 7 天自动轮换一代、闲置 24 小时退役、最多保留 8 代）；per-process 会话 token 由 CSPRNG 生成、不落盘不记录。
-- **不直接落盘第三方全局配置之外的敏感信息**：对外部客户端的写操作受桌面隔离护栏（`client-mirror`）约束，且删除/恢复事务先写日志、再操作 store 与密文。
+- **不将上游凭据落盘到外部客户端配置**：对各受管客户端只写入指向本地 relay（`127.0.0.1:47921`）的路由条目与本地 `relay-token`，真实上游 API Key 仅保留在受 DPAPI 保护的桌面数据根内；且删除/恢复事务先写日志、再操作 store 与密文。

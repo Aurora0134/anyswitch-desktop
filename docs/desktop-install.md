@@ -12,11 +12,11 @@
 anyswitch.cmd src/launchers/codex-launcher.mjs
 ~~~
 
-当前桌面版使用单向隔离护栏：客户端配置写入与 shim 镜像到 `%LOCALAPPDATA%\Anyswitch Desktop\client-mirror`，不直接改写隔离边界之外的全局客户端环境。
+桌面版直接管理当前用户目录下的真实受支持客户端配置（如 `~/.codex/config.toml`、`~/.config/opencode/opencode.json` 等）与 `%USERPROFILE%\.config\anyswitch-bin` shim，并同步更新当前用户的 `HKCU` `Path` 与广播环境变更，行为与 Web 版一致。数据根（`%LOCALAPPDATA%\Anyswitch Desktop`）、安装根、DPAPI 熵与服务端口（`47920/47921/47923`）仍与 Web 版相互独立；若同一台机器同时运行 Web 版与桌面版，两者会读写同一批真实客户端配置文件，后同步的一方会覆盖先同步的一方，需自行控制两边 Relay 的启停与同步时序。
 
 ## 卸载
 
-卸载前请先从托盘退出应用。卸载会清理本安装拥有的 **Anyswitch Desktop.lnk** 和 **Anyswitch Desktop Panel** 登录任务，并删除桌面程序文件；若快捷方式或任务已被用户改写，卸载会保留它。默认保留 `%LOCALAPPDATA%\Anyswitch Desktop` 中的用户数据、凭据和客户端镜像。只有在卸载向导中勾选 **卸载时删除当前用户的 Anyswitch Desktop 数据**，才会删除运行卸载程序的 Windows 用户的这份数据。
+卸载前请先从托盘退出应用。卸载会清理本安装拥有的 **Anyswitch Desktop.lnk** 和 **Anyswitch Desktop Panel** 登录任务，并删除桌面程序文件；若快捷方式或任务已被用户改写，卸载会保留它。默认保留 `%LOCALAPPDATA%\Anyswitch Desktop` 中的用户数据与凭据。只有在卸载向导中勾选 **卸载时删除当前用户的 Anyswitch Desktop 数据**，才会删除运行卸载程序的 Windows 用户的这份数据。
 
 ## 从源码打包
 

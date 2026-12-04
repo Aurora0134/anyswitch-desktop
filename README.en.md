@@ -21,9 +21,9 @@ Windows 10/11 x64. The installer is unsigned, so Windows may display an unknown-
 Anyswitch Desktop runs an Electron shell and system tray that manage three local loopback services (panel, relay, and terminal). The installer bundles Node.js and virtual terminal components and installs per-user without administrator privileges.
 
 - **Install directory**: `%LOCALAPPDATA%\Programs\Anyswitch Desktop`
-- **User data directory**: `%LOCALAPPDATA%\Anyswitch Desktop` (isolated from earlier browser-based editions; existing legacy data and credentials are neither read nor migrated)
+- **User data directory**: `%LOCALAPPDATA%\Anyswitch Desktop` (separate from the browser edition's `%LOCALAPPDATA%\Anyswitch`; stores, credentials, and settings are neither read nor migrated across editions)
 - **Local service ports**: Panel `47920` / Relay `47921` / Terminal `47923` (bound to `127.0.0.1` only)
-- **Client isolation mirror**: `%LOCALAPPDATA%\Anyswitch Desktop\client-mirror` (one-way isolation guardrail confining managed config writes and shim reconciliation to the mirror root without touching global client configs outside the boundary)
+- **Client configs and shims**: Directly manages supported client configurations under the real user profile and shims under `%USERPROFILE%\.config\anyswitch-bin` (maintaining the per-user `HKCU` `Path`). If both the browser edition and desktop edition run on the same machine, both write to the same real client configs and the later sync overwrites the earlier one; manage relay start/stop and sync order accordingly
 - **Launch & autostart entries**: After installation, launch from the desktop or Start menu shortcut **Anyswitch Desktop.lnk**, or start to the tray on sign-in via the **Anyswitch Desktop Panel** scheduled task. The install root also provides `anyswitch.cmd`, for example `anyswitch.cmd src/launchers/codex-launcher.mjs`.
 
 ## Send your first request
@@ -74,7 +74,7 @@ The setup executable is written to `dist/desktop/anyswitch-desktop-v<version>-wi
 ## Updates and uninstall
 
 - **In-app updates**: Check for updates in **Settings → About**, or enable background downloads under **Settings → General**. Downloaded updates verify the release manifest and Ed25519 signature, wait for confirmation before installing, and retain rollback metadata. If an update stops in an unconfirmed state, follow the [offline recovery steps](docs/desktop-updates.md#安装结果未确认时的离线恢复).
-- **Uninstall**: Exit **Anyswitch Desktop** from the tray menu before uninstalling. The uninstaller removes shortcuts it created, the **Anyswitch Desktop Panel** scheduled task, and the application files, while preserving user data, credentials, and `client-mirror` in `%LOCALAPPDATA%\Anyswitch Desktop`.
+- **Uninstall**: Exit **Anyswitch Desktop** from the tray menu before uninstalling. The uninstaller removes shortcuts it created, the **Anyswitch Desktop Panel** scheduled task, and the application files, while preserving user data and credentials in `%LOCALAPPDATA%\Anyswitch Desktop`.
 
 ## Documentation
 
