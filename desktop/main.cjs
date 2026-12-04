@@ -124,6 +124,7 @@ async function launchDesktop({
   let wantVisible = !options.tray;
   let record = null;
   let panel = null;
+  let panelUnavailable = false;
   let tray = null;
   let runtime = null;
   let updater = null;
@@ -186,14 +187,55 @@ async function launchDesktop({
     });
   }
 
+  function canShow(current) {
+    const { window } = current;
+    if (!current.documentReady || window.isDestroyed()) return false;
+    const contents = window.webContents;
+    return !contents.isDestroyed() && validDocument(contents.mainFrame);
+  }
+
   function showOnLoad(current) {
     const { window } = current;
-    if (wantVisible && !shutdownTask && !window.isDestroyed() && !window.isMinimized() && !window.isVisible()) window.show();
+    if (wantVisible && !shutdownTask && canShow(current) && !window.isMinimized() && !window.isVisible()) window.show();
   }
 
   function loadSplash(current) {
-    current.splashLoading = current.window.loadFile(SPLASH_PATH).then(() => showOnLoad(current), report);
+    if (current.splashLoading) return current.splashLoading;
+    current.splashStarted = true;
+    current.documentReady = false;
+    current.splashLoading = (async () => {
+      await current.window.loadFile(SPLASH_PATH);
+      current.documentReady = !current.window.isDestroyed() && current.window.webContents.getURL() === SPLASH_URL;
+    })().catch(report).finally(() => { current.splashLoading = null; });
     return current.splashLoading;
+  }
+
+  function showFallback(current) {
+    void loadSplash(current).then(() => showOnLoad(current));
+  }
+
+  async function loadWithFirstPaint(window, load) {
+    const contents = window.webContents;
+    let painted, failed, timeout;
+    const firstPaint = new Promise(resolve => {
+      painted = resolve;
+      window.once("ready-to-show", painted);
+    });
+    const failure = new Promise((_, reject) => {
+      failed = () => reject(new Error("Desktop panel renderer stopped before it was ready"));
+      window.once("closed", failed);
+      contents.once("render-process-gone", failed);
+      // A stalled first navigation or paint falls back; it never reveals an empty window.
+      timeout = setTimeout(() => reject(new Error("Desktop panel did not become ready")), 15_000);
+    });
+    try {
+      await Promise.race([Promise.all([load(), firstPaint]), failure]);
+    } finally {
+      clearTimeout(timeout);
+      window.removeListener("ready-to-show", painted);
+      window.removeListener("closed", failed);
+      contents.removeListener("render-process-gone", failed);
+    }
   }
 
   function loadPanel(current, recovering = false) {
@@ -202,6 +244,8 @@ async function launchDesktop({
       await current.splashLoading;
       if (current.window.isDestroyed() || (shutdownTask && !recovering)) throw new Error("Desktop window closed during startup");
       const contents = current.window.webContents;
+      current.documentReady = false;
+      const firstDocument = !current.panelNavigationStarted && !current.splashStarted;
       let succeeded = false;
       const navigated = (event, url, code) => {
         succeeded = isPanelUrl(event.url ?? url?.url ?? url) && (event.httpResponseCode ?? url?.httpResponseCode ?? code) === 200;
@@ -214,8 +258,17 @@ async function launchDesktop({
           target.searchParams.set("startup", "1");
         }
         current.panelNavigationStarted = true;
-        await current.window.loadURL(target.href);
-        if (!succeeded || !isPanelUrl(contents.getURL())) throw new Error("Desktop panel did not load");
+        const load = async () => {
+          await current.window.loadURL(target.href);
+          if (!succeeded || !isPanelUrl(contents.getURL())) throw new Error("Desktop panel did not load");
+        };
+        // Electron only signals the first paint once. Recovery and retries use the validated load.
+        if (firstDocument) await loadWithFirstPaint(current.window, load);
+        else await load();
+        if (current.window.isDestroyed() || contents.isDestroyed() || !validDocument(contents.mainFrame, true)) {
+          throw new Error("Desktop panel is unavailable");
+        }
+        current.documentReady = true;
       } finally {
         contents.removeListener("did-navigate", navigated);
       }
@@ -235,7 +288,10 @@ async function launchDesktop({
       },
     });
     window.removeMenu();
-    const current = record = { window, panelLoading: null, splashLoading: null, panelNavigationStarted: false };
+    const current = record = {
+      window, panelLoading: null, splashLoading: null, panelNavigationStarted: false,
+      splashStarted: false, documentReady: false,
+    };
     const contents = window.webContents;
     const navigationAllowed = url => isPanelUrl(url) || (!panel && url === SPLASH_URL);
     const guardNavigation = (event, details, _isInPlace, isMainFrame) => {
@@ -262,18 +318,19 @@ async function launchDesktop({
     }
     window.on("maximize", sendMaximized);
     window.on("unmaximize", sendMaximized);
-    if (!panel) void loadSplash(current);
     return current;
   }
 
   function openWindow() {
     if (shutdownTask) return;
     wantVisible = true;
-    if (!desktopReady) return;
+    // Before the service settles there is no document to present. Keep only the open intent.
+    if (!desktopReady || (!panel && !panelUnavailable)) return;
     const current = ensureWindow();
     if (panel && !current.panelLoading) void loadPanel(current).catch(error => handlePanelLoadFailure(current, error));
+    if (!panel && panelUnavailable && !current.splashLoading && !canShow(current)) showFallback(current);
     const { window } = current;
-    if (validDocument(window.webContents.mainFrame)) {
+    if (canShow(current)) {
       if (window.isMinimized()) window.restore();
       window.show();
       window.focus();
@@ -284,7 +341,7 @@ async function launchDesktop({
     if (shutdownTask || current.window.isDestroyed()) return;
     report(error);
     current.panelLoading = null;
-    void loadSplash(current);
+    showFallback(current);
   }
 
   async function restoreRelay() {
@@ -318,17 +375,21 @@ async function launchDesktop({
 
   async function recoverAfterFailedShutdown(relayWasRunning) {
     panel = null;
+    panelUnavailable = false;
     refreshTray();
     function showSplash(current) {
       if (!current || current.window.isDestroyed()) return;
       current.panelLoading = null;
-      void loadSplash(current);
+      showFallback(current);
     }
     try {
       panel = getPanelTarget(runtime, await runtime.start(), build);
     } catch (error) {
       report(error);
-      if (!await retryStopAndQuit()) showSplash(record);
+      if (!await retryStopAndQuit()) {
+        panelUnavailable = true;
+        showSplash(record ?? (wantVisible ? ensureWindow() : null));
+      }
       return;
     }
     refreshTray();
@@ -365,7 +426,10 @@ async function launchDesktop({
       }
       quitAfterStop();
     }).catch(error => {
-      if (!quitAllowed) shutdownTask = null;
+      if (!quitAllowed) {
+        shutdownTask = null;
+        if (record) showOnLoad(record);
+      }
       throw error;
     });
     return shutdownTask;
@@ -448,7 +512,6 @@ async function launchDesktop({
   tray.on("double-click", openWindow);
   refreshTray();
   desktopReady = true;
-  if (wantVisible) openWindow();
 
   try {
     runtime = createRuntime({
@@ -486,7 +549,12 @@ async function launchDesktop({
       healthPublished = true;
     }
   } catch (error) {
-    if (!shutdownTask) report(error);
+    if (shutdownTask || quitAllowed) return;
+    report(error);
+    if (!panel) {
+      panelUnavailable = true;
+      if (wantVisible) showFallback(ensureWindow());
+    }
   }
 }
 
