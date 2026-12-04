@@ -208,7 +208,13 @@ async function launchDesktop({
       };
       contents.on("did-navigate", navigated);
       try {
-        await current.window.loadURL(panel.href);
+        const target = new URL(panel.href);
+        // 仅首次前台导航消费开屏标记；健康证明、托盘链接及恢复继续使用原地址。
+        if (!current.panelNavigationStarted && wantVisible && !recovering && !target.searchParams.has("startup")) {
+          target.searchParams.set("startup", "1");
+        }
+        current.panelNavigationStarted = true;
+        await current.window.loadURL(target.href);
         if (!succeeded || !isPanelUrl(contents.getURL())) throw new Error("Desktop panel did not load");
       } finally {
         contents.removeListener("did-navigate", navigated);
@@ -229,7 +235,7 @@ async function launchDesktop({
       },
     });
     window.removeMenu();
-    const current = record = { window, panelLoading: null, splashLoading: null };
+    const current = record = { window, panelLoading: null, splashLoading: null, panelNavigationStarted: false };
     const contents = window.webContents;
     const navigationAllowed = url => isPanelUrl(url) || (!panel && url === SPLASH_URL);
     const guardNavigation = (event, details, _isInPlace, isMainFrame) => {
