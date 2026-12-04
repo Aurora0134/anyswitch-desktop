@@ -26,7 +26,7 @@ import { storePaths } from "../store/store-io.mjs";
 import { defaultSettingsPath, createLoggingEnabledGate, relayDataRoot } from "../relay/relay-settings.mjs";
 import { reconcileShims } from "../agents/shim-reconcile.mjs";
 import { ensureTerminalHost } from "../terminal/terminal-process-manager.mjs";
-import { desktopMode, desktopRestricted, desktopIsolated, desktopPorts, serveDesktopIdentity } from "../shared/desktop-runtime.mjs";
+import { desktopMode, desktopRestricted, desktopPorts, desktopClientSyncAllowed, serveDesktopIdentity } from "../shared/desktop-runtime.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 export const PANEL_PORT = desktopPorts.panel;
@@ -239,9 +239,22 @@ export async function startPanelHost(options = {}) {
   rotateLogIfNeeded(logPath);
   teeStderrToFile(logPath);
   installCrashLog(logPath);
-  // 垫片对账真实现默认在此注入（createPanelServer 与路由器的默认都是不注入
-  // 即不触发——测试安全边界，注入语义见 panel.mjs）。
-  const reconcileShimsFn = desktopIsolated ? null : (options.reconcileShimsFn ?? reconcileShims);
+  // 注入的测试实现默认保留。桌面端真实对账延后到生产客户端同步授权后；
+  // web 模式仍在面板启动时对账。
+  const reconcileShimsFn = options.reconcileShimsFn ?? reconcileShims;
+  let shimsReconciled = false;
+  async function reconcileShimsWhenAuthorized() {
+    if (!reconcileShimsFn || shimsReconciled || (desktopMode && !desktopClientSyncAllowed())) return;
+    shimsReconciled = true;
+    try {
+      const shimReport = await reconcileShimsFn({
+        log: (level, message) => logger[level]?.(message),
+      });
+      if (!shimReport?.ok) logger.warn("shims: left as-is (non-fatal): " + (shimReport?.reason ?? "unknown reason"));
+    } catch (err) {
+      logger.warn("shim reconcile failed (non-fatal): " + err.message);
+    }
+  }
   const { server, logger, metricsCollector, router } = createPanelServer({ ...options, reconcileShimsFn });
   const paths = options.paths ?? storePaths();
   const preferredPort = options.port ?? PANEL_PORT;
@@ -263,16 +276,7 @@ export async function startPanelHost(options = {}) {
   // 垫片对账：门牌跟随接线状态（shim-reconcile.mjs 头注释——「垫片随产品安
   // 装」语义）。升级路径也靠这一轮自愈：换树后新面板宿主起来，≤0.7.0 旧形态
   // 门牌就地改写成新路径。外围设施姿态与自启对账一致：失败记日志，不挡面板。
-  if (reconcileShimsFn) try {
-    const shimReport = await reconcileShimsFn({
-      log: (level, message) => logger[level]?.(message),
-    });
-    if (!shimReport?.ok) {
-      logger.warn(`shims: left as-is (non-fatal): ${shimReport?.reason ?? "unknown reason"}`);
-    }
-  } catch (err) {
-    logger.warn(`shim reconcile failed (non-fatal): ${err.message}`);
-  }
+  await reconcileShimsWhenAuthorized();
 
   const shutdown = async (signal) => {
     logger.info(`${signal} received, closing panel host`);
@@ -297,12 +301,14 @@ export async function startPanelHost(options = {}) {
   if (desktopMode) {
     void discoverTerminalBackend(paths.root, { logger, ensureFn: options.ensureTerminalHostFn });
     if (!desktopRestricted) setImmediate(() => router.prewarmColdScans());
-    if (!desktopIsolated && process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC !== "1") {
+    if (!desktopRestricted && !desktopClientSyncAllowed()) {
       process.on("message", message => {
-        if (message?.type === "client-sync-authorized" && process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC !== "1") {
-          process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC = "1";
-          setImmediate(() => router.prewarmColdScans());
-        }
+        if (message?.type !== "client-sync-authorized" || process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC === "1") return;
+        process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC = "1";
+        setImmediate(() => {
+          router.prewarmColdScans();
+          void reconcileShimsWhenAuthorized();
+        });
       });
     }
   }

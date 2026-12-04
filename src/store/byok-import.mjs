@@ -871,7 +871,7 @@ export function createByokImportService({
 
     // Local removal only ever runs on entries that actually imported, and only
     // when the user kept the delete-local checkbox on. Pass the same env so
-    // the desktop guardrail rejects writes outside client-mirror.
+    // the desktop guardrail rejects writes outside client-mirror while isolation is enabled.
     let removed = [];
     let removeFailed = [];
     let backupDir = null;
