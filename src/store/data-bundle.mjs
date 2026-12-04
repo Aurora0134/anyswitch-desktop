@@ -445,11 +445,15 @@ export function createDataBundleService({
     } catch {
       return { ok: false, error: "包里的 manifest.json 不是合法 JSON" };
     }
-    if (manifest?.edition !== DESKTOP_EDITION) {
+    const isWebBundle = manifest?.edition === undefined;
+    if (manifest?.edition !== DESKTOP_EDITION && !isWebBundle) {
       return { ok: false, error: "仅支持导入 Anyswitch Desktop 导出包" };
     }
     if (manifest.format !== BUNDLE_FORMAT) {
       return { ok: false, error: `包格式版本 ${manifest?.format ?? "未知"}，当前程序只认 ${BUNDLE_FORMAT}` };
+    }
+    if (isWebBundle && !Array.isArray(manifest.skippedCredentials)) {
+      return { ok: false, error: "仅支持导入 Anyswitch Desktop 导出包" };
     }
     const storeText = readTextIfExists(join(dir, "store.json"));
     if (storeText === null) return { ok: false, error: "包里缺 store.json" };
@@ -482,6 +486,35 @@ export function createDataBundleService({
         }
       }
     }
+    const webSkippedProviderIds = new Set();
+    const clearedCredentialRefs = new Set();
+    if (isWebBundle) {
+      const skipped = manifest.skippedCredentials;
+      if (!Array.isArray(skipped)) return { ok: false, error: "包里的 manifest.json 跳过密钥清单不合法" };
+      for (const entry of skipped) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.providerId !== "string" || !entry.providerId || !parsedStore.providers?.[entry.providerId] || webSkippedProviderIds.has(entry.providerId)) {
+          return { ok: false, error: "包里的 manifest.json 跳过密钥清单不合法" };
+        }
+        webSkippedProviderIds.add(entry.providerId);
+      }
+      for (const providerId of webSkippedProviderIds) {
+        const provider = parsedStore.providers[providerId];
+        if (credentials.entries.some((credential) => credential?.providerId === providerId)) {
+          return { ok: false, error: "包里的 manifest.json 跳过密钥清单与凭据内容冲突" };
+        }
+        if (typeof provider.credentialFile === "string" && provider.credentialFile) {
+          delete provider.credentialFile;
+          clearedCredentialRefs.add(providerId);
+        }
+      }
+    }
+    const compatibilityNotices = [];
+    if (isWebBundle && Object.hasOwn(parsedStore, "clientPolicies")) {
+      compatibilityNotices.push("Web 专有策略会保留为配置数据，Desktop 当前不会应用该策略。");
+    }
+    if (clearedCredentialRefs.size > 0) {
+      compatibilityNotices.push("导出时缺少的 API 密钥不会沿用本机旧密钥，导入后需重新配置。");
+    }
     const skillDirs = topLevelDirs(join(dir, SKILLS_DIR_NAME));
     const promptsText = readTextIfExists(join(dir, "prompts.json"));
     return {
@@ -491,6 +524,7 @@ export function createDataBundleService({
       store: parsedStore,
       credentialEntries: credentials.entries,
       summary: {
+        compatibilityNotices,
         createdAt: manifest.createdAt ?? null,
         sourceComputer: manifest.source?.computerName ?? null,
         storeVersion: parsedStore.version,
@@ -554,7 +588,7 @@ export function createDataBundleService({
     try {
       const checked = inspectBundle(dir);
       if (!checked.ok) return { ok: false, error: checked.error };
-      const store = JSON.parse(readFileSync(join(dir, "store.json"), "utf8"));
+      const store = checked.store;
 
       // 预览阶段已经把明文密钥从暂存里摘走、放进票据内存（见 liftCredentialsOut）；
       // 只有票据由外部直接构造（测试替身）时才可能还得读盘。两边都没有，就当我

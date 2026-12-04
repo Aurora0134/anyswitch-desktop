@@ -163,12 +163,14 @@ function validateProvider(providerId, provider, errors) {
   if (provider.protocol !== "openai-compatible") {
     errors.push(`${where}.protocol: must be "openai-compatible"`);
   }
-  if (typeof provider.credentialFile !== "string" || provider.credentialFile.length === 0) {
-    errors.push(`${where}.credentialFile: must be a non-empty string`);
-  } else {
-    const ref = validateCredentialRef(provider.credentialFile);
-    if (!ref.valid) {
-      errors.push(`${where}.credentialFile: ${ref.reason}`);
+  if (provider.credentialFile !== undefined) {
+    if (typeof provider.credentialFile !== "string" || provider.credentialFile.length === 0) {
+      errors.push(`${where}.credentialFile: must be a non-empty string when present`);
+    } else {
+      const ref = validateCredentialRef(provider.credentialFile);
+      if (!ref.valid) {
+        errors.push(`${where}.credentialFile: ${ref.reason}`);
+      }
     }
   }
   const validDiscovered = provider.discovered !== null && typeof provider.discovered === "object" && !Array.isArray(provider.discovered);
@@ -477,6 +479,25 @@ function validateRoutingChains(store, errors) {
   }
 }
 
+function validateClientPolicies(clientPolicies, errors) {
+  if (clientPolicies === undefined) return;
+  if (clientPolicies === null || typeof clientPolicies !== "object" || Array.isArray(clientPolicies)) {
+    errors.push("clientPolicies: must be an object when present");
+    return;
+  }
+  const opencode = clientPolicies.opencode;
+  if (opencode === undefined) return;
+  if (opencode === null || typeof opencode !== "object" || Array.isArray(opencode)) {
+    errors.push("clientPolicies.opencode: must be an object when present");
+    return;
+  }
+  const exceptions = opencode.literalCredentialExceptions;
+  if (exceptions === undefined) return;
+  if (!Array.isArray(exceptions) || exceptions.some((entry) => typeof entry !== "string")) {
+    errors.push("clientPolicies.opencode.literalCredentialExceptions: must be an array of strings");
+  }
+}
+
 export function validateStore(store) {
   const errors = [];
   if (store === null || typeof store !== "object" || Array.isArray(store)) {
@@ -485,9 +506,7 @@ export function validateStore(store) {
   if (store.version !== 2) {
     errors.push(`version: must be 2`);
   }
-  if (Object.hasOwn(store, "clientPolicies")) {
-    errors.push("clientPolicies: is not supported in desktop store");
-  }
+  validateClientPolicies(store.clientPolicies, errors);
   if (store.providers === null || typeof store.providers !== "object" || Array.isArray(store.providers)) {
     errors.push(`providers: must be an object`);
   } else {

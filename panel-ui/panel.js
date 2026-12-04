@@ -3771,7 +3771,7 @@ async function api(method, path, body, signal) {
       modalError.hidden = true;
       const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
       show(modalSummary, "", `已读取包内容：${from}${timeText(result.createdAt)}`);
-      showMeta(modalMeta, countsText(result.counts));
+      showMeta(modalMeta, [countsText(result.counts), ...(result.compatibilityNotices ?? [])].filter(Boolean).join(" · "));
       repoLine.hidden = true;
       customItem.hidden = true;
       defaultItem.hidden = true;
