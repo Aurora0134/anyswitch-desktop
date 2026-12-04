@@ -1,9 +1,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-// Single production conversion switch: set false only when external clients
-// are intentionally allowed to share the desktop install's user profile.
-export const DESKTOP_CLIENT_ISOLATION_GUARDRAIL = true;
+// The production transition is complete: external clients and the desktop install
+// share the real user configuration directories. The mirroring code is retained but disabled.
+export const DESKTOP_CLIENT_ISOLATION_GUARDRAIL = false;
 const GUARDED_DESKTOP_ROOT = Symbol("anyswitch.guardedDesktopRoot");
 
 export function isDesktopClientGuardrailActive(env = process.env) {
