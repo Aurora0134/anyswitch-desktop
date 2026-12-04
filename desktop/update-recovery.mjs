@@ -249,23 +249,39 @@ public static class DesktopSetup {
     }
 }
 '@
+  function Test-PathWithin([string]$Path, [string]$Parent) {
+    return $Path.Equals($Parent, [StringComparison]::OrdinalIgnoreCase) -or
+      $Path.StartsWith($Parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+  }
+  $root = $env:ANYSWITCH_UPDATE_DESTINATION
+  if ($root -notmatch '^[a-z]:\\.+' -or $root -ine [IO.Path]::GetFullPath($root)) {
+    throw 'Unexpected Desktop installation path.'
+  }
+  # Check Windows' known folders again before running either installer.
+  foreach ($folder in @('ProgramFiles', 'ProgramFilesX86')) {
+    $protected = [Environment]::GetFolderPath($folder)
+    if ($protected -and ((Test-PathWithin $root $protected) -or (Test-PathWithin $protected $root))) {
+      throw 'Unexpected Desktop installation path.'
+    }
+  }
   $receipt = $env:ANYSWITCH_UPDATE_PAIR_RECEIPT
   $journalPath = ''
   $journal = ''
   if ($receipt) {
     $local = [Environment]::GetFolderPath('LocalApplicationData')
-    $root = $env:ANYSWITCH_UPDATE_DESTINATION
-    if (-not $local -or $root -ine (Join-Path $local 'Programs\Anyswitch Desktop')) {
+    if (-not $local) { throw 'Unexpected Desktop rollback path.' }
+    $data = Join-Path $local 'Anyswitch Desktop'
+    if ((Test-PathWithin $root $data) -or (Test-PathWithin $data $root)) {
       throw 'Unexpected Desktop rollback path.'
     }
-    $journalPath = Join-Path $local 'Anyswitch Desktop\desktop-install\desktop-install-transaction.json'
+    $journalPath = Join-Path $data 'desktop-install\desktop-install-transaction.json'
     $journal = @{
       schema = 1; sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; installRoot = $root;
       instance = 'vol-' + $env:ANYSWITCH_UPDATE_EXPECTED_VOLUME + '-file-' + $env:ANYSWITCH_UPDATE_EXPECTED_FILE_ID;
       phase = 'rollback'; old = ConvertFrom-Json $receipt; new = ConvertFrom-Json $env:ANYSWITCH_UPDATE_INCOMING_RECEIPT
     } | ConvertTo-Json -Compress -Depth 4
   }
-  exit [DesktopSetup]::Run($env:ANYSWITCH_UPDATE_SETUP, $env:ANYSWITCH_UPDATE_DESTINATION,
+  exit [DesktopSetup]::Run($env:ANYSWITCH_UPDATE_SETUP, $root,
     [long]$env:ANYSWITCH_UPDATE_SIZE, $env:ANYSWITCH_UPDATE_SHA512,
     $env:ANYSWITCH_UPDATE_EXPECTED_VOLUME, $env:ANYSWITCH_UPDATE_EXPECTED_FILE_ID, $receipt, $journalPath, $journal)
 } catch {

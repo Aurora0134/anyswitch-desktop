@@ -42,12 +42,13 @@ win:
       arch: x64
 nsis:
   include: installer/desktop/installer.nsh
-  oneClick: true
+  oneClick: false
   perMachine: false
   selectPerMachineByDefault: false
   allowElevation: false
+  # The custom directory page keeps the exact selected path.
   allowToChangeInstallationDirectory: false
-  runAfterFinish: false
+  runAfterFinish: true
   packElevateHelper: false
   createDesktopShortcut: false
   createStartMenuShortcut: false

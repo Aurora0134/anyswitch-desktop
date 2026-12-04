@@ -11,7 +11,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 ## 2. 架构分层
 
-全部运行时能力与桌面服务共享同一份桌面数据目录（位于 `%LOCALAPPDATA%\Anyswitch Desktop\`）与安装目录（位于 `%LOCALAPPDATA%\Programs\Anyswitch Desktop\`）：
+全部运行时能力与桌面服务共享同一份桌面数据目录（位于 `%LOCALAPPDATA%\Anyswitch Desktop\`）与安装目录（默认位于 `%LOCALAPPDATA%\Programs\Anyswitch Desktop\`，首次安装时可选）：
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐

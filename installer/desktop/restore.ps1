@@ -4,7 +4,14 @@ param(
   [switch]$InstallEntries,
   [switch]$BeginInstall,
   [switch]$CheckInstall,
+  [switch]$ValidateTarget,
+  [switch]$ReadInstallerRoot,
   [switch]$SaveSetup,
+  [switch]$CloseInstall,
+  [switch]$RemoveUserData,
+  [ValidateSet('currentuser')][string]$Scope = 'currentuser',
+  [ValidateSet(-1,0,1)][int]$DesktopShortcut = -1,
+  [ValidateSet(-1,0,1)][int]$StartMenuShortcut = -1,
   [string]$SetupPath,
   [string]$SetupBuildPath,
   [string]$AppGuid,
@@ -86,7 +93,7 @@ function Save-InstalledSetup([string]$Source, [string]$BuildPath) {
   $exe = Join-Path $script:root 'desktop-installed-setup.exe'
   $sidecar = Join-Path $script:root 'desktop-installed-setup.json'
   $installedBuild = Join-Path $script:root 'resources\desktop-build.json'
-  foreach ($path in @($sourceFile,$BuildPath,$exe,$sidecar,$installedBuild,$script:transaction)) { Assert-PlainPath $path }
+  foreach ($path in @($sourceFile,$BuildPath,$exe,$sidecar,$installedBuild)) { Assert-PlainPath $path }
   $build = Read-Json $BuildPath
   $installed = Read-Json $installedBuild
   if (-not (Test-DesktopVersion $build.version) -or $build.buildId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or
@@ -113,10 +120,9 @@ function Save-InstalledSetup([string]$Source, [string]$BuildPath) {
     # the EXE replacement and the receipt write must leave a transaction whose
     # recorded receipt still identifies the directory as ours.
     $oldIdentity = Read-SetupReceiptIdentity $sidecar
-    $null = New-Item -ItemType Directory -Path $script:state -Force
     $instance = Get-DirectoryInstanceId $script:root
     if (-not $instance) { throw 'The install directory identity is unavailable.' }
-    Write-Json $script:transaction @{ schema = 1; sid = $script:sid; installRoot = $script:root; instance = $instance; phase = 'setup'; old = $oldIdentity; new = [pscustomobject]@{ version = $build.version; buildId = $build.buildId; size = $size; sha512 = $sha512 } }
+    Write-DesktopInstallTransaction @{ schema = 1; sid = $script:sid; installRoot = $script:root; instance = $instance; phase = 'setup'; old = $oldIdentity; new = [pscustomobject]@{ version = $build.version; buildId = $build.buildId; size = $size; sha512 = $sha512 } }
 
     if ([IO.File]::Exists($exe)) { [IO.File]::Replace($stage, $exe, $previous) }
     else { [IO.File]::Move($stage, $exe) }
@@ -130,8 +136,45 @@ function Save-InstalledSetup([string]$Source, [string]$BuildPath) {
     [IO.File]::Delete($previous)
     # The pair is complete; the transaction closes. A record that survives a
     # failed delete stays inert: every entry point accepts a valid pair first.
-    try { [IO.File]::Delete($script:transaction) } catch { }
+    try { Close-DesktopInstallTransaction } catch { }
   } finally { [IO.File]::Delete($stage) }
+}
+
+function Test-PathWithin([string]$Path, [string]$Parent) {
+  return $Path.Equals($Parent, [StringComparison]::OrdinalIgnoreCase) -or
+    $Path.StartsWith($Parent + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-DesktopDataRoot {
+  $local = FullPath ([Environment]::GetFolderPath('LocalApplicationData'))
+  if ((FullPath $env:LOCALAPPDATA) -ne $local) { throw 'LOCALAPPDATA differs from the signed-in user folder.' }
+  return Join-Path $local 'Anyswitch Desktop'
+}
+
+function Assert-DesktopPath([string]$Root, [string]$Data) {
+  $canonical = FullPath $Root
+  # Reject Win32 aliases that can bypass the path and ownership checks, and limit
+  # the root length so that the bundled application can use ordinary Win32 paths.
+  if ($canonical -ine $Root.TrimEnd('\') -or $canonical.Length -gt 160 -or
+      $canonical -notmatch '^[A-Za-z]:\\.+' -or $canonical.Substring(2) -match '[\x00-\x1f<>:"/|?*]' -or
+      @($canonical.Substring(3).Split('\') | Where-Object { $_ -match '[. ]$|~[0-9]+(?:\.|$)|\A(CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)' }).Count) {
+    throw 'Unexpected Desktop installation path.'
+  }
+  if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($canonical)).DriveType -ne 'Fixed') {
+    throw 'The Desktop installation requires a local fixed drive.'
+  }
+  foreach ($protected in @($Data, (Join-Path (Split-Path -Parent $Data) 'Anyswitch'), [Environment]::GetFolderPath('Windows'))) {
+    if ((Test-PathWithin $canonical $protected) -or (Test-PathWithin $protected $canonical)) {
+      throw 'The installation path overlaps a Windows or product data directory.'
+    }
+  }
+  Assert-PlainPath $canonical
+  foreach ($protected in @([Environment]::GetFolderPath('ProgramFiles'), [Environment]::GetFolderPath('ProgramFilesX86'), [Environment]::GetFolderPath('CommonApplicationData'))) {
+    if ($protected -and ((Test-PathWithin $canonical $protected) -or (Test-PathWithin $protected $canonical))) {
+      throw 'The current-user installation requires a private program folder.'
+    }
+  }
+  return $canonical
 }
 
 function Initialize-Desktop([string]$Root) {
@@ -139,20 +182,19 @@ function Initialize-Desktop([string]$Root) {
       $env:ANYSWITCH_DESKTOP_RELAY_PORT -or $env:ANYSWITCH_DESKTOP_TERMINAL_PORT) {
     throw 'Desktop installer operations are unavailable in an isolated runtime environment.'
   }
-  $local = FullPath ([Environment]::GetFolderPath('LocalApplicationData'))
-  if ((FullPath $env:LOCALAPPDATA) -ne $local) { throw 'LOCALAPPDATA differs from the signed-in user folder.' }
-  $script:root = FullPath $Root
-  if ($script:root -ne (Join-Path $local 'Programs\Anyswitch Desktop')) { throw 'Unexpected Desktop installation path.' }
+  $script:data = Get-DesktopDataRoot
+  $script:root = Assert-DesktopPath $Root $script:data
   $script:exe = Join-Path $script:root 'AnyswitchDesktop.exe'
   $script:sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  $script:data = Join-Path $local 'Anyswitch Desktop'
   $script:state = Join-Path $script:data 'desktop-install'
   $script:transaction = Join-Path $script:state 'desktop-install-transaction.json'
   $script:entryTask = 'Anyswitch Desktop Panel'
-  $script:appGuid = $AppGuid
+  $script:appGuid = $AppGuid.Trim('{}')
   $script:uninstallFileName = $UninstallFileName
-  foreach ($path in @($script:root,$script:exe,$script:state,$script:transaction)) { Assert-PlainPath $path }
+  Assert-PlainPath $script:exe
+  Assert-PlainPath $script:transaction
 }
+
 
 function Enter-DesktopInstall {
   $mutex = [Threading.Mutex]::new($false, ('Local\Anyswitch.Desktop.Install.' + $script:sid))
@@ -258,9 +300,18 @@ function Install-StandaloneEntries {
   Assert-PlainPath $script:exe
   if (-not (Test-Path -LiteralPath $script:exe -PathType Leaf)) { throw 'Desktop application executable is missing.' }
   $ws = New-DesktopShortcutShell
-  foreach ($path in (Get-StandaloneShortcutPaths)) {
+  $paths = @(Get-StandaloneShortcutPaths)
+  $choices = @($DesktopShortcut, $StartMenuShortcut)
+  for ($i = 0; $i -lt $paths.Count; $i++) {
+    $path = $paths[$i]
     Assert-PlainPath $path
-    if (Test-Path -LiteralPath $path) { continue }
+    if (Test-Path -LiteralPath $path) {
+      if ($choices[$i] -eq 0 -and [IO.File]::Exists($path) -and (Is-DesktopShortcut ($ws.CreateShortcut($path)))) {
+        [IO.File]::Delete($path)
+      }
+      continue
+    }
+    if ($choices[$i] -eq 0) { continue }
     $lnk = $ws.CreateShortcut($path)
     $lnk.TargetPath = $script:exe
     $lnk.Arguments = ''
@@ -310,6 +361,17 @@ function Read-SetupReceiptIdentity([string]$Path) {
 }
 
 
+function Write-DesktopInstallTransaction($Value) {
+  Assert-PlainPath $script:transaction
+  $null = New-Item -ItemType Directory -Path $script:state -Force
+  Write-Json $script:transaction $Value
+}
+
+function Close-DesktopInstallTransaction {
+  Assert-PlainPath $script:transaction
+  [IO.File]::Delete($script:transaction)
+}
+
 function Read-DesktopInstallTransaction {
   if (-not (Test-Path -LiteralPath $script:transaction -PathType Leaf)) { return $null }
   try { $tx = Read-Json $script:transaction } catch { return $null }
@@ -338,14 +400,33 @@ function Test-RetainedPair([string]$Exe, $Identity) {
   } finally { $file.Dispose() }
 }
 
-function Clear-PreviousInstall {
-  $installKey = 'HKCU:\Software\' + $script:appGuid
-  $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\' + $script:appGuid
+function Get-DesktopRegistry {
   if ($script:appGuid -notmatch '\A[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z' -or
       $script:uninstallFileName -cne 'Uninstall AnyswitchDesktop.exe') {
     throw 'The installer registry identity is invalid.'
   }
-  $expectedCommand = '"' + (Join-Path $script:root $script:uninstallFileName) + '" /currentuser'
+  return @{
+    install = "HKCU:\Software\$script:appGuid"
+    uninstall = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$script:appGuid"
+    command = '"' + (Join-Path $script:root $script:uninstallFileName) + '" /currentuser'
+  }
+}
+
+function Assert-DesktopRegistration {
+  $keys = Get-DesktopRegistry
+  $location = [string](Get-ItemPropertyValue -LiteralPath $keys.install -Name InstallLocation -ErrorAction SilentlyContinue)
+  $command = [string](Get-ItemPropertyValue -LiteralPath $keys.uninstall -Name UninstallString -ErrorAction SilentlyContinue)
+  if (($location -and $location -ine $script:root) -or ($command -and $command -ine $keys.command) -or ($command -and -not $location)) {
+    throw 'The Desktop registration does not match the installation folder.'
+  }
+  return [bool]$location
+}
+
+function Clear-PreviousInstall {
+  $keys = Get-DesktopRegistry
+  $installKey = $keys.install
+  $uninstallKey = $keys.uninstall
+  $expectedCommand = $keys.command
   if (Test-Path -LiteralPath $uninstallKey) {
     $uninstallString = [string](Get-ItemPropertyValue -LiteralPath $uninstallKey -Name UninstallString -ErrorAction SilentlyContinue)
     if ([string]::Equals($uninstallString, $expectedCommand, [StringComparison]::OrdinalIgnoreCase)) {
@@ -372,11 +453,7 @@ function Open-DesktopInstallTransaction([string]$SetupPath) {
   # interrupted removal expires when the original directory is deleted and
   # the path is reused for something new.
   Assert-DesktopInstallTree
-  foreach ($path in @($script:root, $script:state)) {
-    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
-      $null = New-Item -ItemType Directory -Path $path
-    }
-  }
+  if (-not [IO.Directory]::Exists($script:root)) { $null = [IO.Directory]::CreateDirectory($script:root) }
   $instance = Get-DirectoryInstanceId $script:root
   if (-not $instance) { throw 'The install directory identity is unavailable.' }
   $receipt = Join-Path $script:root 'desktop-installed-setup.json'
@@ -413,7 +490,7 @@ function Open-DesktopInstallTransaction([string]$SetupPath) {
   # Keep the recorded credential when nothing replaces it: an interrupted
   # transaction's identity must not regress to none.
   if ($null -eq $identity) { $identity = $old }
-  Write-Json $script:transaction @{ schema = 1; sid = $script:sid; installRoot = $script:root; instance = $instance; phase = 'installing'; old = $identity; new = $null }
+  Write-DesktopInstallTransaction @{ schema = 1; sid = $script:sid; installRoot = $script:root; instance = $instance; phase = 'installing'; old = $identity; new = $null }
 }
 
 function Assert-DesktopInstallTree {
@@ -485,21 +562,45 @@ function Assert-DesktopStopped {
   if ($desktop.Count) { throw 'Desktop is still running.' }
 }
 
+function Remove-DesktopUserData {
+  # Never recurse through a junction or a redirected profile root. Directory.Delete
+  # removes reparse points inside the product directory without traversing them.
+  $data = Get-DesktopDataRoot
+  Assert-PlainPath $data
+  if ([IO.Directory]::Exists($data)) { [IO.Directory]::Delete($data, $true) }
+}
+
 if ($RestoreLibrary) { return }
 try {
+  if ($env:ANYSWITCH_DESKTOP_SANDBOX_ROOT -or $env:ANYSWITCH_DESKTOP_PANEL_PORT -or
+      $env:ANYSWITCH_DESKTOP_RELAY_PORT -or $env:ANYSWITCH_DESKTOP_TERMINAL_PORT) {
+    throw 'Desktop installer operations are unavailable in an isolated runtime environment.'
+  }
+  if ($RemoveUserData) { Remove-DesktopUserData; exit 0 }
+  if ($ReadInstallerRoot) {
+    if ($RestoreInstallRoot -or -not $env:ANYSWITCH_DESKTOP_INSTALL_ROOT) { throw 'The installer target is unavailable.' }
+    $RestoreInstallRoot = $env:ANYSWITCH_DESKTOP_INSTALL_ROOT
+  }
   if (-not $RestoreInstallRoot) { $RestoreInstallRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Anyswitch Desktop' }
   Initialize-Desktop $RestoreInstallRoot
-  if (-not $BeginInstall) { Assert-DesktopStopped }
-  if ($BeginInstall) {
-    $guard = Enter-DesktopInstall
-    try { Open-DesktopInstallTransaction $SetupPath }
-    finally { $guard.ReleaseMutex(); $guard.Dispose() }
+  if ($ValidateTarget -or $BeginInstall -or $CheckInstall -or $RestoreUninstall -or $CloseInstall) {
+    $registered = Assert-DesktopRegistration
+  }
+  if ($ValidateTarget) { Assert-DesktopInstallTree; exit 0 }
+  if ($CloseInstall) {
+    if (-not [IO.Directory]::Exists($script:root)) { Close-DesktopInstallTransaction }
     exit 0
   }
-  if ($SaveSetup) { Save-InstalledSetup $SetupPath $SetupBuildPath; exit 0 }
-  if ($CheckInstall) { Assert-DesktopInstallTree; exit 0 }
+  Assert-DesktopStopped
+  if ($CheckInstall) {
+    if (-not $registered) { throw 'The Desktop installation is not registered.' }
+    Assert-DesktopInstallTree
+    exit 0
+  }
   $guard = Enter-DesktopInstall
   try {
+    if ($BeginInstall) { Open-DesktopInstallTransaction $SetupPath; exit 0 }
+    if ($SaveSetup) { Save-InstalledSetup $SetupPath $SetupBuildPath; exit 0 }
     if ($InstallEntries) { Install-StandaloneEntries; exit 0 }
     if ($RestoreUninstall) { Uninstall-StandaloneEntries; exit 0 }
     exit 0
