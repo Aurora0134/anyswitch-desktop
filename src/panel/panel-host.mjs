@@ -241,7 +241,13 @@ export async function startPanelHost(options = {}) {
   installCrashLog(logPath);
   // 注入的测试实现默认保留。桌面端真实对账延后到生产客户端同步授权后；
   // web 模式仍在面板启动时对账。
-  const reconcileShimsFn = options.reconcileShimsFn ?? reconcileShims;
+  const reconcileShimsImpl = options.reconcileShimsFn ?? reconcileShims;
+  const reconcileShimsFn = async (...args) => {
+    if (desktopMode && !desktopClientSyncAllowed()) {
+      return { ok: false, reason: "client-sync-not-authorized" };
+    }
+    return reconcileShimsImpl(...args);
+  };
   let shimsReconciled = false;
   async function reconcileShimsWhenAuthorized() {
     if (!reconcileShimsFn || shimsReconciled || (desktopMode && !desktopClientSyncAllowed())) return;
@@ -255,7 +261,8 @@ export async function startPanelHost(options = {}) {
       logger.warn("shim reconcile failed (non-fatal): " + err.message);
     }
   }
-  const { server, logger, metricsCollector, router } = createPanelServer({ ...options, reconcileShimsFn });
+  const createServerFn = options.createPanelServerFn ?? createPanelServer;
+  const { server, logger, metricsCollector, router } = createServerFn({ ...options, reconcileShimsFn });
   const paths = options.paths ?? storePaths();
   const preferredPort = options.port ?? PANEL_PORT;
   // Never fatal to the panel — see discoverTerminalBackend.
