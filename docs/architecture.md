@@ -87,7 +87,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/store/store-schema.mjs` — store 纯函数校验器：强制“store 不含秘密”不变量，校验 providers/models/`credentialFile` 引用/`fallbackURLs`/`contextWindow`/`maxOutputTokens`/`reasoningVariants`。
 - `src/store/credential-ref.mjs` — `credentialFile` 引用纯函数校验器：拒绝绝对路径/盘符/UNC/父级穿越/分隔符/Windows 保留设备名，确保引用无法逃出 credentials 目录。
 - `src/store/atomic-write.mjs` — 原子写助手：`atomicWriteFile`（temp+rename）、`casWriteFile`（基于内容哈希的 CAS + 跨进程文件锁）、`contentHash`（sha256 CAS 比较）。
-- `src/store/data-bundle.mjs` — 配置导出与导入：使用桌面专属 `edition: "anyswitch-desktop"` 与 `anyswitch-desktop-export` 前缀，保留同机 DPAPI 可移植性、明文密钥外发边界检查与 `pre-import` 备份恢复。
+- `src/store/data-bundle.mjs` — 配置导出与导入：使用桌面专属 `edition: "anyswitch-desktop"` 与 `anyswitch-desktop-export` 前缀，保留同机 DPAPI 可移植性、明文密钥外发边界检查与 `pre-import` 备份恢复；导入 Web 包时按发现目录归一模型列表。
 - `src/catalog/catalog-generation.mjs` — 路由摘要（generation digest）：对决定“请求去哪”的 store 字段取哈希；discovery 记录、请求时重算失配返 409。
 - `src/catalog/catalog-resolver.mjs` — 模型目录解析器：把模型条目解析为 Store 模型对象，透传 `contextWindow`/`maxOutputTokens`/`supportsReasoning` 等元数据。
 - `src/catalog/context-fallback.mjs` — 上下文分层兜底规则（tier-based context fallback）。

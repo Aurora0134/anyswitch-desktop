@@ -24,6 +24,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, re
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { atomicWriteFile } from "./atomic-write.mjs";
 import { protect as defaultProtect, unprotect as defaultUnprotect } from "../ops/dpapi.mjs";
 import { loadSkillsConfig, saveSkillsConfig, skillsConfigPath } from "../agents/agent-skills.mjs";
@@ -466,6 +467,26 @@ export function createDataBundleService({
     } catch {
       return { ok: false, error: "包里的 store.json 不是合法 JSON" };
     }
+    const modelNormalizationNotices = [];
+    if (isWebBundle && parsedStore?.providers && typeof parsedStore.providers === "object" && !Array.isArray(parsedStore.providers)) {
+      for (const [providerId, provider] of Object.entries(parsedStore.providers)) {
+        const discovered = provider?.discovered;
+        const modelFilter = provider?.modelFilter;
+        const models = provider?.models;
+        const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+        if (!isObject(provider) || !isObject(discovered) || !Array.isArray(modelFilter) || !isObject(models)) continue;
+        const normalizedModels = {};
+        for (const modelId of modelFilter) {
+          if (Object.hasOwn(discovered, modelId)) normalizedModels[modelId] = discovered[modelId];
+        }
+        const modelIds = new Set([...Object.keys(models), ...Object.keys(normalizedModels)]);
+        for (const modelId of modelIds) {
+          if (Object.hasOwn(models, modelId) && Object.hasOwn(normalizedModels, modelId) && isDeepStrictEqual(models[modelId], normalizedModels[modelId])) continue;
+          modelNormalizationNotices.push(`渠道“${provider.displayName}”中的模型“${modelId}”逐模型设置未随配置包迁入，已按模型发现目录重置；导入后可重新设置。`);
+        }
+        provider.models = normalizedModels;
+      }
+    }
     const valid = validateStore(parsedStore);
     if (!valid.valid) {
       return { ok: false, error: `包里的渠道配置不合法：${(valid.errors ?? []).slice(0, 3).join("；") || "校验未通过"}` };
@@ -511,7 +532,7 @@ export function createDataBundleService({
         }
       }
     }
-    const compatibilityNotices = [];
+    const compatibilityNotices = [...modelNormalizationNotices];
     if (isWebBundle && Object.hasOwn(parsedStore, "clientPolicies")) {
       compatibilityNotices.push("Web 专有策略会保留为配置数据，Desktop 当前不会应用该策略。");
     }
