@@ -9,12 +9,53 @@ Var DesktopPowerShell
 !endif
 
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
-!define MUI_FINISHPAGE_RUN_TEXT "Run Anyswitch Desktop"
-!define MUI_UNTEXT_COMPONENTS_TITLE "Uninstall options"
-!define MUI_UNTEXT_COMPONENTS_SUBTITLE "Choose whether to remove this account's application data."
-!ifndef BUILD_UNINSTALLER
+; Page templates need these references before addLangs loads the languages.
+!ifdef BUILD_UNINSTALLER
+  !define MUI_UNTEXT_COMPONENTS_TITLE "$(DesktopUninstallOptionsTitle)"
+  !define MUI_UNTEXT_COMPONENTS_SUBTITLE "$(DesktopUninstallOptionsSubtitle)"
+!else
+  !define MUI_FINISHPAGE_RUN_TEXT "$(DesktopFinishRun)"
   Var DesktopDirectoryShown
 !endif
+
+!macro DesktopEnglishFallback LANG NAME TEXT
+  !ifdef LANG_${LANG}
+    LangString ${NAME} ${LANG_${LANG}} "${TEXT}"
+  !endif
+!macroend
+
+!macro DesktopLangString NAME EN ZH
+  ; NSIS warns about missing translations, so give each non-zh_CN language
+  ; in electron-builder's bundled set the original English text explicitly.
+  !insertmacro DesktopEnglishFallback English ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback German ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback French ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback SpanishInternational ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback TradChinese ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Japanese ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Korean ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Italian ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Dutch ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Danish ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Swedish ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Norwegian ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Finnish ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Russian ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Portuguese ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback PortugueseBR ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Polish ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Ukrainian ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Czech ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Slovak ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Hungarian ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Arabic ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Turkish ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Thai ${NAME} "${EN}"
+  !insertmacro DesktopEnglishFallback Vietnamese ${NAME} "${EN}"
+  !ifdef LANG_SIMPCHINESE
+    LangString ${NAME} ${LANG_SIMPCHINESE} "${ZH}"
+  !endif
+!macroend
 
 !macro SelectDesktopPowerShell
   StrCpy $DesktopPowerShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
@@ -80,16 +121,16 @@ Var DesktopPowerShell
     ${If} ${isUpdated}
       Abort
     ${EndIf}
-    !insertmacro MUI_HEADER_TEXT "Installation options" "Choose shortcuts for your Windows account."
+    !insertmacro MUI_HEADER_TEXT "$(DesktopOptionsTitle)" "$(DesktopOptionsSubtitle)"
     nsDialogs::Create 1018
     Pop $0
     ${If} $0 == error
       Abort
     ${EndIf}
-    ${NSD_CreateCheckbox} 0 0 100% 12u "Create a desktop shortcut"
+    ${NSD_CreateCheckbox} 0 0 100% 12u "$(DesktopCreateDesktopShortcut)"
     Pop $DesktopShortcutCheck
     SendMessage $DesktopShortcutCheck ${BM_SETCHECK} $DesktopShortcutChoice 0
-    ${NSD_CreateCheckbox} 0 22u 100% 12u "Create a Start Menu shortcut"
+    ${NSD_CreateCheckbox} 0 22u 100% 12u "$(DesktopCreateStartMenuShortcut)"
     Pop $StartMenuShortcutCheck
     SendMessage $StartMenuShortcutCheck ${BM_SETCHECK} $StartMenuShortcutChoice 0
     nsDialogs::Show
@@ -124,7 +165,18 @@ Var DesktopPowerShell
 !macroend
 
 !macro customHeader
-  !ifndef BUILD_UNINSTALLER
+  ; electron-builder expands this after addLangs in both compilation passes.
+  !ifdef BUILD_UNINSTALLER
+    !insertmacro DesktopLangString DesktopUninstallOptionsTitle "Uninstall options" "卸载选项"
+    !insertmacro DesktopLangString DesktopUninstallOptionsSubtitle "Choose whether to remove this account's application data." "选择是否删除本账户的应用数据。"
+    !insertmacro DesktopLangString DesktopUninstallRemoveData "Remove current user's Anyswitch Desktop data on uninstall" "卸载时删除当前用户的 Anyswitch Desktop 数据"
+  !else
+    !insertmacro DesktopLangString DesktopFinishRun "Run Anyswitch Desktop" "运行 Anyswitch Desktop"
+    !insertmacro DesktopLangString DesktopOptionsTitle "Installation options" "安装选项"
+    !insertmacro DesktopLangString DesktopOptionsSubtitle "Choose shortcuts for your Windows account." "选择要为当前 Windows 账户创建的快捷方式。"
+    !insertmacro DesktopLangString DesktopCreateDesktopShortcut "Create a desktop shortcut" "创建桌面快捷方式"
+    !insertmacro DesktopLangString DesktopCreateStartMenuShortcut "Create a Start Menu shortcut" "创建开始菜单快捷方式"
+
     ; Runs after the wizard (or .onInit for /S) and before the builder's
     ; uninstallOldVersion. Every entry point must pass this same gate.
     Section "-DesktopPreflight"
@@ -167,7 +219,7 @@ Var DesktopPowerShell
 !macroend
 
 !macro customUnInstallSection
-  Section /o "un.Remove current user's Anyswitch Desktop data on uninstall"
+  Section /o "un.$(DesktopUninstallRemoveData)"
     ${IfNot} ${Silent}
     ${AndIfNot} ${isUpdated}
       !insertmacro DesktopRestoreScript

@@ -6,7 +6,7 @@
 
 安装仅面向当前 Windows 用户。首次安装可选择本地程序目录，默认位置为 `%LOCALAPPDATA%\Programs\Anyswitch Desktop`；更新沿用现有目录。用户数据单独保存在 `%LOCALAPPDATA%\Anyswitch Desktop`，不随程序目录变化。桌面版作为独立应用运行，不读取或迁移旧历史格式数据与密文，默认使用端口 `47920`（Panel）、`47921`（Relay）和 `47923`（Terminal）。
 
-桌面与开始菜单快捷方式默认都创建，可以分别取消。完成页可勾选 **Run Anyswitch Desktop** 立即启动应用，默认不勾选。登录任务 **Anyswitch Desktop Panel** 用于登录后启动到托盘。安装根目录还提供 `anyswitch.cmd` 分发入口，例如：
+桌面与开始菜单快捷方式默认都创建，可以分别取消。完成页可勾选 **运行 Anyswitch Desktop** 立即启动应用，默认不勾选。登录任务 **Anyswitch Desktop Panel** 用于登录后启动到托盘。安装根目录还提供 `anyswitch.cmd` 分发入口，例如：
 
 ~~~powershell
 anyswitch.cmd src/launchers/codex-launcher.mjs
@@ -16,7 +16,7 @@ anyswitch.cmd src/launchers/codex-launcher.mjs
 
 ## 卸载
 
-卸载前请先从托盘退出应用。卸载会清理本安装拥有的 **Anyswitch Desktop.lnk** 和 **Anyswitch Desktop Panel** 登录任务，并删除桌面程序文件；若快捷方式或任务已被用户改写，卸载会保留它。默认保留 `%LOCALAPPDATA%\Anyswitch Desktop` 中的用户数据、凭据和客户端镜像。只有在卸载向导中勾选 **Remove current user's Anyswitch Desktop data on uninstall**，才会删除运行卸载程序的 Windows 用户的这份数据。
+卸载前请先从托盘退出应用。卸载会清理本安装拥有的 **Anyswitch Desktop.lnk** 和 **Anyswitch Desktop Panel** 登录任务，并删除桌面程序文件；若快捷方式或任务已被用户改写，卸载会保留它。默认保留 `%LOCALAPPDATA%\Anyswitch Desktop` 中的用户数据、凭据和客户端镜像。只有在卸载向导中勾选 **卸载时删除当前用户的 Anyswitch Desktop 数据**，才会删除运行卸载程序的 Windows 用户的这份数据。
 
 ## 从源码打包
 
