@@ -509,7 +509,7 @@ async function launchDesktop({
   registerIpc();
   tray = new Tray(ICON_PATH);
   tray.setToolTip("Anyswitch");
-  tray.on("double-click", openWindow);
+  tray.on("click", openWindow);
   refreshTray();
   desktopReady = true;
 
