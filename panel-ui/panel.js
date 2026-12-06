@@ -3948,17 +3948,20 @@ async function api(method, path, body, signal) {
       finally { setBusy(false); }
     }
 
+    // 换包失败会保留原预览，目录选择结果只归发起时的那份预览。
     async function runCustomPick() {
+      const pickedFor = preview;
+      if (!pickedFor || applying) return;
       try {
         const result = await request("POST", "/api/skills/repo/pick", {});
-        if (result.cancelled || !result.path) return;
+        if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
         customPath = result.path;
         customPathLine.textContent = customPath;
         customClearBtn.hidden = false;
         repoCheck.checked = false;
         syncRepoLock();
       } catch (err) {
-        notify(errorText(err, "位置选择失败"), true);
+        if (preview === pickedFor && !applying) notify(errorText(err, "位置选择失败"), true);
       }
     }
 
@@ -3971,12 +3974,14 @@ async function api(method, path, body, signal) {
     }
 
     async function runDefaultPick() {
+      const pickedFor = preview;
+      if (!pickedFor || applying) return;
       try {
         const result = await request("POST", "/api/skills/repo/pick", {});
-        if (result.cancelled || !result.path) return;
+        if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
         defaultPathLine.textContent = result.path;
       } catch (err) {
-        notify(errorText(err, "位置选择失败"), true);
+        if (preview === pickedFor && !applying) notify(errorText(err, "位置选择失败"), true);
       }
     }
 
