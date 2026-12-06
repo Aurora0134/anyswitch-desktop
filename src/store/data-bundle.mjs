@@ -284,14 +284,21 @@ export function createDataBundleService({
   }
 
   function scheduleTicketExpiry(token, ticket) {
-    const delay = Math.max(1, ticket.expiresAt - now() + 1);
-    ticket.timer = setTimeoutFn(() => {
-      if (tickets.get(token) !== ticket) return;
-      ticket.timer = null;
-      if (now() > ticket.expiresAt) releaseTicket(token);
-      else scheduleTicketExpiry(token, ticket);
-    }, delay);
-    ticket.timer?.unref?.();
+    try {
+      const delay = Math.max(1, ticket.expiresAt - now() + 1);
+      ticket.timer = setTimeoutFn(() => {
+        if (tickets.get(token) !== ticket) return;
+        ticket.timer = null;
+        if (now() > ticket.expiresAt) releaseTicket(token);
+        else scheduleTicketExpiry(token, ticket);
+      }, delay);
+      ticket.timer?.unref?.();
+      return true;
+    } catch {
+      // 无法保证到期清理时，首次调度与回调重排都立即释放票据。
+      releaseTicket(token);
+      return false;
+    }
   }
 
   function issueTicket(dir, summary, credentialEntries, favorites) {
@@ -299,8 +306,7 @@ export function createDataBundleService({
     const token = randomUUID();
     const ticket = { dir, summary, credentialEntries, favorites, expiresAt: now() + TICKET_TTL_MS, timer: null };
     tickets.set(token, ticket);
-    scheduleTicketExpiry(token, ticket);
-    return token;
+    return scheduleTicketExpiry(token, ticket) ? token : null;
   }
 
   // 票据 TTL 既是落定判据，也由各自的 unref 定时器主动清理；启动时仍会扫上次
@@ -476,6 +482,7 @@ export function createDataBundleService({
       // 用户看完摘要放弃导入时，Temp 里剩下的只是渠道、预设这些不含密钥的部分。
       const credentialEntries = liftCredentialsOut(staging);
       const token = issueTicket(staging, checked.summary, credentialEntries, checked.favorites);
+      if (token === null) return { ok: false, error: "导入确认已过期或无效，请重新选择导出包" };
       // 落点选择的两个候选在预览时给界面：本机已配的仓库（可能为空）与未配仓库
       // 时的默认落点。包里记录的导出机原路径只作摘要信息展示，不再是落点候选。
       return {
