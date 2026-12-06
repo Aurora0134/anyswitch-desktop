@@ -102,7 +102,10 @@
 
   function warnPanelError(fallback, raw) {
     // 落盘每行都要带时间戳，原文中的换行折叠成可见分隔符。
-    const line = String(raw).replace(/\r\n|[\r\n\u2028\u2029]/g, " ↵ ");
+    const folded = String(raw).replace(/\r\n|[\r\n\u2028\u2029]/g, " ↵ ");
+    // 折叠后再截断，给 UTF-8 编码和 JSON 转义留出 keepalive 的 64 KiB 余量。
+    const maxLength = 4000;
+    const line = folded.length > maxLength ? folded.slice(0, maxLength) + "…" : folded;
     console.warn("[panel] " + fallback + " ← " + line);
     reportMaskedPanelError(fallback, line);
   }
