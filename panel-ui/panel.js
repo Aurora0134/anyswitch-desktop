@@ -3666,6 +3666,7 @@ async function api(method, path, body, signal) {
     let fileName = "";
     let dragDepth = 0;
     let importRequestGeneration = 0;
+    let pageHidden = false;
     // 卡面文本分两种身份，复位规则不同——混为一谈就会出现「成功文案无限期挂着」：
     //   空闲态 = 不占屏。markup 里导出状态行与导入摘要行初始即空且 hidden（用户
     //          裁决「空闲时收掉那一行」），控制器取到的初值就是这份空值。
@@ -3754,7 +3755,7 @@ async function api(method, path, body, signal) {
     // ── 导入：预览与落点选择全在弹窗里 ──────────────────────────
     // 「备份并导入」单击即落定：内置浏览器里 window.confirm 会卡死，而写入前服务端
     // 本来就会把整份数据备份一遍，红色确认态只是多一步，取消随时可点。
-    async function releaseTicket(token, { keepalive = false } = {}) {
+    async function releaseTicket(token, { keepalive = pageHidden } = {}) {
       if (!token) return;
       const path = "/api/data/import-release";
       try {
@@ -3770,9 +3771,9 @@ async function api(method, path, body, signal) {
         }
       } catch { /* 释放失败由服务端过期清理兜底。 */ }
     }
-    function discardPreview(options) {
+    function discardPreview() {
       // 已发出的 apply 接管票据，关闭弹窗不能让 release 抢在 takeTicket 前面。
-      if (!applying) void releaseTicket(ticket, options);
+      if (!applying) void releaseTicket(ticket);
       ticket = null;
       preview = null;
       customPath = null;
@@ -3782,11 +3783,13 @@ async function api(method, path, body, signal) {
       dismissImport();
       openModal();
     }
-    function dismissImport(options) {
+    function dismissImport() {
       importRequestGeneration++;
-      discardPreview(options);
+      // 文件选择器打开时仍可能保有旧预览；清理它不影响在途的预览或导入。
+      const canCleanUpload = !busy || (!applying && preview != null);
+      discardPreview();
       modal.classList.remove("show");
-      if (!busy) void cleanupUpload();
+      if (canCleanUpload) void cleanupUpload();
       resetDropzone();
     }
     // 取消/关闭弹窗时，导入结果行回到初值。
@@ -3903,20 +3906,25 @@ async function api(method, path, body, signal) {
       openModal();
     }
 
+    function showPickError(text) {
+      if (!preview) { setDropError(text); return; }
+      modalError.hidden = false;
+      show(modalError, "danger", text);
+    }
     async function runPick() {
       if (busy) return;
       setBusy(true);
       const generation = ++importRequestGeneration;
-      discardPreview();
-      resetDropzone();
-      void cleanupUpload();
       try {
         const picked = await request("POST", "/api/data/import-pick", { pickOnly: true });
         if (picked.cancelled || generation !== importRequestGeneration) return;
         const pickedName = String(picked.pickedPath || "").split(/[\\/]/).pop();
-        if (!/\.zip$/i.test(pickedName)) { setDropError("请选择 .zip 格式的配置包。"); return; }
+        if (!/\.zip$/i.test(pickedName)) { showPickError("请选择 .zip 格式的配置包。"); return; }
+        discardPreview();
+        resetDropzone();
+        void cleanupUpload();
         await previewPath(picked.pickedPath, pickedName, null, generation);
-      } catch { if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。"); }
+      } catch { if (generation === importRequestGeneration) showPickError("配置包未能读取，请重试。"); }
       finally { setBusy(false); }
     }
 
@@ -4010,7 +4018,7 @@ async function api(method, path, body, signal) {
         // 写入前的那份 pre-import 备份已落地：通知「配置备份」卡刷新备份文件列表。
         onImportApplied();
       } catch (err) {
-        // 票据在服务端已一次性作废，留在弹窗里只能取消后重选包。
+        // 响应丢失时 apply 可能已送达；本地丢弃票据，未被服务端取走的票据留给过期清理。
         const detail = errorText(err, "导入未完成");
         ticket = null;
         preview = null;
@@ -4046,8 +4054,10 @@ async function api(method, path, body, signal) {
     setBusy(false);
     applyBtn.disabled = true; // 弹窗只能随预览打开，打开时才按票据放开
     doc.defaultView?.addEventListener("pagehide", () => {
-      if (!applying && modal.classList.contains("show")) dismissImport({ keepalive: true });
+      pageHidden = true;
+      if (!applying && modal.classList.contains("show")) dismissImport();
     });
+    doc.defaultView?.addEventListener("pageshow", () => { pageHidden = false; });
     // 视图作用域钩子，由设置页子 tab 机制调用（与「关于」的 enter/leave 同款）。
     // 离开时复位结果，但「离开期间才落地的结果」要留到用户切回看过。
     return {
