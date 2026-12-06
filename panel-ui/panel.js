@@ -3948,6 +3948,15 @@ async function api(method, path, body, signal) {
       finally { setBusy(false); }
     }
 
+    const SKILLS_PICK_FAILURE = "位置选择失败";
+    function reportSuppressedSkillsPickError(err, detail) {
+      const raw = String(err?.code || err?.message || "");
+      // errorText（panelFailure）已记录被兜底的错误，只补记没能直显的原文。
+      if (detail !== raw) return;
+      console.warn("[panel] " + SKILLS_PICK_FAILURE + " ← " + raw);
+      reportMaskedPanelError(SKILLS_PICK_FAILURE, raw);
+    }
+
     // 换包失败会保留原预览，目录选择结果只归发起时的那份预览。
     async function runCustomPick() {
       const pickedFor = preview;
@@ -3961,8 +3970,9 @@ async function api(method, path, body, signal) {
         repoCheck.checked = false;
         syncRepoLock();
       } catch (err) {
-        const detail = errorText(err, "位置选择失败");
+        const detail = errorText(err, SKILLS_PICK_FAILURE);
         if (preview === pickedFor && !applying) notify(detail, true);
+        else reportSuppressedSkillsPickError(err, detail);
       }
     }
 
@@ -3982,8 +3992,9 @@ async function api(method, path, body, signal) {
         if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
         defaultPathLine.textContent = result.path;
       } catch (err) {
-        const detail = errorText(err, "位置选择失败");
+        const detail = errorText(err, SKILLS_PICK_FAILURE);
         if (preview === pickedFor && !applying) notify(detail, true);
+        else reportSuppressedSkillsPickError(err, detail);
       }
     }
 
