@@ -96,11 +96,15 @@
   function panelError(err, fallback) {
     const raw = (err && err.code) || (err && err.message) || "";
     const text = panelCopy(raw, fallback);
-    if (text === fallback) {
-      console.warn("[panel] " + fallback + " ← " + raw);
-      reportMaskedPanelError(fallback, raw);
-    }
+    if (text === fallback) warnPanelError(fallback, raw);
     return text;
+  }
+
+  function warnPanelError(fallback, raw) {
+    // 落盘每行都要带时间戳，原文中的换行折叠成可见分隔符。
+    const line = String(raw).replace(/\r\n|[\r\n\u2028\u2029]/g, " ↵ ");
+    console.warn("[panel] " + fallback + " ← " + line);
+    reportMaskedPanelError(fallback, line);
   }
 
   // 被折叠掉的服务端原文原先只进浏览器控制台：用户看不到，面板日志里也没有，界面上
@@ -3661,10 +3665,11 @@ async function api(method, path, body, signal) {
     let preview = null;
     let customPath = null;
     let busy = false;
+    let applying = false;
     let uploadId = null;
-    let fileName = "";
     let dragDepth = 0;
     let importRequestGeneration = 0;
+    let pageHidden = false;
     // 卡面文本分两种身份，复位规则不同——混为一谈就会出现「成功文案无限期挂着」：
     //   空闲态 = 不占屏。markup 里导出状态行与导入摘要行初始即空且 hidden（用户
     //          裁决「空闲时收掉那一行」），控制器取到的初值就是这份空值。
@@ -3753,17 +3758,47 @@ async function api(method, path, body, signal) {
     // ── 导入：预览与落点选择全在弹窗里 ──────────────────────────
     // 「备份并导入」单击即落定：内置浏览器里 window.confirm 会卡死，而写入前服务端
     // 本来就会把整份数据备份一遍，红色确认态只是多一步，取消随时可点。
-    function openModal() { modal.classList.add("show"); }
-    function openImportModal() { importRequestGeneration++; resetDropzone(); openModal(); }
-    // 取消/关闭 = 丢弃这次选择：票据作废（服务端留着等过期扫掉），卡面回初值。
-    function closeModal() {
-      importRequestGeneration++;
-      modal.classList.remove("show");
-      if (!busy) void cleanupUpload();
-      resetDropzone();
+    async function releaseTicket(token, { keepalive = pageHidden } = {}) {
+      if (!token) return;
+      const path = "/api/data/import-release";
+      try {
+        if (keepalive) {
+          await fetch(API_BASE + path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-AnySwitch-Panel": "1" },
+            body: JSON.stringify({ token }),
+            keepalive: true,
+          });
+        } else {
+          await request("POST", path, { token });
+        }
+      } catch { /* 释放失败由服务端过期清理兜底。 */ }
+    }
+    function discardPreview() {
+      // 已发出的 apply 接管票据，关闭弹窗不能让 release 抢在 takeTicket 前面。
+      if (!applying) {
+        void releaseTicket(ticket);
+        void cleanupUpload(uploadId);
+        uploadId = null;
+      }
       ticket = null;
       preview = null;
       customPath = null;
+    }
+    function openModal() { modal.classList.add("show"); }
+    function openImportModal() {
+      dismissImport();
+      openModal();
+    }
+    function dismissImport() {
+      importRequestGeneration++;
+      discardPreview();
+      modal.classList.remove("show");
+      resetDropzone();
+    }
+    // 取消/关闭弹窗时，导入结果行回到初值。
+    function closeModal() {
+      dismissImport();
       showCardLine(summaryLine, "", initial.import);
       showMeta(importMeta, "");
     }
@@ -3774,38 +3809,87 @@ async function api(method, path, body, signal) {
       dropTitle.textContent = "将配置包拖到此处"; dropSubtitle.textContent = "也可以点击此处选择文件";
       dropFile.textContent = ""; dropFile.hidden = true; reselectBtn.hidden = true;
       modalSummary.hidden = true; modalMeta.hidden = true; applyBtn.hidden = true; modalError.hidden = true;
+      repoLine.hidden = true; customItem.hidden = true; defaultItem.hidden = true;
     }
     function setDropError(text) {
-      ticket = null; preview = null;
-      void cleanupUpload();
+      if (preview) {
+        dropTitle.textContent = "将配置包拖到此处";
+        applyBtn.disabled = !ticket;
+        modalError.hidden = false;
+        show(modalError, "danger", text);
+        return;
+      }
       resetDropzone(); dropzone.classList.add("is-error"); dropTitle.textContent = text; dropSubtitle.textContent = ""; reselectBtn.hidden = false;
     }
-    async function cleanupUpload(id = uploadId) {
-      if (!id) return; if (id === uploadId) uploadId = null;
+    async function cleanupUpload(id) {
+      if (!id) return;
       try { await request("POST", "/api/data/import-upload-cleanup", { uploadId: id }); } catch {}
     }
     function showLoading(name) {
-      dropzone.hidden = false; dropzone.classList.remove("is-error"); dropTitle.textContent = "正在读取配置包…";
-      dropSubtitle.textContent = ""; dropFile.textContent = name || ""; dropFile.hidden = !name; reselectBtn.hidden = true;
-      modalSummary.hidden = true; modalMeta.hidden = true; applyBtn.hidden = true; modalError.hidden = true; openModal();
+      if (preview) {
+        applyBtn.disabled = true;
+        modalError.hidden = true;
+      } else {
+        resetDropzone();
+        dropSubtitle.textContent = "";
+        dropFile.textContent = name;
+        dropFile.hidden = !name;
+      }
+      dropTitle.textContent = "正在读取配置包…";
+      openModal();
     }
-    async function previewPath(zipPath, name, uploaded, generation = importRequestGeneration) {
-      fileName = name || ""; if (uploaded?.uploadId) uploadId = uploaded.uploadId; showLoading(fileName);
+    async function previewPath(zipPath, name, candidateUploadId, generation) {
+      let result;
       try {
-        const result = await request("POST", "/api/data/import-preview", { zipPath, uploadId });
-        if (generation !== importRequestGeneration) { if (uploaded?.uploadId) await cleanupUpload(uploaded.uploadId); return; }
-        if (uploaded?.uploadId) uploadId = uploaded.uploadId;
-        showPreview(result);
-      } catch { if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。"); }
+        result = await request("POST", "/api/data/import-preview", { zipPath, uploadId: candidateUploadId });
+      } catch { /* 请求失败和无票据都保留原预览。 */ }
+      const hasTicket = typeof result?.token === "string" && result.token.trim() !== "";
+      if (generation !== importRequestGeneration) {
+        if (hasTicket) void releaseTicket(result.token);
+        void cleanupUpload(candidateUploadId);
+        return;
+      }
+      if (!hasTicket) {
+        void cleanupUpload(candidateUploadId);
+        setDropError("配置包未能读取，请重试。");
+        return;
+      }
+      const previousTicket = ticket;
+      const previousUploadId = uploadId;
+      try {
+        showPreview(result, name);
+      } catch {
+        void releaseTicket(result.token);
+        void cleanupUpload(candidateUploadId);
+        setDropError("配置包未能读取，请重试。");
+        return;
+      }
+      // 新包完整上屏后才移交票据和上传 ID，再清理原预览。
+      ticket = result.token;
+      preview = result;
+      uploadId = candidateUploadId;
+      customPath = null;
+      if (previousTicket !== ticket) void releaseTicket(previousTicket);
+      if (previousUploadId !== uploadId) void cleanupUpload(previousUploadId);
     }
     async function handleFile(file) {
       if (!file || busy) return;
       if (!/\.zip$/i.test(file.name || "")) { setDropError("请选择 .zip 格式的配置包。"); return; }
-      setBusy(true); const generation = ++importRequestGeneration; showLoading(file.name);
-      try { await cleanupUpload(); if (generation !== importRequestGeneration) return; const form = new FormData(); form.append("file", file, file.name); const uploaded = await request("POST", "/api/data/import-upload", form);
-        if (generation !== importRequestGeneration) { await cleanupUpload(uploaded.uploadId); return; }
-        uploadId = uploaded.uploadId; await previewPath(uploaded.zipPath, file.name, uploaded, generation); }
-      catch { if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。"); } finally { setBusy(false); }
+      setBusy(true);
+      const generation = ++importRequestGeneration;
+      showLoading(file.name);
+      try {
+        const form = new FormData();
+        form.append("file", file, file.name);
+        const uploaded = await request("POST", "/api/data/import-upload", form);
+        if (generation !== importRequestGeneration) {
+          void cleanupUpload(uploaded.uploadId);
+          return;
+        }
+        await previewPath(uploaded.zipPath, file.name, uploaded.uploadId, generation);
+      } catch {
+        if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。");
+      } finally { setBusy(false); }
     }
     function acceptDrop(dataTransfer) {
       if (busy) return;
@@ -3825,40 +3909,45 @@ async function api(method, path, body, signal) {
       notify("已选择自选位置，与导入到仓库二选一；如需改回，请先清除自选位置", true);
     }
 
-    function showPreview(result) {
-      ticket = result.token ?? null;
-      preview = result;
-      customPath = null;
+    function showPreview(result, name) {
+      // 先完成包内字段的文案转换。转换失败时，原预览的 DOM 还没有被改动。
+      const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
+      const summary = `已读取包内容：${from}${timeText(result.createdAt)}`;
+      const meta = [countsText(result.counts), ...(result.compatibilityNotices ?? [])].filter(Boolean).join(" · ");
+      const hasSkills = Boolean(result.includes?.skills);
+      const hasRepo = hasSkills && Boolean(result.skillsRepoPath);
+      const repoPathText = hasRepo ? String(result.skillsRepoPath) : "";
+      const defaultPathText = hasSkills && !hasRepo ? String(result.skillsDefaultPath ?? "") : "";
+
       // 上一次导入的忙碌文案可能还挂在按钮上，新包进来先回到 idle 文案。
       applyBtn.textContent = "备份并导入";
-      applyBtn.disabled = !ticket;
+      applyBtn.disabled = false;
       modalError.hidden = true;
-      const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
-      show(modalSummary, "", `已读取包内容：${from}${timeText(result.createdAt)}`);
+      show(modalSummary, "", summary);
       modalSummary.hidden = false;
-      showMeta(modalMeta, [countsText(result.counts), ...(result.compatibilityNotices ?? [])].filter(Boolean).join(" · "));
+      showMeta(modalMeta, meta);
       modalMeta.hidden = false;
       dropzone.hidden = false;
       dropTitle.textContent = "将配置包拖到此处";
       dropSubtitle.textContent = "";
-      dropFile.textContent = fileName;
-      dropFile.hidden = !fileName;
+      dropFile.textContent = name;
+      dropFile.hidden = !name;
       reselectBtn.hidden = false;
       applyBtn.hidden = false;
       repoLine.hidden = true;
       customItem.hidden = true;
       defaultItem.hidden = true;
-      if (result.includes?.skills && result.skillsRepoPath) {
+      if (hasRepo) {
         repoLine.hidden = false;
         customItem.hidden = false;
-        repoPath.textContent = result.skillsRepoPath;
+        repoPath.textContent = repoPathText;
         repoCheck.checked = true;
-        syncRepoLock();
+        repoLine.classList.remove("is-locked");
         customPathLine.textContent = "尚未选择文件夹（不导入 Skills）";
         customClearBtn.hidden = true;
-      } else if (result.includes?.skills) {
+      } else if (hasSkills) {
         defaultItem.hidden = false;
-        defaultPathLine.textContent = result.skillsDefaultPath;
+        defaultPathLine.textContent = defaultPathText;
       }
       openModal();
     }
@@ -3872,26 +3961,36 @@ async function api(method, path, body, signal) {
         if (picked.cancelled || generation !== importRequestGeneration) return;
         const pickedName = String(picked.pickedPath || "").split(/[\\/]/).pop();
         if (!/\.zip$/i.test(pickedName)) { setDropError("请选择 .zip 格式的配置包。"); return; }
-        await cleanupUpload();
-        if (generation !== importRequestGeneration) return;
-        ticket = null; preview = null; customPath = null;
-        fileName = pickedName;
-        await previewPath(picked.pickedPath, fileName, null, generation);
-      } catch { setDropError("配置包未能读取，请重试。"); }
+        showLoading(pickedName);
+        await previewPath(picked.pickedPath, pickedName, null, generation);
+      } catch { if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。"); }
       finally { setBusy(false); }
     }
 
+    const SKILLS_PICK_FAILURE = "位置选择失败";
+    function reportSuppressedSkillsPickError(err, detail) {
+      const raw = String(err?.code || err?.message || "");
+      // errorText（panelFailure）已记录被兜底的错误，只补记没能直显的原文。
+      if (detail !== raw) return;
+      warnPanelError(SKILLS_PICK_FAILURE, raw);
+    }
+
+    // 换包失败会保留原预览，目录选择结果只归发起时的那份预览。
     async function runCustomPick() {
+      const pickedFor = preview;
+      if (!pickedFor || applying) return;
       try {
         const result = await request("POST", "/api/skills/repo/pick", {});
-        if (result.cancelled || !result.path) return;
+        if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
         customPath = result.path;
         customPathLine.textContent = customPath;
         customClearBtn.hidden = false;
         repoCheck.checked = false;
         syncRepoLock();
       } catch (err) {
-        notify(errorText(err, "位置选择失败"), true);
+        const detail = errorText(err, SKILLS_PICK_FAILURE);
+        if (preview === pickedFor && !applying) notify(detail, true);
+        else reportSuppressedSkillsPickError(err, detail);
       }
     }
 
@@ -3904,12 +4003,16 @@ async function api(method, path, body, signal) {
     }
 
     async function runDefaultPick() {
+      const pickedFor = preview;
+      if (!pickedFor || applying) return;
       try {
         const result = await request("POST", "/api/skills/repo/pick", {});
-        if (result.cancelled || !result.path) return;
+        if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
         defaultPathLine.textContent = result.path;
       } catch (err) {
-        notify(errorText(err, "位置选择失败"), true);
+        const detail = errorText(err, SKILLS_PICK_FAILURE);
+        if (preview === pickedFor && !applying) notify(detail, true);
+        else reportSuppressedSkillsPickError(err, detail);
       }
     }
 
@@ -3932,6 +4035,7 @@ async function api(method, path, body, signal) {
             : { skillsMode: "custom", skillsTarget: shown };
         }
       }
+      applying = true;
       setBusy(true);
       applyBtn.disabled = true;
       applyBtn.textContent = "正在备份并导入…";
@@ -3970,7 +4074,7 @@ async function api(method, path, body, signal) {
         // 写入前的那份 pre-import 备份已落地：通知「配置备份」卡刷新备份文件列表。
         onImportApplied();
       } catch (err) {
-        // 票据在服务端已一次性作废，留在弹窗里只能取消后重选包。
+        // 响应丢失时 apply 可能已送达；本地丢弃票据，未被服务端取走的票据留给过期清理。
         const detail = errorText(err, "导入未完成");
         ticket = null;
         preview = null;
@@ -3980,6 +4084,7 @@ async function api(method, path, body, signal) {
         show(modalError, "danger", detail);
         notify(detail, true);
       } finally {
+        applying = false;
         setBusy(false);
       }
     }
@@ -4004,11 +4109,21 @@ async function api(method, path, body, signal) {
     // 初始显隐由控制器定，不靠 markup 上的 disabled：票据状态只有一处真相。
     setBusy(false);
     applyBtn.disabled = true; // 弹窗只能随预览打开，打开时才按票据放开
+    doc.defaultView?.addEventListener("pagehide", () => {
+      pageHidden = true;
+      if (!applying && modal.classList.contains("show")) dismissImport();
+    });
+    doc.defaultView?.addEventListener("pageshow", () => { pageHidden = false; });
     // 视图作用域钩子，由设置页子 tab 机制调用（与「关于」的 enter/leave 同款）。
     // 离开时复位结果，但「离开期间才落地的结果」要留到用户切回看过。
     return {
       enter() { away = false; awaitReturn = false; },
-      leave() { away = true; if (awaitReturn) return; resetResults(); },
+      leave() {
+        away = true;
+        if (!applying && modal.classList.contains("show")) dismissImport();
+        if (awaitReturn) return;
+        resetResults();
+      },
     };
   }
 
