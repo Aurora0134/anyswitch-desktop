@@ -3663,7 +3663,6 @@ async function api(method, path, body, signal) {
     let busy = false;
     let applying = false;
     let uploadId = null;
-    let fileName = "";
     let dragDepth = 0;
     let importRequestGeneration = 0;
     let pageHidden = false;
@@ -3773,7 +3772,11 @@ async function api(method, path, body, signal) {
     }
     function discardPreview() {
       // 已发出的 apply 接管票据，关闭弹窗不能让 release 抢在 takeTicket 前面。
-      if (!applying) void releaseTicket(ticket);
+      if (!applying) {
+        void releaseTicket(ticket);
+        void cleanupUpload(uploadId);
+        uploadId = null;
+      }
       ticket = null;
       preview = null;
       customPath = null;
@@ -3785,11 +3788,8 @@ async function api(method, path, body, signal) {
     }
     function dismissImport() {
       importRequestGeneration++;
-      // 文件选择器打开时仍可能保有旧预览；清理它不影响在途的预览或导入。
-      const canCleanUpload = !busy || (!applying && preview != null);
       discardPreview();
       modal.classList.remove("show");
-      if (canCleanUpload) void cleanupUpload();
       resetDropzone();
     }
     // 取消/关闭弹窗时，导入结果行回到初值。
@@ -3808,47 +3808,74 @@ async function api(method, path, body, signal) {
       repoLine.hidden = true; customItem.hidden = true; defaultItem.hidden = true;
     }
     function setDropError(text) {
-      discardPreview();
-      void cleanupUpload();
+      if (preview) {
+        dropTitle.textContent = "将配置包拖到此处";
+        applyBtn.disabled = !ticket;
+        modalError.hidden = false;
+        show(modalError, "danger", text);
+        return;
+      }
       resetDropzone(); dropzone.classList.add("is-error"); dropTitle.textContent = text; dropSubtitle.textContent = ""; reselectBtn.hidden = false;
     }
-    async function cleanupUpload(id = uploadId) {
-      if (!id) return; if (id === uploadId) uploadId = null;
+    async function cleanupUpload(id) {
+      if (!id) return;
       try { await request("POST", "/api/data/import-upload-cleanup", { uploadId: id }); } catch {}
     }
     function showLoading(name) {
-      dropzone.hidden = false; dropzone.classList.remove("is-error"); dropTitle.textContent = "正在读取配置包…";
-      dropSubtitle.textContent = ""; dropFile.textContent = name || ""; dropFile.hidden = !name; reselectBtn.hidden = true;
-      modalSummary.hidden = true; modalMeta.hidden = true; applyBtn.hidden = true; modalError.hidden = true; openModal();
-    }
-    async function previewPath(zipPath, name, uploaded, generation = importRequestGeneration) {
-      const previewUploadId = uploaded?.uploadId ?? null;
-      fileName = name || "";
-      uploadId = previewUploadId;
-      showLoading(fileName);
-      try {
-        const result = await request("POST", "/api/data/import-preview", { zipPath, uploadId: previewUploadId });
-        if (generation !== importRequestGeneration) {
-          void releaseTicket(result.token);
-          if (previewUploadId) await cleanupUpload(previewUploadId);
-          return;
-        }
-        showPreview(result);
-      } catch {
-        if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。");
-        else if (previewUploadId) await cleanupUpload(previewUploadId);
+      if (preview) {
+        applyBtn.disabled = true;
+        modalError.hidden = true;
+      } else {
+        resetDropzone();
+        dropSubtitle.textContent = "";
+        dropFile.textContent = name;
+        dropFile.hidden = !name;
       }
+      dropTitle.textContent = "正在读取配置包…";
+      openModal();
+    }
+    async function previewPath(zipPath, name, candidateUploadId, generation) {
+      let result;
+      try {
+        result = await request("POST", "/api/data/import-preview", { zipPath, uploadId: candidateUploadId });
+      } catch { /* 请求失败和无票据都保留原预览。 */ }
+      const hasTicket = typeof result?.token === "string" && result.token.trim() !== "";
+      if (generation !== importRequestGeneration) {
+        if (hasTicket) void releaseTicket(result.token);
+        void cleanupUpload(candidateUploadId);
+        return;
+      }
+      if (!hasTicket) {
+        void cleanupUpload(candidateUploadId);
+        setDropError("配置包未能读取，请重试。");
+        return;
+      }
+      // 新包已通过预览，才接管弹窗。清理始终使用移交前的票据和上传 ID。
+      const previousTicket = ticket;
+      const previousUploadId = uploadId;
+      uploadId = candidateUploadId;
+      showPreview(result, name);
+      if (previousTicket !== ticket) void releaseTicket(previousTicket);
+      if (previousUploadId !== uploadId) void cleanupUpload(previousUploadId);
     }
     async function handleFile(file) {
       if (!file || busy) return;
       if (!/\.zip$/i.test(file.name || "")) { setDropError("请选择 .zip 格式的配置包。"); return; }
-      discardPreview();
-      resetDropzone();
-      setBusy(true); const generation = ++importRequestGeneration; showLoading(file.name);
-      try { await cleanupUpload(); if (generation !== importRequestGeneration) return; const form = new FormData(); form.append("file", file, file.name); const uploaded = await request("POST", "/api/data/import-upload", form);
-        if (generation !== importRequestGeneration) { await cleanupUpload(uploaded.uploadId); return; }
-        uploadId = uploaded.uploadId; await previewPath(uploaded.zipPath, file.name, uploaded, generation); }
-      catch { if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。"); } finally { setBusy(false); }
+      setBusy(true);
+      const generation = ++importRequestGeneration;
+      showLoading(file.name);
+      try {
+        const form = new FormData();
+        form.append("file", file, file.name);
+        const uploaded = await request("POST", "/api/data/import-upload", form);
+        if (generation !== importRequestGeneration) {
+          void cleanupUpload(uploaded.uploadId);
+          return;
+        }
+        await previewPath(uploaded.zipPath, file.name, uploaded.uploadId, generation);
+      } catch {
+        if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。");
+      } finally { setBusy(false); }
     }
     function acceptDrop(dataTransfer) {
       if (busy) return;
@@ -3868,8 +3895,8 @@ async function api(method, path, body, signal) {
       notify("已选择自选位置，与导入到仓库二选一；如需改回，请先清除自选位置", true);
     }
 
-    function showPreview(result) {
-      ticket = result.token ?? null;
+    function showPreview(result, name) {
+      ticket = result.token;
       preview = result;
       customPath = null;
       // 上一次导入的忙碌文案可能还挂在按钮上，新包进来先回到 idle 文案。
@@ -3884,8 +3911,8 @@ async function api(method, path, body, signal) {
       dropzone.hidden = false;
       dropTitle.textContent = "将配置包拖到此处";
       dropSubtitle.textContent = "";
-      dropFile.textContent = fileName;
-      dropFile.hidden = !fileName;
+      dropFile.textContent = name;
+      dropFile.hidden = !name;
       reselectBtn.hidden = false;
       applyBtn.hidden = false;
       repoLine.hidden = true;
@@ -3906,11 +3933,6 @@ async function api(method, path, body, signal) {
       openModal();
     }
 
-    function showPickError(text) {
-      if (!preview) { setDropError(text); return; }
-      modalError.hidden = false;
-      show(modalError, "danger", text);
-    }
     async function runPick() {
       if (busy) return;
       setBusy(true);
@@ -3919,12 +3941,10 @@ async function api(method, path, body, signal) {
         const picked = await request("POST", "/api/data/import-pick", { pickOnly: true });
         if (picked.cancelled || generation !== importRequestGeneration) return;
         const pickedName = String(picked.pickedPath || "").split(/[\\/]/).pop();
-        if (!/\.zip$/i.test(pickedName)) { showPickError("请选择 .zip 格式的配置包。"); return; }
-        discardPreview();
-        resetDropzone();
-        void cleanupUpload();
+        if (!/\.zip$/i.test(pickedName)) { setDropError("请选择 .zip 格式的配置包。"); return; }
+        showLoading(pickedName);
         await previewPath(picked.pickedPath, pickedName, null, generation);
-      } catch { if (generation === importRequestGeneration) showPickError("配置包未能读取，请重试。"); }
+      } catch { if (generation === importRequestGeneration) setDropError("配置包未能读取，请重试。"); }
       finally { setBusy(false); }
     }
 
