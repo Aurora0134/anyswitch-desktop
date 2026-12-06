@@ -3961,7 +3961,8 @@ async function api(method, path, body, signal) {
         repoCheck.checked = false;
         syncRepoLock();
       } catch (err) {
-        if (preview === pickedFor && !applying) notify(errorText(err, "位置选择失败"), true);
+        const detail = errorText(err, "位置选择失败");
+        if (preview === pickedFor && !applying) notify(detail, true);
       }
     }
 
@@ -3981,7 +3982,8 @@ async function api(method, path, body, signal) {
         if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
         defaultPathLine.textContent = result.path;
       } catch (err) {
-        if (preview === pickedFor && !applying) notify(errorText(err, "位置选择失败"), true);
+        const detail = errorText(err, "位置选择失败");
+        if (preview === pickedFor && !applying) notify(detail, true);
       }
     }
 
