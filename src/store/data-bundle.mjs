@@ -20,6 +20,7 @@
 // 测试不起真进程、也不碰真 DPAPI。
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -138,6 +139,10 @@ function liftCredentialsOut(dir) {
   }
   if (!Array.isArray(entries)) return null;
   rmSafe(file);
+  for (const entry of entries) {
+    entry.plaintext = Buffer.from(String(entry.plaintextBase64 ?? ""), "base64");
+    entry.plaintextBase64 = "";
+  }
   return entries;
 }
 
@@ -223,6 +228,8 @@ export function createDataBundleService({
   unprotect = defaultUnprotect,
   now = () => Date.now(),
   timeoutMs = 120000,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
 } = {}) {
   const tickets = new Map();
   sweepStaleStaging(now);
@@ -250,31 +257,79 @@ export function createDataBundleService({
     return mkdtempSync(join(tmpdir(), `${prefix}-`));
   }
 
-  function issueTicket(dir, summary, credentialEntries, favorites) {
-    sweepExpiredTickets();
-    const token = `t${tickets.size + 1}-${now().toString(36)}`;
-    tickets.set(token, { dir, summary, credentialEntries, favorites, expiresAt: now() + TICKET_TTL_MS });
-    return token;
+  function clearTicket(ticket) {
+    if (ticket.timer !== null && ticket.timer !== undefined) {
+      clearTimeoutFn(ticket.timer);
+      ticket.timer = null;
+    }
+    rmSafe(ticket.dir);
+    for (const entry of ticket.credentialEntries ?? []) {
+      entry.plaintext?.fill?.(0);
+      if (Object.hasOwn(entry, "plaintext")) entry.plaintext = null;
+      if (Object.hasOwn(entry, "plaintextBase64")) entry.plaintextBase64 = "";
+    }
+    ticket.credentialEntries = null;
+    ticket.favorites = null;
+    ticket.summary = null;
+    ticket.dir = null;
   }
 
-  // 票据有效期只是"还能不能落定"的判据，不是清理保证：被弃用的预览（用户看完
-  // 摘要就关页面、换包、放弃导入）自己不会回来取，暂存目录就一直躺在 %TEMP%。
-  // 每次新建票据时顺手扫一遍，最坏情况是再等一次预览。
+  function releaseTicket(token) {
+    const key = String(token ?? "");
+    const ticket = tickets.get(key);
+    if (!ticket) return { ok: true };
+    tickets.delete(key);
+    clearTicket(ticket);
+    return { ok: true };
+  }
+
+  function scheduleTicketExpiry(token, ticket) {
+    try {
+      const delay = Math.max(1, ticket.expiresAt - now() + 1);
+      ticket.timer = setTimeoutFn(() => {
+        if (tickets.get(token) !== ticket) return;
+        ticket.timer = null;
+        if (now() > ticket.expiresAt) releaseTicket(token);
+        else scheduleTicketExpiry(token, ticket);
+      }, delay);
+      ticket.timer?.unref?.();
+      return true;
+    } catch {
+      // 无法保证到期清理时，首次调度与回调重排都立即释放票据。
+      releaseTicket(token);
+      return false;
+    }
+  }
+
+  function issueTicket(dir, summary, credentialEntries, favorites) {
+    sweepExpiredTickets();
+    const token = randomUUID();
+    const ticket = { dir, summary, credentialEntries, favorites, expiresAt: now() + TICKET_TTL_MS, timer: null };
+    tickets.set(token, ticket);
+    return scheduleTicketExpiry(token, ticket) ? token : null;
+  }
+
+  // 票据 TTL 既是落定判据，也由各自的 unref 定时器主动清理；启动时仍会扫上次
+  // 进程残留的暂存目录，建新票据时的扫描则保留作额外兜底。
   function sweepExpiredTickets() {
     const cutoff = now();
     for (const [token, t] of [...tickets]) {
       if (cutoff <= t.expiresAt) continue;
-      tickets.delete(token);
-      rmSafe(t.dir);
+      releaseTicket(token);
     }
   }
 
   function takeTicket(token) {
-    const t = tickets.get(String(token ?? ""));
+    const key = String(token ?? "");
+    const t = tickets.get(key);
     if (!t) return { ok: false, error: "导入确认已过期或无效，请重新选择导出包" };
-    tickets.delete(String(token));
+    tickets.delete(key);
+    if (t.timer !== null && t.timer !== undefined) {
+      clearTimeoutFn(t.timer);
+      t.timer = null;
+    }
     if (now() > t.expiresAt || !existsSync(t.dir)) {
-      rmSafe(t.dir);
+      clearTicket(t);
       return { ok: false, error: "导入确认已过期，请重新选择导出包" };
     }
     return { ok: true, ticket: t };
@@ -427,6 +482,7 @@ export function createDataBundleService({
       // 用户看完摘要放弃导入时，Temp 里剩下的只是渠道、预设这些不含密钥的部分。
       const credentialEntries = liftCredentialsOut(staging);
       const token = issueTicket(staging, checked.summary, credentialEntries, checked.favorites);
+      if (token === null) return { ok: false, error: "导入确认已过期或无效，请重新选择导出包" };
       // 落点选择的两个候选在预览时给界面：本机已配的仓库（可能为空）与未配仓库
       // 时的默认落点。包里记录的导出机原路径只作摘要信息展示，不再是落点候选。
       return {
@@ -664,7 +720,9 @@ export function createDataBundleService({
         if (entries.length) {
           mkdirSync(paths.credentialsDir, { recursive: true });
           for (const entry of entries) {
-            const plaintext = Buffer.from(String(entry.plaintextBase64 ?? ""), "base64");
+            const plaintext = Buffer.isBuffer(entry.plaintext)
+              ? Buffer.from(entry.plaintext)
+              : Buffer.from(String(entry.plaintextBase64 ?? ""), "base64");
             let ciphertext;
             try {
               // 写入前终检：预览已过 validateCredentialRef（见 inspectBundle），这里
@@ -734,7 +792,7 @@ export function createDataBundleService({
         };
       }
     } finally {
-      rmSafe(dir);
+      clearTicket(got.ticket);
     }
   }
 
@@ -829,13 +887,13 @@ export function createDataBundleService({
   }
 
   // 面板宿主退出时调用（见 panel-host.mjs 的 shutdown）：把还攥着明文密钥内存副本
-  // 与暂存目录的票据一次清掉。进程不退出，弃用的票据就靠 sweepExpiredTickets 扫。
+  // 与暂存目录的票据一次清掉；弃用票据由自身定时器主动清理，启动扫描仍作兜底。
   function dropAllTickets() {
-    for (const [, t] of tickets) rmSafe(t.dir);
+    for (const [, t] of tickets) clearTicket(t);
     tickets.clear();
   }
 
-  return { exportBundle, previewBundle, applyBundle, restoreBackup, inspectBundle, dropAllTickets, paths };
+  return { exportBundle, previewBundle, applyBundle, releaseTicket, restoreBackup, inspectBundle, dropAllTickets, paths };
 }
 
 function rmSafe(dir) {
