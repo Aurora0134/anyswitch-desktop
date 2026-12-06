@@ -4678,6 +4678,10 @@ export function createPanelRouter({
             cleanupImportUpload(typeof body.uploadId === "string" ? body.uploadId : "");
             return sendJson(res, 200, { ok: true });
           }
+          if (path === "/panel/api/data/import-release") {
+            svc.releaseTicket(requireString(body.token, "token"));
+            return sendJson(res, 200, { ok: true });
+          }
           if (path === "/panel/api/data/import-preview") {
             const zipPath = requireString(body.zipPath, "zipPath");
             const uploadId = typeof body.uploadId === "string" ? body.uploadId : "";
