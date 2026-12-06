@@ -96,11 +96,15 @@
   function panelError(err, fallback) {
     const raw = (err && err.code) || (err && err.message) || "";
     const text = panelCopy(raw, fallback);
-    if (text === fallback) {
-      console.warn("[panel] " + fallback + " ← " + raw);
-      reportMaskedPanelError(fallback, raw);
-    }
+    if (text === fallback) warnPanelError(fallback, raw);
     return text;
+  }
+
+  function warnPanelError(fallback, raw) {
+    // 落盘每行都要带时间戳，原文中的换行折叠成可见分隔符。
+    const line = String(raw).replace(/\r\n|[\r\n\u2028\u2029]/g, " ↵ ");
+    console.warn("[panel] " + fallback + " ← " + line);
+    reportMaskedPanelError(fallback, line);
   }
 
   // 被折叠掉的服务端原文原先只进浏览器控制台：用户看不到，面板日志里也没有，界面上
@@ -3850,11 +3854,21 @@ async function api(method, path, body, signal) {
         setDropError("配置包未能读取，请重试。");
         return;
       }
-      // 新包已通过预览，才接管弹窗。清理始终使用移交前的票据和上传 ID。
       const previousTicket = ticket;
       const previousUploadId = uploadId;
+      try {
+        showPreview(result, name);
+      } catch {
+        void releaseTicket(result.token);
+        void cleanupUpload(candidateUploadId);
+        setDropError("配置包未能读取，请重试。");
+        return;
+      }
+      // 新包完整上屏后才移交票据和上传 ID，再清理原预览。
+      ticket = result.token;
+      preview = result;
       uploadId = candidateUploadId;
-      showPreview(result, name);
+      customPath = null;
       if (previousTicket !== ticket) void releaseTicket(previousTicket);
       if (previousUploadId !== uploadId) void cleanupUpload(previousUploadId);
     }
@@ -3896,17 +3910,22 @@ async function api(method, path, body, signal) {
     }
 
     function showPreview(result, name) {
-      ticket = result.token;
-      preview = result;
-      customPath = null;
+      // 先完成包内字段的文案转换。转换失败时，原预览的 DOM 还没有被改动。
+      const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
+      const summary = `已读取包内容：${from}${timeText(result.createdAt)}`;
+      const meta = [countsText(result.counts), ...(result.compatibilityNotices ?? [])].filter(Boolean).join(" · ");
+      const hasSkills = Boolean(result.includes?.skills);
+      const hasRepo = hasSkills && Boolean(result.skillsRepoPath);
+      const repoPathText = hasRepo ? String(result.skillsRepoPath) : "";
+      const defaultPathText = hasSkills && !hasRepo ? String(result.skillsDefaultPath ?? "") : "";
+
       // 上一次导入的忙碌文案可能还挂在按钮上，新包进来先回到 idle 文案。
       applyBtn.textContent = "备份并导入";
-      applyBtn.disabled = !ticket;
+      applyBtn.disabled = false;
       modalError.hidden = true;
-      const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
-      show(modalSummary, "", `已读取包内容：${from}${timeText(result.createdAt)}`);
+      show(modalSummary, "", summary);
       modalSummary.hidden = false;
-      showMeta(modalMeta, [countsText(result.counts), ...(result.compatibilityNotices ?? [])].filter(Boolean).join(" · "));
+      showMeta(modalMeta, meta);
       modalMeta.hidden = false;
       dropzone.hidden = false;
       dropTitle.textContent = "将配置包拖到此处";
@@ -3918,17 +3937,17 @@ async function api(method, path, body, signal) {
       repoLine.hidden = true;
       customItem.hidden = true;
       defaultItem.hidden = true;
-      if (result.includes?.skills && result.skillsRepoPath) {
+      if (hasRepo) {
         repoLine.hidden = false;
         customItem.hidden = false;
-        repoPath.textContent = result.skillsRepoPath;
+        repoPath.textContent = repoPathText;
         repoCheck.checked = true;
-        syncRepoLock();
+        repoLine.classList.remove("is-locked");
         customPathLine.textContent = "尚未选择文件夹（不导入 Skills）";
         customClearBtn.hidden = true;
-      } else if (result.includes?.skills) {
+      } else if (hasSkills) {
         defaultItem.hidden = false;
-        defaultPathLine.textContent = result.skillsDefaultPath;
+        defaultPathLine.textContent = defaultPathText;
       }
       openModal();
     }
@@ -3953,8 +3972,7 @@ async function api(method, path, body, signal) {
       const raw = String(err?.code || err?.message || "");
       // errorText（panelFailure）已记录被兜底的错误，只补记没能直显的原文。
       if (detail !== raw) return;
-      console.warn("[panel] " + SKILLS_PICK_FAILURE + " ← " + raw);
-      reportMaskedPanelError(SKILLS_PICK_FAILURE, raw);
+      warnPanelError(SKILLS_PICK_FAILURE, raw);
     }
 
     // 换包失败会保留原预览，目录选择结果只归发起时的那份预览。
