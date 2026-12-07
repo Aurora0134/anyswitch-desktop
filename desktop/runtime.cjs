@@ -412,7 +412,7 @@ function createDesktopRuntime({
   }
 
   return { start, stop, restart, startRelay, isRelayRunning: async () => (await getRelayStatus()).status === "running",
-    panelUrl, isolated, nodePath, dataRoot, readUpdateSettings, authorizeClientSync };
+    panelUrl, isolated, nodePath, serviceRoot, dataRoot, readUpdateSettings, authorizeClientSync };
 }
 
 module.exports = { createDesktopRuntime };

@@ -57,14 +57,16 @@ function installerName(version) {
   return 'anyswitch-desktop-v' + version + '-win-x64-setup.exe';
 }
 
-function parseFeedUrl(value) {
-  if (typeof value !== 'string' || !value || value.length > 2048) throw new Error('desktop feed unavailable');
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || value !== url.href ||
-      !/^\/(?:[A-Za-z0-9._~-]+\/)*$/.test(url.pathname) || url.search || url.hash || /[?#]/.test(value)) {
-    throw new Error('invalid desktop feed URL');
-  }
-  return url;
+function releaseAssetUrl(releaseTag, name) {
+  const match = typeof releaseTag === 'string' && /^v(.+)$/.exec(releaseTag);
+  if (!match || releaseTag !== 'v' + match[1] || !/^[A-Za-z0-9._+-]+$/.test(name)) throw new Error('invalid desktop release asset');
+  parseVersion(match[1]);
+  return new URL('https://github.com/Aurora0134/anyswitch-desktop/releases/download/' + releaseTag + '/' + name).href;
+}
+
+function releaseInstallerUrl(releaseTag, version) {
+  if (releaseTag !== 'v' + version) throw new Error('invalid desktop release tag');
+  return releaseAssetUrl(releaseTag, installerName(version));
 }
 
 function decodeBase64(value, size) {
@@ -118,7 +120,7 @@ async function readSetupRecord(installDir, identity) {
   return validateSetupRecord(JSON.parse(text), identity);
 }
 
-function validateManifest(document, { feedUrl, channel }) {
+function validateManifest(document, { channel, releaseTag }) {
   if (!document || typeof document !== 'object' || Array.isArray(document) ||
       Object.keys(document).sort().join(',') !== FIELDS.join(',')) throw new Error('invalid desktop manifest fields');
   const { schema, platform, version, url } = document;
@@ -127,12 +129,12 @@ function validateManifest(document, { feedUrl, channel }) {
       !['stable', 'preview'].includes(channel) || (channel === 'stable' && parseVersion(version).prerelease.length > 0)) {
     throw new Error('invalid desktop manifest identity');
   }
-  if (url !== new URL(installerName(version), parseFeedUrl(feedUrl)).href) throw new Error('invalid desktop installer URL');
+  if (url !== releaseInstallerUrl(releaseTag, version)) throw new Error('invalid desktop installer URL');
   validateInstallerDigest(document);
   return Object.freeze(document);
 }
 
-function verifyManifest(bytes, signature, { feedUrl, publicKey, channel }) {
+function verifyManifest(bytes, signature, { releaseTag, publicKey, channel }) {
   if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_MANIFEST_SIZE) {
     throw new Error('invalid desktop manifest bytes');
   }
@@ -140,7 +142,7 @@ function verifyManifest(bytes, signature, { feedUrl, publicKey, channel }) {
   const detached = decodeBase64(String(signature).replace(/\r?\n$/, ''), 64);
   if (!verify(null, bytes, parsePublicKey(publicKey), detached)) throw new Error('invalid desktop manifest signature');
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-  return validateManifest(JSON.parse(text), { feedUrl, channel });
+  return validateManifest(JSON.parse(text), { releaseTag, channel });
 }
 
 function samePath(left, right) {
@@ -185,11 +187,13 @@ async function digestInstaller(path, { destination, expected } = {}) {
       created = true;
     }
     const hash = createHash('sha512');
+    const apiHash = expected?.sha256 ? createHash('sha256') : null;
     let size = 0;
     for await (const chunk of source.createReadStream({ autoClose: false })) {
       size += chunk.length;
       if (size > info.size) throw new Error('desktop installer grew during verification');
       hash.update(chunk);
+      apiHash?.update(chunk);
       if (output) {
         for (let offset = 0; offset < chunk.length;) {
           const { bytesWritten } = await output.write(chunk, offset, chunk.length - offset);
@@ -199,7 +203,8 @@ async function digestInstaller(path, { destination, expected } = {}) {
       }
     }
     const sha512 = hash.digest('base64');
-    if (size !== info.size || (expected && sha512 !== expected.sha512)) throw new Error('desktop installer digest mismatch');
+    if (size !== info.size || (expected && sha512 !== expected.sha512) ||
+        (apiHash && apiHash.digest('hex') !== expected.sha256)) throw new Error('desktop installer digest mismatch');
     if (output) await output.sync();
     complete = true;
     return { size, sha512 };
@@ -229,6 +234,6 @@ async function atomicJson(path, value) {
 
 module.exports = {
   INSTALLED_SETUP, MAX_MANIFEST_SIZE, assertDirectoryIdentity, assertLocalPath, atomicJson, compareVersions, digestInstaller,
-  installerName, parseFeedUrl, parsePublicKey, parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateRestartArgs,
+  installerName, parsePublicKey, parseVersion, readDirectoryIdentity, readSetupRecord, releaseAssetUrl, releaseInstallerUrl, samePath, validateIdentity, validateRestartArgs,
   validateSetupRecord, verifyManifest,
 };

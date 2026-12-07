@@ -336,7 +336,7 @@ function validateTransaction(dir, tx, manifest) {
       !(location === '..' || location.startsWith('..' + sep) || isAbsolute(location)) ||
       !/^[a-z]:\\/i.test(installDir) || /["\r\n]/.test(installDir) || resolve(installDir) !== installDir ||
       !samePath(appExe, join(installDir, APP_EXE)) || run.targetVersion !== manifest.version ||
-      run.channel !== manifest.channel || !tx.installIdentity ||
+      run.channel !== manifest.channel || run.targetTag !== tx.trust?.releaseTag || !tx.installIdentity ||
       typeof tx.installIdentity.volume !== 'string' || typeof tx.installIdentity.fileId !== 'string') {
     throw new Error('invalid desktop update transaction');
   }
