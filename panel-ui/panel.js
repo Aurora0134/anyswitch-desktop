@@ -13968,6 +13968,7 @@ async function api(method, path, body, signal) {
     }, RAIL_ANIM_MS);
   }
   function railEffectivelyCollapsed() {
+    if (window.matchMedia("(max-width: 640px)").matches) return true;
     // 收起淡出的 150ms 里 data-rail 还没落位，但用户已按「收起」——有效态按最终
     // 意图先行（钮的图标/文案即刻换向，落态回调再按真值重同步，幂等）。
     if (railCollapseInFlight) return true;
@@ -13993,6 +13994,8 @@ async function api(method, path, body, signal) {
   function syncRailCollapseBtn() {
     const btn = $("railCollapseBtn");
     if (!btn) return;
+    const compact = window.matchMedia("(max-width: 640px)").matches;
+    btn.disabled = compact;
     const collapsed = railEffectivelyCollapsed();
     const label = collapsed ? RAIL_EXPAND_LABEL : RAIL_COLLAPSE_LABEL;
     btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
@@ -14032,6 +14035,7 @@ async function api(method, path, body, signal) {
     return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   }
   function toggleRailManual() {
+    if (window.matchMedia("(max-width: 640px)").matches) return;
     // 淡出窗口内再点＝反悔收起：railEffectivelyCollapsed 在飞时按最终意图返真，
     // 这里自然反转成 expanded。
     const next = railEffectivelyCollapsed() ? "expanded" : "collapsed";
@@ -14104,9 +14108,14 @@ async function api(method, path, body, signal) {
     // 自动档下窗口跨过 1200 档界会改变有效栏态：图标与文案重同步（手动态下
     // 有效态不随宽度变，重同步是幂等空转）；跨进宽档顺带解除手动态（出口）。
     const wideMq = window.matchMedia("(min-width: 1200px)");
+    const compactMq = window.matchMedia("(max-width: 640px)");
     wideMq.addEventListener("change", () => {
       railClearCollapseSequence(); // 跨档属自动态变化：手动收起的半程序先撤干净
       if (wideMq.matches) releaseRailManual();
+      syncRailCollapseBtn();
+    });
+    compactMq.addEventListener("change", () => {
+      railClearCollapseSequence();
       syncRailCollapseBtn();
     });
     // Ctrl/Cmd+\ 与收起钮共用同一操作，避开输入法、编辑控件和终端键盘转发。
