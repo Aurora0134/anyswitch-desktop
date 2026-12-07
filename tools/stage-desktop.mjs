@@ -15,7 +15,7 @@ const nodeSha256 = '4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9
 const serviceFiles = [
   'LICENSE', 'NOTICE', 'anyswitch.ico', 'dpapi.ps1', 'codex-model-catalog-template.json',
   'thinking-efforts-baseline.json', 'docs/assets/logo.png', 'skills/anyswitch-preset/SKILL.md',
-  'desktop/runtime-host.mjs', 'desktop/desktop-dispatch.mjs', 'panel-ui/panel.html', 'panel-ui/panel.css', 'panel-ui/panel.js',
+  'desktop/runtime-host.mjs', 'desktop/desktop-dispatch.mjs', 'desktop/update-network.mjs', 'panel-ui/panel.html', 'panel-ui/panel.css', 'panel-ui/panel.js',
   'panel-ui/wallpaper-theme.js', 'panel-ui/style-lab/default.css', 'panel-ui/style-lab/cyan.css',
   'panel-ui/style-lab/aurora.css', 'panel-ui/style-lab/sepia.css',
 ];
@@ -48,20 +48,15 @@ async function copy(from, to) {
 async function buildMetadata(version, env) {
   const buildId = env.ANYSWITCH_DESKTOP_BUILD_ID ?? randomUUID();
   assert(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(buildId), 'Invalid desktop build ID');
-  const feed = env.ANYSWITCH_DESKTOP_FEED_URL;
   const key = env.ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE;
-  if (feed === undefined && key === undefined) return { version, buildId, feedUrl: null, publicKey: null };
-  assert(feed && key, 'Desktop update feed and public key must be configured together');
-  const url = new URL(feed);
-  assert(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash,
-    'Desktop update feed must be an HTTPS directory URL');
-  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  if (key === undefined) return { version, buildId, publicKey: null };
+  assert(key, 'Desktop update public key path cannot be empty');
   const pem = (await readFile(resolve(key), 'utf8')).trim();
   assert(/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----$/.test(pem),
     'Only a public SPKI PEM can be used for Desktop updates');
   const publicKey = createPublicKey(pem);
   assert.equal(publicKey.asymmetricKeyType, 'ed25519');
-  return { version, buildId, feedUrl: url.href, publicKey: publicKey.export({ type: 'spki', format: 'pem' }) };
+  return { version, buildId, publicKey: publicKey.export({ type: 'spki', format: 'pem' }) };
 }
 
 async function stageNode(env, nodeDir) {
@@ -153,17 +148,18 @@ async function stageUpdater(appDir) {
   await visit('electron-updater', resolve(root));
 }
 
-export async function stageDesktop(env = process.env) {
+export async function stageDesktop(env = process.env, { requireUpdateKey = false } = {}) {
   assert.equal(process.platform, 'win32', 'Desktop packaging runs on Windows');
   assert.equal(process.arch, 'x64', 'Desktop packaging requires Windows x64 Node');
   const manifest = await json(join(root, 'package.json'));
   assert.equal(manifest.name, 'anyswitch');
+  if (requireUpdateKey) assert(env.ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE, 'ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE is required for Desktop installers');
   const build = await buildMetadata(manifest.version, env);
   const app = join(stage, 'app');
   const resources = join(stage, 'resources');
   const service = join(resources, 'service');
   const node = join(resources, 'node');
-  for (const path of ['main.cjs', 'preload.cjs', 'runtime.cjs', 'updater.cjs', 'update-manifest.cjs', 'update-provider.cjs', 'update-recovery.mjs', 'splash.html']) {
+  for (const path of ['main.cjs', 'preload.cjs', 'runtime.cjs', 'updater.cjs', 'update-manifest.cjs', 'update-provider.cjs', 'update-recovery.mjs', 'update-network.mjs', 'splash.html']) {
     assert((await lstat(join(root, 'desktop', path))).isFile(), 'Missing desktop/' + path);
   }
   const oldStage = await lstat(stage).catch(error => { if (error.code !== 'ENOENT') throw error; });

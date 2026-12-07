@@ -167,7 +167,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/launchers/pi-relay-token.mjs` — 常驻 relay 令牌的生成与读取：在数据根下管理 `relay-token`、`relay-token-chain.json` 与 `relay-token-usage.json`（每 7 天轮换、闲置 24 小时退役、最多保留 8 代），供无法自带鉴权头的客户端复用。
 - `src/ops/backup-location.mjs` — 配置备份目录迁移与 EXDEV 安全回退管理。
 - `src/agents/shim-manager.mjs` / `src/agents/shim-reconcile.mjs` — 管理安装根目录下的分发入口 `anyswitch.cmd` 与真实用户目录 `%USERPROFILE%\.config\anyswitch-bin` 下的客户端 shim、`HKCU` `Path` 状态对账及 `WM_SETTINGCHANGE` 环境广播。
-- `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `tools/sign-desktop-update.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、NSIS 安装恢复脚本与更新包签名工具。
+- `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `tools/sign-desktop-update.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、NSIS 安装恢复脚本与 GitHub Releases 更新清单签名工具。
 
 ## 5. 安全模型（概要）
 
