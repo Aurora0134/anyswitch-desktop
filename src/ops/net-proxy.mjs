@@ -61,29 +61,44 @@ export async function resolveHttpProxy({ env = process.env, spawnFn = execFileDe
 // 经 http:// 代理的 HTTPS GET：CONNECT 建隧道，隧道里跑标准 TLS（证书对目标
 // 主机名校验，代理无法旁观或篡改内容）。resolve 出流式响应面（status/headers/
 // stream/close），下载腿按字节校验时不需要先把整个资产读进内存。
-// 中止语义交给调用方传入的 AbortSignal：abort 即拆隧道、以失败收尾。
-export function openViaProxy({ url, proxyUrl, headers = {}, signal }) {
+// signal 只约束建连与响应头；bodySignal（缺省与 signal 相同）约束响应体。
+// 这样下载腿的短打开预算不会中止已经接到的响应体。
+export function openViaProxy({ url, proxyUrl, headers = {}, signal, bodySignal = signal }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let activeSocket = null;
     let response = null;
+    const onBodyAbort = () => {
+      try { response?.destroy?.(new Error("aborted")); } catch { /* 收尾尽力而为 */ }
+      try { activeSocket?.destroy(); } catch { /* 同上 */ }
+    };
     const cleanup = () => {
-      signal?.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onOpenAbort);
+      bodySignal?.removeEventListener("abort", onBodyAbort);
       response?.off?.("close", cleanup);
     };
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
-      if (fn === reject) cleanup();
+      if (fn === reject) {
+        cleanup();
+        fn(value);
+        return;
+      }
+      signal?.removeEventListener("abort", onOpenAbort);
+      if (bodySignal !== signal) {
+        if (bodySignal?.aborted) onBodyAbort();
+        else bodySignal?.addEventListener("abort", onBodyAbort, { once: true });
+      }
       fn(value);
     };
-    const onAbort = () => {
+    const onOpenAbort = () => {
       try { activeSocket?.destroy(); } catch { /* 收尾尽力而为 */ }
       try { response?.destroy?.(new Error("aborted")); } catch { /* 同上 */ }
       finish(reject, new Error("aborted"));
     };
-    if (signal?.aborted) return onAbort();
-    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) return onOpenAbort();
+    signal?.addEventListener("abort", onOpenAbort, { once: true });
 
     let target;
     let proxy;

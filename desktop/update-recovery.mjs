@@ -23,7 +23,7 @@ const DESKTOP_SANDBOX_ENV = new Set([
 
 // Hold a no-write/no-delete handle while verifying and executing the same file.
 // Directory handles keep the path bound while CreateProcess resolves it.
-export const INSTALL_COMMAND = String.raw`
+const INSTALL_COMMAND = String.raw`
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -TypeDefinition @'
@@ -398,14 +398,13 @@ export async function runPowerShellStdin(powershell, script, options = {}, spawn
 }
 
 export async function install(file, expected, tx, options = {}) {
-  const { incomingReceipt = null, rollback = false, runStdin = runPowerShellStdin, env = null } = options;
+  const { incomingReceipt = null, rollback = false, runStdin = runPowerShellStdin } = options;
   const { installDir, installIdentity } = tx;
   await assertLocalPath(file);
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot || !/^[a-z]:\\/i.test(systemRoot)) throw new Error('Windows directory unavailable');
   const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const baseEnv = env ? { ...process.env, ...env } : process.env;
-  const installerEnv = Object.fromEntries(Object.entries(baseEnv)
+  const installerEnv = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !DESKTOP_SANDBOX_ENV.has(name.toUpperCase())));
   return runStdin(powershell, INSTALL_COMMAND, {
     cwd: dirname(file),
@@ -532,7 +531,10 @@ async function recordFailure(dir, error) {
   await writeFile(join(dir, 'failure.log'), String(error.message).slice(0, 4096) + '\n', { mode: 0o600 }).catch(() => {});
 }
 
-async function recover(dir, tx, release, installer, status, staged) {
+export async function recover(dir, tx, release, installer, status, staged, {
+  installFn = install,
+  healthyStartFn = healthyStart,
+} = {}) {
   const beforeVersion = tx.before.version;
   const latestVersion = release.version;
   const failed = { outcome: 'failed', message: FAILED, beforeVersion, latestVersion };
@@ -549,14 +551,14 @@ async function recover(dir, tx, release, installer, status, staged) {
     installRootTrusted = true;
     await installedIdentity(tx.installDir, tx.before, tx.backup);
     await digestInstaller(previousSetup, { expected: tx.backup });
-    installResult = await install(join(dir, 'update-setup.exe'), installer, tx);
+    installResult = await installFn(join(dir, 'update-setup.exe'), installer, tx);
   } catch (error) {
     await recordFailure(dir, error);
     if (!installRootTrusted) return failed;
     // No installer ran. Authenticate the intact previous application on restart.
     await assertDirectoryIdentity(tx.installDir, tx.installIdentity);
     await installedIdentity(tx.installDir, tx.before, tx.backup);
-    await healthyStart(dir, tx, tx.before);
+    await healthyStartFn(dir, tx, tx.before);
     return failed;
   }
   if (installResult === 'unknown') return { ...failed, installerState: 'unconfirmed' };
@@ -567,7 +569,7 @@ async function recover(dir, tx, release, installer, status, staged) {
       candidateInstalled = await verifiedInstalledIdentity(tx.installDir, release, installer);
     } catch (error) { await recordFailure(dir, error); }
     // If the exact candidate cannot be stopped, preserve its files.
-    if (candidateInstalled && await healthyStart(dir, tx, candidateInstalled)) {
+    if (candidateInstalled && await healthyStartFn(dir, tx, candidateInstalled)) {
       return { outcome: 'updated', message: '已更新到 ' + latestVersion, beforeVersion, latestVersion, afterVersion: candidateInstalled.version };
     }
   }
@@ -575,12 +577,12 @@ async function recover(dir, tx, release, installer, status, staged) {
   // matches the downloaded installer may name the incoming build; otherwise
   // journal.new stays null and the old installer restores the real old pair.
   const incomingReceipt = await candidateReceipt(tx.installDir, release, installer);
-  const restored = await install(previousSetup, tx.backup, tx, { rollback: true, incomingReceipt });
+  const restored = await installFn(previousSetup, tx.backup, tx, { rollback: true, incomingReceipt });
   if (restored === 'unknown') return { ...failed, installerState: 'unconfirmed' };
   if (restored !== 'ok') return failed;
   await assertDirectoryIdentity(tx.installDir, tx.installIdentity);
   await installedIdentity(tx.installDir, tx.before, tx.backup);
-  const previousHealthy = await healthyStart(dir, tx, tx.before);
+  const previousHealthy = await healthyStartFn(dir, tx, tx.before);
   return { outcome: previousHealthy ? 'rolled_back' : 'failed', message: previousHealthy ? RESTORED : RESTORED_NOT_RUNNING,
     beforeVersion, latestVersion, afterVersion: beforeVersion, ...(!previousHealthy && { panelRelaunchFailed: true }) };
 }

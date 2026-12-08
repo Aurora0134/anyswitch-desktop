@@ -522,7 +522,7 @@ function Assert-DesktopInstallTree {
       if ((Record-Field $old 'version') -ceq $identity.version -and (Record-Field $old 'buildId') -ceq $identity.buildId -and
           (Record-Field $old 'size') -eq $identity.size -and (Record-Field $old 'sha512') -ceq $identity.sha512) { return }
       if ((Record-Field $tx 'phase') -eq 'rollback') {
-        # The signed incoming setup may still own the receipt after the EXE was restored.
+        # The incoming candidate setup may still own the receipt after the EXE was restored.
         $incoming = Record-Field $tx 'new'
         if ($incoming -and (Record-Field $incoming 'version') -ceq $identity.version -and
             (Record-Field $incoming 'buildId') -ceq $identity.buildId -and

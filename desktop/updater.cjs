@@ -298,7 +298,8 @@ function createDesktopUpdater({
       } catch (error) {
         cache.delete(channel);
         console.warn('Desktop update check:', error.message);
-        const code = ['invalid_release', 'rate_limited', 'network_error', 'timeout', 'http_error', 'invalid_response', 'response_too_large'].includes(error?.code)
+        const code = ['invalid_release', 'asset_changed', 'release_missing', 'release_ineligible',
+          'rate_limited', 'network_error', 'timeout', 'http_error', 'invalid_response', 'response_too_large'].includes(error?.code)
           ? error.code : 'update_unavailable';
         return unavailable(code);
       } finally { checking.delete(channel); }
@@ -317,6 +318,11 @@ function createDesktopUpdater({
   async function discardStaged(paths, selected) {
     await rm(paths.staged, { force: true });
     await discardCachedInstaller(paths, selected.release).catch(cleanup => console.warn('Desktop update cache:', cleanup.message));
+    const previous = latestDownload ?? await readJson(paths.download);
+    if (previous?.runId === selected.run.runId) {
+      latestDownload = null;
+      await rm(paths.download, { force: true });
+    }
   }
 
   async function inspectStaged(paths) {
@@ -462,7 +468,7 @@ function createDesktopUpdater({
       try {
         release = tagRecord(await source.getAppReleaseTag(selected.release.tag, { force: true }), selected.release, channel);
       } catch (error) {
-        if (error?.code === 'asset_changed') {
+        if (['asset_changed', 'release_missing', 'release_ineligible'].includes(error?.code)) {
           await discardStaged(paths, selected);
           return fail(409, 'no_staged', '没有已下载待应用的更新，请先检查更新');
         }
