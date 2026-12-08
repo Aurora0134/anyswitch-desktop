@@ -34,6 +34,7 @@ npm run build:desktop
 | ANYSWITCH_DESKTOP_NODE_ZIP | 本地官方 Node.js v22.23.5 Windows x64 ZIP；构建会校验固定 SHA-256。未设置时从官方站点下载。 |
 | ANYSWITCH_DESKTOP_ELECTRON_DIST | 官方 Electron 45.5.0 Windows x64 ZIP 所在目录或已解压的发行目录。 |
 | ANYSWITCH_DESKTOP_BUILD_ID | 上报和验证所用的构建编号；未设置时生成 UUID，与产品版本独立。 |
-| ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE | GitHub Release 更新签名所用的 Ed25519 SPKI PEM 公钥路径。正式安装包构建必填；`--stage-only` 开发预检可不设置。私钥仅用于签名，不能放入构建环境或安装包。 |
+| ANYSWITCH_DESKTOP_FEED_URL | 预先确定的 HTTPS 更新目录。 |
+| ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE | 与更新目录配套的 Ed25519 SPKI PEM 公钥路径；未同时提供两项时不能启用更新。两项均未设置时不配置更新源。 |
 
 electron-builder 可复用 ELECTRON_BUILDER_NSIS_DIR、ELECTRON_BUILDER_NSIS_RESOURCES_DIR、ELECTRON_BUILDER_RCEDIT_PATH 和 ELECTRON_BUILDER_7ZIP_PATH 指定的预取工具。签名私钥不用于打包，也不进入桌面产物。

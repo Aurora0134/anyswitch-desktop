@@ -9,7 +9,7 @@ import { root, stage, stageDesktop } from './stage-desktop.mjs';
 const { Arch, build: packageApp, Platform } = builder;
 const args = process.argv.slice(2);
 assert(args.length <= 1 && args.every(arg => ['--stage-only', '--dir'].includes(arg)), 'Expected --stage-only or --dir');
-const metadata = await stageDesktop(process.env, { requireUpdateKey: !args.includes('--stage-only') });
+const metadata = await stageDesktop();
 console.log('Anyswitch Desktop ' + metadata.version + ' build ' + metadata.buildId);
 if (args.includes('--stage-only')) process.exit(0);
 

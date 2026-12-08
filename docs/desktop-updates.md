@@ -1,28 +1,26 @@
 # Anyswitch 桌面版更新发布
 
-桌面版通过固定的 GitHub Releases 仓库发现版本。每个 Release 同时发布 Windows x64 安装包、频道 manifest 和 Ed25519 detached signature。manifest 的签名是安装器授权依据；GitHub API 的资产 SHA-256 与签名内 SHA-512/文件大小用于交叉校验。
+桌面版从安装包内的发布地址和公钥检查更新。未配置这两项的构建无法在线更新。
 
-## 发布更新
+## 生成发布文件
 
-1. 在隔离的签名环境生成或读取 Ed25519 PKCS#8 私钥。私钥不得进入源码仓、构建产物或 GitHub Release；公钥以 SPKI PEM 配置到构建环境的 `ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE`。发布安装包时未配置公钥，构建会失败。
-2. 构建 Windows x64 安装包 `anyswitch-desktop-v<version>-win-x64-setup.exe`。任何会修改 EXE 的签名或后处理必须在生成 manifest 前完成。
-3. 使用与构建公钥配对的私钥为稳定版签名：
+1. 使用固定的 HTTPS 目录作为发布地址，保留末尾的斜杠。构建时配置此地址、Ed25519 公钥和本次构建 ID。构建 ID 用于识别具体安装包，版本号决定先后顺序。
+2. 构建 Windows x64 安装包 `anyswitch-desktop-v<version>-win-x64-setup.exe`。任何会修改 EXE 的签名或后处理均在下一步前完成。
+3. 在隔离的签名环境运行下列命令。密钥文件使用 Ed25519 PKCS#8 PEM 格式，保管在源代码库和发布目录之外。
 
 ```powershell
-node tools/sign-desktop-update.mjs --installer '<setup.exe>' --channel stable --version '<version>' --build-id '<build-id>' --key-file '<private-key.pem>' --out-dir '<metadata-directory>'
+node tools/sign-desktop-update.mjs --installer '<setup.exe>' --feed-url '<HTTPS-directory/>' --channel stable --version '<version>' --build-id '<build-id>' --key-file '<private-key.pem>' --out-dir '<metadata-directory>'
 ```
 
-命令输出 `stable.json` 和 `stable.json.sig`。若发布预览版，传入 `--channel preview`，输出 `preview.json` 和 `preview.json.sig`。公钥可以 PEM SPKI、Base64 SPKI 或 Base64 原始 Ed25519 公钥形式写入构建配置。
+命令写出 `stable.json` 和 `stable.json.sig`。预览通道传入 `--channel preview`，输出 `preview.json` 和 `preview.json.sig`。预览通道的索引也可指向正式版。公钥可在构建配置中使用 PEM SPKI、Base64 SPKI 或 Base64 原始 Ed25519 公钥。签名命令输出 Base64 SPKI，便于核对配置。
 
-4. 将对应频道的两个签名附件和安装器一起上传到同一 GitHub Release，标签必须为 `v<version>`。Release 资产名必须精确为 `stable.json` / `stable.json.sig` 或 `preview.json` / `preview.json.sig`，安装器使用上述版本化文件名。不得在已有 Release 上替换同名安装器；签名附件、tag、版本、安装器 URL、文件大小与摘要必须相互匹配。
+将 EXE 和对应的两个索引文件放在同一个发布目录。先上传 EXE，再同时更新索引与其签名。索引与签名应绕过长期 CDN 缓存，三个文件应从发布地址直接返回 HTTP 200。安装包文件名包含版本，不在同一文件名下重新发包。
 
-## 格式与迁移
+## 格式与行为
 
-签名覆盖 manifest 的原始 UTF-8 字节，签名文件为 Base64 文本，可带一个末尾换行。manifest 字段为 `schema`（整数 1）、`channel`、`platform`（`win-x64`）、`version`（SemVer）、`buildId`、`url`（该 tag 下版本化安装器的 GitHub 下载 URL）、`size` 和 Base64 `sha512`。
+签名覆盖 JSON 的原始 UTF-8 字节。签名文件是 Base64 文本，可带一个末尾换行。JSON 字段为 `schema`（整数 1）、`channel`、`platform`（`win-x64`）、`version`（SemVer）、`buildId`、`url`（发布目录中的完整 HTTPS 安装包地址）、`size`（文件字节数）和 `sha512`（Base64 摘要）。签名后保持索引字节不变。
 
-稳定频道只接受正式 Release；预览频道只接受 prerelease。客户端按 GitHub API 的 ETag 和分页结果选取最高适用版本，随后验证签名附件、Release/tag 与资产关系，再下载并交叉校验 GitHub API 提供的 SHA-256。下载完成后仍需用户点击「应用更新」；应用阶段沿用现有安装器验证、健康检查和失败恢复流程。
-
-1.1.2 及更早的安装包没有内置 GitHub 更新公钥或该 Release 更新链路，不能安全地自动更新到新机制。首次迁移需要用户手动安装一个内置公钥的桥接版本；桥接版本之后可从 GitHub Releases 自动检查和更新。隔离运行时可以检查并下载，应用更新仅在正式运行时开放。
+后台按面板设置检查并下载。下载完成后，点击「应用更新」才启动安装流程。关闭窗口或正常退出时，待应用的安装包仍留待下次确认。安装器在安装目录保存当前安装包和版本、构建及摘要记录。应用更新前校验这一对文件，再保留离线副本。新构建安装或启动失败时，用该副本恢复并验证上一版本的启动结果。隔离运行时可以检查并下载更新，应用更新仅在正式运行时开放。
 
 ## 安装结果未确认时的离线恢复
 
