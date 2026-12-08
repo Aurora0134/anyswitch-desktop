@@ -308,6 +308,13 @@
   /* Desktop chrome stays out of the business toolbar and the page's scrollers. */
   :root[data-desktop-window] { --desktop-titlebar-height: 32px; }
   :root[data-desktop-window] body { padding-top: var(--desktop-titlebar-height); }
+  /* 桌面窗口隐藏根文档滚动条，滚动保留（与左栏 #panelRail 同口径）：看板内容高于窗高
+     时，根滚动条自首帧起贴着无边框窗口右缘刷出 10px 竖条——fixed 满屏层（开屏亚克力、
+     弹窗遮罩）盖不住文档滚动条，开屏未稳时右缘就会压出这条。右缘不渲染非窗控内容是
+     无边框桌面窗口的硬边界；滚轮/触板滚动照常。浏览器访问不挂 data-desktop-window，
+     原生滚动条不受影响。标记由头部 panelDesktopPrepaint 绘制前预挂，首帧即生效。 */
+  :root[data-desktop-window] { scrollbar-width: none; }
+  :root[data-desktop-window]::-webkit-scrollbar { width: 0; height: 0; }
   .desktop-titlebar {
     position: fixed; inset: 0 auto auto 0; z-index: 11000;
     width: 100vw; height: var(--desktop-titlebar-height);
