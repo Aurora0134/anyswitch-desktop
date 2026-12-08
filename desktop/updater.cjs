@@ -7,7 +7,7 @@ const { constants } = require('node:fs');
 const { basename, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path');
 const {
   INSTALLED_SETUP, assertLocalPath, atomicJson, compareVersions, digestInstaller, installerName,
-  parsePublicKey, parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateRestartArgs, verifyManifest,
+  parseFeedUrl, parsePublicKey, parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateRestartArgs, verifyManifest,
 } = require('./update-manifest.cjs');
 
 const BASE = '/panel/api/self-update';
@@ -50,10 +50,10 @@ function startInfo(run) {
   return { ok: true, ...CLIENT, runId, step, channel, targetVersion };
 }
 
-function newRun(manifest, releaseTag) {
+function newRun(manifest) {
   return {
     ok: true, ...CLIENT, runId: randomUUID(), state: 'running', phase: 'staging', step: 'download',
-    startedAt: stamp(), channel: manifest.channel, targetVersion: manifest.version, targetTag: releaseTag,
+    startedAt: stamp(), channel: manifest.channel, targetVersion: manifest.version, targetTag: 'v' + manifest.version,
   };
 }
 
@@ -72,8 +72,9 @@ function packedTrust(app, build) {
   try {
     validateIdentity(build);
     if (app.getVersion() !== build.version) return null;
+    parseFeedUrl(build.feedUrl);
     parsePublicKey(build.publicKey);
-    return Object.freeze({ version: build.version, buildId: build.buildId, publicKey: build.publicKey });
+    return Object.freeze({ version: build.version, buildId: build.buildId, feedUrl: build.feedUrl, publicKey: build.publicKey });
   } catch { return null; }
 }
 
@@ -120,10 +121,8 @@ async function prepareRecovery({ paths, run, proof, build, runtime }) {
   let worker;
   try {
     await assertLocalPath(dir, true);
-    const manifest = verifyManifest(proof.bytes, proof.signature, { ...build, channel: run.channel, releaseTag: proof.releaseTag });
-    if (run.targetTag !== proof.releaseTag || !newer(manifest, build) || manifest.version !== run.targetVersion) {
-      throw new Error('desktop update no longer newer');
-    }
+    const manifest = verifyManifest(proof.bytes, proof.signature, { ...build, channel: run.channel });
+    if (!newer(manifest, build) || manifest.version !== run.targetVersion) throw new Error('desktop update no longer newer');
     await digestInstaller(installerPath(paths, manifest), { destination: join(dir, NEXT), expected: manifest });
     await digestInstaller(join(installDir, INSTALLED_SETUP), { destination: join(dir, PREVIOUS), expected: backup });
     // Keep the verified bytes when the runner removes its execution paths before writing the result.
@@ -137,7 +136,7 @@ async function prepareRecovery({ paths, run, proof, build, runtime }) {
       schema: 1, run, installDir, installIdentity,
       appExe, parentPid: process.pid, backup, panelUrl: runtime.panelUrl,
       before: { version: build.version, buildId: build.buildId },
-      trust: { publicKey: build.publicKey, channel: run.channel, releaseTag: proof.releaseTag },
+      trust: { feedUrl: build.feedUrl, publicKey: build.publicKey, channel: run.channel },
       manifest: proof.bytes.toString('base64'), signature: proof.signature,
     };
     const transactionFile = join(dir, 'transaction.json');
@@ -246,13 +245,12 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
     if (checking.has(channel)) return checking.get(channel);
     const pending = (async () => {
       try {
-        const { createNodeFetch, readGithubRelease } = require('./update-provider.cjs');
-        const proof = await readGithubRelease({ currentVersion: trust.version, channel, publicKey: trust.publicKey,
-          fetchFn: createNodeFetch(runtime.nodePath, join(runtime.serviceRoot, 'desktop', 'update-network.mjs')) });
+        const { readSignedRelease } = require('./update-provider.cjs');
+        const proof = await readSignedRelease({ ...trust, channel });
         const manifest = proof.manifest;
         const order = compareVersions(manifest.version, trust.version);
         const state = newer(manifest, trust) ? 'update_available' : order < 0 ? 'ahead' : 'current';
-        const release = { version: manifest.version, buildId: manifest.buildId, tag: proof.releaseTag,
+        const release = { version: manifest.version, buildId: manifest.buildId, tag: 'v' + manifest.version,
           prerelease: parseVersion(manifest.version).prerelease.length > 0, url: null, publishedAt: null };
         const value = { status: { ...base, state, checkedAt: stamp(), release, errorCode: null }, proof };
         cache.set(channel, { at: Date.now(), value });
@@ -260,9 +258,7 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
       } catch (error) {
         cache.delete(channel);
         console.warn('Desktop update check:', error.message);
-        const errorCode = ['no_releases', 'rate_limited', 'network_error', 'timeout', 'http_error'].includes(error?.code)
-          ? error.code : 'invalid_release';
-        return { status: { ...base, state: errorCode === 'no_releases' ? 'no_releases' : 'error', checkedAt: stamp(), release: null, errorCode } };
+        return unavailable();
       } finally { checking.delete(channel); }
     })();
     checking.set(channel, pending);
@@ -285,12 +281,12 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
     let bytes;
     try {
       bytes = Buffer.from(saved.manifest, 'base64');
-      manifest = verifyManifest(bytes, signature, { ...trust, channel: run.channel, releaseTag: run.targetTag });
+      manifest = verifyManifest(bytes, signature, { ...trust, channel: run.channel });
       if (!newer(manifest, trust) || run.targetVersion !== manifest.version) return null;
     } catch { return null; }
     try {
       await digestInstaller(installerPath(paths, manifest), { expected: manifest });
-      return { run, proof: { manifest, bytes, signature, releaseTag: run.targetTag } };
+      return { run, proof: { manifest, bytes, signature } };
     } catch (error) {
       console.warn('Desktop staged download:', error.message);
       await rm(paths.staged, { force: true });
@@ -351,12 +347,10 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
   async function download(paths, run, proof) {
     try {
       const { createDownload } = require('./update-provider.cjs');
-      const manifest = verifyManifest(proof.bytes, proof.signature, { ...trust, channel: run.channel, releaseTag: proof.releaseTag });
+      const manifest = verifyManifest(proof.bytes, proof.signature, { ...trust, channel: run.channel });
       if (!newer(manifest, trust)) throw new Error('desktop update no longer newer');
       await assertLocalPath(paths.cache, true);
-      const { createNodeFetch } = require('./update-provider.cjs');
-      const updater = createDownload({ app, build: trust, paths, manifest, assetDigest: proof.assetDigest,
-        fetchFn: createNodeFetch(runtime.nodePath, join(runtime.serviceRoot, 'desktop', 'update-network.mjs')) });
+      const updater = createDownload({ app, build: trust, paths, manifest });
       const info = await updater.checkForUpdates();
       if (disposed) return;
       if (!info?.isUpdateAvailable || info.updateInfo.version !== manifest.version) throw new Error('desktop update version mismatch');
@@ -365,7 +359,7 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
       const expected = installerPath(paths, manifest);
       try {
         if (files.length !== 1 || !samePath(files[0], expected)) throw new Error('unexpected desktop download path');
-        await digestInstaller(expected, { expected: { ...manifest, sha256: proof.assetDigest } });
+        await digestInstaller(expected, { expected: manifest });
       } catch (error) {
         await discardCachedInstaller(paths, manifest).catch(cleanup => console.warn('Desktop update cache:', cleanup.message));
         throw error;
@@ -397,7 +391,7 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
       if (existing) return reply(202, startInfo(existing.run));
       const result = await check(channel, !automatic);
       if (disposed || result.status.state !== 'update_available') return fail(409, 'no_update', '当前没有可安装的更新，请先检查更新');
-      const run = newRun(result.proof.manifest, result.proof.releaseTag);
+      const run = newRun(result.proof.manifest);
       operation = { kind: 'download', run };
       started = true;
       void download(paths, run, result.proof);
