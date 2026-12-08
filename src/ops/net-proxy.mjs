@@ -85,8 +85,11 @@ export function openViaProxy({ url, proxyUrl, headers = {}, signal, bodySignal =
         fn(value);
         return;
       }
-      signal?.removeEventListener("abort", onOpenAbort);
-      if (bodySignal !== signal) {
+      if (bodySignal === signal) {
+        // 同一个 signal 同时约束打开与正文：响应头到达后仍要保留打开监听，
+        // abort 时由 onOpenAbort 立即拆掉响应与隧道，直到响应 close 才摘除。
+      } else {
+        signal?.removeEventListener("abort", onOpenAbort);
         if (bodySignal?.aborted) onBodyAbort();
         else bodySignal?.addEventListener("abort", onBodyAbort, { once: true });
       }
