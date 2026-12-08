@@ -69,11 +69,11 @@ npm ci --ignore-scripts
 npm run build:desktop
 ```
 
-构建产物输出在 `dist/desktop/anyswitch-desktop-v<版本>-win-x64-setup.exe`。传入 `-- --dir` 可仅生成解包目录，传入 `-- --stage-only` 可仅检查并准备随包资源。预取离线 Node.js / Electron 发行包与签名公钥注入等构建变量说明见 [桌面版安装与打包说明](docs/desktop-install.md)。
+构建产物输出在 `dist/desktop/anyswitch-desktop-v<版本>-win-x64-setup.exe`。传入 `-- --dir` 可仅生成解包目录，传入 `-- --stage-only` 可仅检查并准备随包资源。预取离线 Node.js / Electron 发行包等构建变量说明见 [桌面版安装与打包说明](docs/desktop-install.md)。
 
 ## 更新与卸载
 
-- **应用内更新**：在 **设置 → 关于** 检查可用更新，或在 **设置 → 通用** 开启后台自动下载；更新包下载后会校验发布清单与 Ed25519 签名，并由用户在关于页确认「立即更新」后执行安装与回滚保护。若更新确认后出现未完成状态，可按 [桌面更新与离线恢复](docs/desktop-updates.md#安装结果未确认时的离线恢复) 处理。
+- **应用内更新**：在 **设置 → 关于** 检查可用更新，或在 **设置 → 通用** 开启后台自动下载；更新从官方 GitHub Releases 检查并下载，下载后按 GitHub 记录的 SHA-256 与文件大小校验，并由用户在关于页确认「立即更新」后执行安装与回滚保护。若更新确认后出现未完成状态，可按 [桌面更新与离线恢复](docs/desktop-updates.md#安装结果未确认时的离线恢复) 处理。
 - **卸载**：卸载前请先从托盘菜单退出 **Anyswitch Desktop**。卸载程序会清理自身创建的快捷方式、**Anyswitch Desktop Panel** 登录任务与安装目录，用户数据与凭据保留在 `%LOCALAPPDATA%\Anyswitch Desktop`。
 
 ## 相关文档

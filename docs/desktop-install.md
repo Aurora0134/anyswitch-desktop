@@ -39,4 +39,4 @@ npm run build:desktop
 | ANYSWITCH_DESKTOP_ELECTRON_DIST | 官方 Electron 45.5.0 Windows x64 ZIP 所在目录或已解压的发行目录。 |
 | ANYSWITCH_DESKTOP_BUILD_ID | 上报和验证所用的构建编号；未设置时生成 UUID，与产品版本独立。 |
 
-electron-builder 可复用 ELECTRON_BUILDER_NSIS_DIR、ELECTRON_BUILDER_NSIS_RESOURCES_DIR、ELECTRON_BUILDER_RCEDIT_PATH 和 ELECTRON_BUILDER_7ZIP_PATH 指定的预取工具。构建只写入产品版本与构建编号，不生成更新清单、不读取发布地址或签名密钥，也不访问 GitHub Releases。
+electron-builder 可复用 ELECTRON_BUILDER_NSIS_DIR、ELECTRON_BUILDER_NSIS_RESOURCES_DIR、ELECTRON_BUILDER_RCEDIT_PATH 和 ELECTRON_BUILDER_7ZIP_PATH 指定的预取工具。构建不探测也不发布本产品的更新，随包更新元数据只有产品版本与构建编号。
