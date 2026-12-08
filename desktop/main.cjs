@@ -61,12 +61,12 @@ function assertMayStart(app, _env, sandboxRoot, { health, verifyInstalled }) {
 
 
 function readBuild(app, resourcesPath) {
-  if (!app.isPackaged) return { version: app.getVersion(), buildId: "dev", feedUrl: null, publicKey: null };
+  if (!app.isPackaged) return { version: app.getVersion(), buildId: "dev" };
   const build = JSON.parse(fs.readFileSync(path.join(resourcesPath, "desktop-build.json"), "utf8"));
   if (build.version !== app.getVersion() || typeof build.buildId !== "string" || !build.buildId) {
     throw new Error("Invalid desktop build identity");
   }
-  return { version: build.version, buildId: build.buildId, feedUrl: build.feedUrl ?? null, publicKey: build.publicKey ?? null };
+  return { version: build.version, buildId: build.buildId };
 }
 
 function getPanelTarget(runtime, ready, build) {

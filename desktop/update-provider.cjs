@@ -2,144 +2,302 @@
 
 const { createHash } = require('node:crypto');
 const { createWriteStream } = require('node:fs');
-const { unlink } = require('node:fs/promises');
+const { rm } = require('node:fs/promises');
 const { get } = require('node:https');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { NsisUpdater, Provider } = require('electron-updater');
-const { MAX_MANIFEST_SIZE, parseFeedUrl, verifyManifest } = require('./update-manifest.cjs');
+const { installerName, validateReleaseRecord } = require('./update-manifest.cjs');
 
-const CACHE_DIRECTORY = 'desktop-update-cache';
-const REQUEST_TIMEOUT_MS = 20_000;
+const REPOSITORY = 'Aurora0134/anyswitch-desktop';
+const RELEASE_HOST = 'github.com';
+const ASSET_HOSTS = new Set([RELEASE_HOST, 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+const OPEN_TIMEOUT_MS = 20_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+const MAX_REDIRECTS = 5;
+const DOWNLOAD_HEADERS = Object.freeze({
+  Accept: 'application/octet-stream',
+  'Accept-Encoding': 'identity',
+  'Cache-Control': 'no-cache',
+  'User-Agent': 'Anyswitch-Desktop',
+});
 
-function request(url, signal) {
-  return new Promise((resolve, reject) => {
-    const req = get(url, { signal, rejectUnauthorized: true, headers: { 'Cache-Control': 'no-cache' } }, response => {
-      // No redirects, cookies or unsigned alternate sources.
-      if (response.statusCode !== 200) {
-        response.destroy();
-        reject(new Error('desktop feed HTTP ' + response.statusCode));
-        return;
-      }
-      resolve(response);
-    });
-    req.once('error', reject);
-  });
-}
-
-async function readResponse(url, maxSize, signal) {
-  const response = await request(url, signal);
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of response) {
-    size += chunk.length;
-    if (size > maxSize) throw new Error('desktop feed response too large');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, size);
-}
-
-async function readSignedRelease(trust) {
-  const base = parseFeedUrl(trust.feedUrl);
-  if (!['stable', 'preview'].includes(trust.channel)) throw new Error('invalid desktop update channel');
-  const name = trust.channel + '.json';
-  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const [bytes, signature] = await Promise.all([
-    readResponse(new URL(name, base), MAX_MANIFEST_SIZE, signal),
-    readResponse(new URL(name + '.sig', base), 90, signal),
-  ]);
-  const detached = signature.toString('utf8');
-  const manifest = verifyManifest(bytes, detached, trust);
-  return { manifest, bytes, signature: detached };
-}
-
-class SignedDesktopProvider extends Provider {
-  constructor(options, _updater, runtimeOptions) {
-    super({ ...runtimeOptions, isUseMultipleRangeRequest: false });
-    this.info = options.signedInfo;
-  }
-
-  async getLatestVersion() {
-    return this.info;
-  }
-
-  resolveFiles(info) {
-    if (info !== this.info) throw new Error('unverified desktop update info');
-    const file = this.info.files[0];
-    return [{ url: new URL(file.url), info: file }];
+class DesktopUpdateError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
   }
 }
 
-async function downloadInstaller(manifest, url, file, options) {
-  if (!(url instanceof URL) || url.href !== manifest.url || options.sha512 !== manifest.sha512) {
-    throw new Error('desktop download differs from signed manifest');
+function installerAsset(release, channel) {
+  const version = release?.version;
+  const tag = release?.tag;
+  if (typeof version !== 'string' || typeof tag !== 'string') {
+    throw new DesktopUpdateError('invalid_release', 'desktop release identity unavailable');
   }
-  const abort = new AbortController();
-  options.cancellationToken?.onCancel(() => abort.abort());
-  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
-  const response = await request(url, signal);
-  const length = response.headers['content-length'];
-  if (length !== undefined && length !== String(manifest.size)) {
-    response.destroy();
-    throw new Error('desktop download size mismatch');
+  const name = installerName(version);
+  const matches = (Array.isArray(release.assets) ? release.assets : []).filter(asset => asset?.name === name);
+  if (matches.length !== 1) throw new DesktopUpdateError('asset_changed', 'desktop release installer asset is missing or duplicated');
+  const asset = matches[0];
+  if (asset.state !== 'uploaded' || !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
+      typeof asset.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/i.test(asset.digest) ||
+      typeof asset.browser_download_url !== 'string') {
+    throw new DesktopUpdateError('asset_changed', 'desktop release installer asset is incomplete');
   }
-  const hash = createHash('sha512');
-  let size = 0;
-  const check = new Transform({
-    transform(chunk, _encoding, next) {
-      size += chunk.length;
-      if (size > manifest.size) return next(new Error('desktop download size mismatch'));
-      hash.update(chunk);
-      next(null, chunk);
-    },
-    flush(next) {
-      if (size !== manifest.size || hash.digest('base64') !== manifest.sha512) {
-        return next(new Error('desktop download digest or size mismatch'));
-      }
-      next();
-    },
-  });
-  const output = createWriteStream(file, { flags: 'wx', mode: 0o600 });
-  let created = false;
-  output.once('open', () => { created = true; });
-  try {
-    await pipeline(response, check, output, { signal });
-  } catch (error) {
-    if (created) await unlink(file).catch(() => {});
-    throw error;
+  let url;
+  try { url = new URL(asset.browser_download_url); }
+  catch { throw new DesktopUpdateError('asset_changed', 'desktop release installer URL is invalid'); }
+  const expectedPath = '/' + REPOSITORY + '/releases/download/' + tag + '/' + name;
+  if (url.href !== asset.browser_download_url || url.protocol !== 'https:' || url.username || url.password ||
+      url.port || url.search || url.hash || url.hostname !== RELEASE_HOST ||
+      decodeURIComponent(url.pathname) !== expectedPath) {
+    throw new DesktopUpdateError('asset_changed', 'desktop release installer URL is not official');
   }
-}
-
-class DesktopNsisDownload extends NsisUpdater {
-  // Keep upstream download/cache mechanics and no disk-supplied provider or cache settings.
-  async loadUpdateConfig() {
-    return { updaterCacheDirName: CACHE_DIRECTORY };
-  }
-}
-
-function createDownload({ app, build, paths, manifest }) {
-  const adapter = {
-    whenReady: () => app.whenReady(),
-    isPackaged: app.isPackaged,
-    version: build.version,
-    name: 'Anyswitch Desktop',
-    baseCachePath: paths.root,
-    userDataPath: paths.root,
+  const record = {
+    schema: 1, channel, version, tag, assetName: name, url: url.href,
+    size: asset.size, sha256: asset.digest.slice(7).toLowerCase(),
   };
-  const updater = new DesktopNsisDownload(null, adapter);
-  updater.logger = null;
-  updater.autoDownload = false;
-  updater.autoInstallOnAppQuit = false;
-  updater.autoRunAppAfterInstall = false;
-  updater.allowDowngrade = false;
-  updater.disableWebInstaller = true;
-  updater.disableDifferentialDownload = true;
-  updater.httpExecutor = { download: (...args) => downloadInstaller(manifest, ...args) };
-  const file = Object.freeze({ url: manifest.url, size: manifest.size, sha512: manifest.sha512 });
-  const signedInfo = Object.freeze({ version: manifest.version, files: Object.freeze([file]) });
-  updater.setFeedURL({ provider: 'custom', updateProvider: SignedDesktopProvider, signedInfo });
-  return updater;
+  return validateReleaseRecord(record, { channel });
 }
 
-module.exports = { CACHE_DIRECTORY, createDownload, readSignedRelease };
+function releaseRecord(result, channel) {
+  if (result?.state !== 'update_available' || !result.release) {
+    throw new DesktopUpdateError('unavailable', 'desktop update unavailable');
+  }
+  return installerAsset({ ...result.release, assets: result.assets }, channel);
+}
+
+function tagRecord(result, expected, channel) {
+  if (result?.state !== 'ok' || !result.release) {
+    throw new DesktopUpdateError(result?.errorCode || 'update_unavailable', 'desktop release recheck failed');
+  }
+  if (result.release.tag !== expected.tag) {
+    throw new DesktopUpdateError('invalid_release', 'desktop release tag changed');
+  }
+  if (!Array.isArray(result.assets)) {
+    throw new DesktopUpdateError('invalid_release', 'desktop release assets are malformed');
+  }
+  const prerelease = result.release.prerelease === true;
+  if ((expected.channel === 'stable' && prerelease) || (expected.channel === 'preview' && !prerelease)) {
+    throw new DesktopUpdateError('release_ineligible', 'desktop release no longer belongs to the selected channel');
+  }
+  const record = installerAsset({ ...result.release, assets: result.assets }, channel);
+  if (record.version !== expected.version || record.tag !== expected.tag || record.channel !== expected.channel ||
+      record.assetName !== expected.assetName || record.url !== expected.url ||
+      record.size !== expected.size || record.sha256 !== expected.sha256) {
+    throw new DesktopUpdateError('asset_changed', 'desktop release installer asset changed');
+  }
+  return record;
+}
+
+function headerBag(headers) {
+  return {
+    get(name) {
+      const value = headers[String(name).toLowerCase()];
+      return Array.isArray(value) ? value.join(', ') : value ?? null;
+    },
+  };
+}
+
+function openHttps(url, { signal, headers } = {}) {
+  return new Promise((resolve, reject) => {
+    const request = get(url, { signal, headers, rejectUnauthorized: true }, response => {
+      resolve({
+        status: response.statusCode,
+        headers: headerBag(response.headers),
+        stream: response,
+        close() { response.destroy(); },
+      });
+    });
+    request.once('error', reject);
+  });
+}
+
+function redirectTarget(current, location, record) {
+  if (typeof location !== 'string' || !location) {
+    throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect is missing');
+  }
+  let next;
+  try { next = new URL(location, current); }
+  catch { throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect is invalid'); }
+  if (next.protocol !== 'https:' || next.username || next.password || next.hash || (next.port && next.port !== '443')) {
+    throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect is unsafe');
+  }
+  if (next.hostname === RELEASE_HOST) {
+    if (next.search || decodeURIComponent(next.pathname) !== new URL(record.url).pathname) {
+      throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect leaves the official asset');
+    }
+  } else if (!ASSET_HOSTS.has(next.hostname)) {
+    throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect leaves GitHub');
+  }
+  return next;
+}
+
+function createDownloader({
+  openDirect = openHttps, loadNetwork = null,
+  openTimeoutMs = OPEN_TIMEOUT_MS, downloadTimeoutMs = DOWNLOAD_TIMEOUT_MS, now = Date.now,
+} = {}) {
+  let networkPromise = null;
+  let proxyPromise = null;
+
+  function network() {
+    if (!loadNetwork) return Promise.resolve(null);
+    networkPromise ??= Promise.resolve().then(() => loadNetwork()).catch(error => {
+      networkPromise = null;
+      throw error;
+    });
+    return networkPromise;
+  }
+
+  function resolveProxy() {
+    if (!loadNetwork) return Promise.resolve(null);
+    proxyPromise ??= network()
+      .then(module => module?.resolveHttpProxy?.() ?? null)
+      .catch(() => null);
+    return proxyPromise;
+  }
+
+  const timeoutError = () => new DesktopUpdateError('timeout', 'desktop download timed out');
+  const abortedError = () => new DesktopUpdateError('aborted', 'aborted');
+
+  async function openWithLimit(open, url, { headers, parentSignal, timeoutMs, bodySignal }) {
+    if (parentSignal?.aborted) throw abortedError();
+    if (!(timeoutMs > 0)) throw timeoutError();
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort();
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    let rejectAbort;
+    const onControllerAbort = () => rejectAbort(controller.signal.reason ?? new Error('aborted'));
+    const aborted = new Promise((_resolve, reject) => {
+      rejectAbort = reject;
+      controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+    });
+    try {
+      const response = await Promise.race([open(url, { headers, signal: controller.signal, bodySignal }), aborted]);
+      if (parentSignal?.aborted) {
+        response.close?.();
+        throw abortedError();
+      }
+      if (timedOut) {
+        response.close?.();
+        throw timeoutError();
+      }
+      return response;
+    } catch (error) {
+      if (parentSignal?.aborted) throw abortedError();
+      if (timedOut) throw timeoutError();
+      if (error instanceof DesktopUpdateError) throw error;
+      throw new DesktopUpdateError('network_error', error?.message || 'desktop download failed');
+    } finally {
+      clearTimeout(timer);
+      controller.signal.removeEventListener('abort', onControllerAbort);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  async function openUrl(url, { parentSignal, bodySignal, deadline }) {
+    const left = deadline - now();
+    if (left <= 0) throw timeoutError();
+    try {
+      return await openWithLimit(openDirect, url, {
+        headers: DOWNLOAD_HEADERS, parentSignal, bodySignal,
+        timeoutMs: Math.min(openTimeoutMs, left),
+      });
+    } catch (error) {
+      if (error.code === 'aborted') throw error;
+      const proxyUrl = await resolveProxy();
+      if (!proxyUrl) throw error;
+      const remaining = deadline - now();
+      if (remaining <= 0) throw timeoutError();
+      const module = await network();
+      if (typeof module?.openViaProxy !== 'function') throw error;
+      const proxyOpen = (target, options) => module.openViaProxy({
+        url: target.href, proxyUrl, headers: options.headers, signal: options.signal, bodySignal,
+      });
+      return openWithLimit(proxyOpen, url, {
+        headers: DOWNLOAD_HEADERS, parentSignal, bodySignal,
+        timeoutMs: Math.min(openTimeoutMs, remaining),
+      });
+    }
+  }
+
+  async function openAsset(record, options) {
+    let current = new URL(record.url);
+    for (let redirects = 0; ; redirects++) {
+      const response = await openUrl(current, options);
+      if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+      const location = response.headers.get('location');
+      response.close?.();
+      if (!location) throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect is missing');
+      if (redirects >= MAX_REDIRECTS) throw new DesktopUpdateError('unsafe_redirect', 'desktop download redirect limit exceeded');
+      current = redirectTarget(current, location, record);
+    }
+  }
+
+  async function download(record, destination, { signal } = {}) {
+    validateReleaseRecord(record, { channel: record.channel });
+    const deadline = now() + downloadTimeoutMs;
+    const budget = Math.max(1, Math.floor(deadline - now()));
+    const bodySignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(budget)]) : AbortSignal.timeout(budget);
+    const response = await openAsset(record, { parentSignal: signal, bodySignal, deadline });
+    if (response.status !== 200) {
+      response.close?.();
+      throw new DesktopUpdateError('http_error', 'desktop download HTTP ' + response.status);
+    }
+    const length = response.headers.get('content-length');
+    if (length !== null && length !== undefined && length !== String(record.size)) {
+      response.close?.();
+      throw new DesktopUpdateError('invalid_size', 'desktop download size mismatch');
+    }
+    const hash256 = createHash('sha256');
+    const hash512 = createHash('sha512');
+    let size = 0;
+    let snapshot = null;
+    const check = new Transform({
+      transform(chunk, _encoding, next) {
+        size += chunk.length;
+        if (size > record.size) {
+          next(new DesktopUpdateError('invalid_size', 'desktop download size mismatch'));
+          return;
+        }
+        hash256.update(chunk);
+        hash512.update(chunk);
+        next(null, chunk);
+      },
+      flush(next) {
+        const actual256 = hash256.digest('hex');
+        const actual512 = hash512.digest('base64');
+        if (size !== record.size || actual256 !== record.sha256) {
+          next(new DesktopUpdateError('invalid_digest', 'desktop download digest or size mismatch'));
+          return;
+        }
+        snapshot = { size, sha256: actual256, sha512: actual512 };
+        next();
+      },
+    });
+    const output = createWriteStream(destination, { flags: 'wx', mode: 0o600 });
+    let created = false;
+    output.once('open', () => { created = true; });
+    try {
+      await pipeline(response.stream, check, output, { signal: bodySignal });
+    } catch (error) {
+      if (created) await rm(destination, { force: true }).catch(() => {});
+      throw error;
+    } finally {
+      response.close?.();
+    }
+    if (!snapshot) {
+      if (created) await rm(destination, { force: true }).catch(() => {});
+      throw new DesktopUpdateError('invalid_digest', 'desktop download did not verify');
+    }
+    return snapshot;
+  }
+
+  return { download };
+}
+
+module.exports = { createDownloader, releaseRecord, tagRecord };

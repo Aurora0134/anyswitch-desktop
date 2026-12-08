@@ -41,7 +41,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Desktop Shell**：`desktop/main.cjs` 与 `desktop/runtime.cjs` 负责单实例锁、托盘控制、内嵌面板窗口与受控子进程管理，并通过 `desktop/updater.cjs` 承接签名校验的桌面应用更新。
+- **Desktop Shell**：`desktop/main.cjs` 与 `desktop/runtime.cjs` 负责单实例锁、托盘控制、内嵌面板窗口与受控子进程管理，并通过 `desktop/updater.cjs` 承接以官方 GitHub Releases 为来源、按 GitHub 资产摘要校验的桌面应用更新。
 - **relay**：启动后读 `store.json`，把客户端请求路由到对应上游；不持有任何持久秘密，会话 token 随进程生灭。
 - **端点配置写手**：store 变更即把托管渠道（号池归并后）整体重建进各家真实用户配置文件（如 `~/.codex/config.toml`、`~/.config/opencode/opencode.json` 等），行为与 Web 版生产直管一致；`src/shared/desktop-client-guardrail.mjs` 中的隔离镜像开关默认关闭。
 - 解耦点就是 store：管理面（panel）写、relay 与配置写手读，路由完全由 store 决定（不内置任何 provider 列表）。
@@ -116,7 +116,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 ### 桌面壳与控制面层
 - `desktop/main.cjs` / `desktop/runtime.cjs` / `desktop/runtime-host.mjs` — Electron 主壳与服务运行时宿主：管理桌面单实例锁、托盘、主窗口与 `panel`（47920）/ `relay`（47921）/ `terminal`（47923）子进程。
 - `desktop/desktop-dispatch.mjs` — `anyswitch.cmd` 入口的桌面调度器：注入 `ANYSWITCH_INSTALL_ROOT`、`ANYSWITCH_APP_ROOT`、桌面端口与版本构建身份，拉起 `src/.../*.mjs` 启动器。
-- `desktop/updater.cjs` / `desktop/update-provider.cjs` / `desktop/update-manifest.cjs` / `desktop/update-recovery.mjs` — Anyswitch Desktop 自更新面：从安装包内配置读取更新源与 Ed25519 公钥，通过 `electron-updater` 校验签名、暂存下载、并在用户确认「应用更新」后保留离线恢复事务执行安装。
+- `desktop/updater.cjs` / `desktop/update-provider.cjs` / `desktop/update-manifest.cjs` / `desktop/update-recovery.mjs` — Anyswitch Desktop 自更新面：固定从官方 GitHub Releases 发现版本与安装器，复用 `resources/service` 中的 release-service 查询与 net-proxy 出口，按 GitHub 资产的 SHA-256 与大小流式校验下载；用户确认「应用更新」后生成带本地 SHA-512 的离线恢复事务并执行安装。
 - `src/shared/desktop-runtime.mjs` / `src/shared/desktop-client-guardrail.mjs` — 桌面常量与运行环境契约（数据根 `Anyswitch Desktop`、安装根 `Programs\Anyswitch Desktop`、端口 `47920/47921/47923`、测试隔离沙箱契约与默认关闭的历史护栏开关）。
 - `src/relay/relay-host.mjs` — 常驻 relay 宿主（`127.0.0.1:47921`）。同时是唯一把运行日志落盘的进程（`logs/relay-host.log`），运行日志开关的活闸门装在这里；崩溃记录（`uncaughtException` / `unhandledRejection` 经 `appendCrashLog`）走直写路径，不受开关管。
 - `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 停止时面板仍可用。
@@ -126,7 +126,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/environment-service.mjs` — 关于页本地环境服务：读取十个客户端选定安装的公开包元数据、包装脚本目标、必要的 PE/ASAR 产品资料及 Microsoft Store 包注册信息；返回 Windows、当前面板 Node 版本、安装发现状态与版本来源。Codex、Qoder 与 ZCode 一张卡各呈现两条安装记录；DSH 的终端形态由本体 harness 与界面插件 dsh-tui 构成；只发现安装不代表可运行、已登录或已接入 relay。
 - `src/agents/client-update-journal.mjs` / `src/agents/client-update-worker.mjs` — 关于页第三方客户端安装/更新的存活面：面板把请求登记后拉起脱离进程，进度与结果落在数据目录，面板重启不中断任务。
 - `src/agents/client-lifecycle.mjs` — 关于页第三方客户端安装/更新的执行面，由更新 worker 调用，与只读检测分开，白名单管控包名与执行路径，不依赖 PATH。
-- `src/ops/version-check.mjs` / `src/ops/release-service.mjs` — 第三方客户端官方版本比较与查询（远端缓存 10 分钟、本地检测缓存 1 分钟）。
+- `src/ops/version-check.mjs` / `src/ops/release-service.mjs` — 第三方客户端官方版本比较与查询，以及桌面版自更新的 GitHub Releases 发现（远端缓存 10 分钟、本地检测缓存 1 分钟）。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
 - `src/relay/relay-process-manager.mjs` — relay 生命周期管理（探针探测、状态查询）。
 - `src/agents/agent-sync.mjs` — store 变更毫秒级同步下游 agent 配置（zcode/dsh/pi/kimi/qoder/codex/opencode/grok/workbuddy）。
@@ -167,12 +167,13 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/launchers/pi-relay-token.mjs` — 常驻 relay 令牌的生成与读取：在数据根下管理 `relay-token`、`relay-token-chain.json` 与 `relay-token-usage.json`（每 7 天轮换、闲置 24 小时退役、最多保留 8 代），供无法自带鉴权头的客户端复用。
 - `src/ops/backup-location.mjs` — 配置备份目录迁移与 EXDEV 安全回退管理。
 - `src/agents/shim-manager.mjs` / `src/agents/shim-reconcile.mjs` — 管理安装根目录下的分发入口 `anyswitch.cmd` 与真实用户目录 `%USERPROFILE%\.config\anyswitch-bin` 下的客户端 shim、`HKCU` `Path` 状态对账及 `WM_SETTINGCHANGE` 环境广播。
-- `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `tools/sign-desktop-update.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、NSIS 安装恢复脚本与更新包签名工具。
+- `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、版本与构建编号元数据、NSIS 安装恢复脚本。
 
 ## 5. 安全模型（概要）
 
 - **DPAPI 加密**：上游 API Key 用 Windows DPAPI 按提供方熵封存（单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`），密文存于 `%LOCALAPPDATA%\Anyswitch Desktop\credentials\` 下每提供方一个独立文件。
 - **`store.json` 不含秘密**：schema 校验递归拒绝任何类似密钥的字段；唯一关联是通过严格路径校验的 `credentialFile`（禁止穿越、盘符、UNC 与设备名）。
 - **fail-closed**：无默认 provider、无模糊匹配、解密失败不回退；错误信息泛化，不泄露 URL、凭据、响应体与栈。
+- **自更新完整性**：只信任固定 GitHub 仓库 Releases 的 HTTPS API 与资产域名；安装器下载按 GitHub 记录的 SHA-256 与字节大小校验，执行前及回滚再核对本地安装记录的 SHA-512，不依赖内嵌签名密钥。
 - **仅环回**：relay / panel / terminal 只监听 `127.0.0.1`（默认端口 `47921` / `47920` / `47923`），panel 写接口只认本地面板（可信 `Origin`/`Referer` + `X-AnySwitch-Panel`）；强制 `NO_PROXY`；relay 与 terminal 宿主使用数据根下的 `relay-token` 鉴权（每 7 天自动轮换一代、闲置 24 小时退役、最多保留 8 代）；per-process 会话 token 由 CSPRNG 生成、不落盘不记录。
 - **不将上游凭据落盘到外部客户端配置**：对各受管客户端只写入指向本地 relay（`127.0.0.1:47921`）的路由条目与本地 `relay-token`，真实上游 API Key 仅保留在受 DPAPI 保护的桌面数据根内；且删除/恢复事务先写日志、再操作 store 与密文。

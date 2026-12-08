@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, createPublicKey, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, cp, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { copyFile, cp, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -45,23 +45,10 @@ async function copy(from, to) {
   await copyFile(from, to);
 }
 
-async function buildMetadata(version, env) {
+export function buildMetadata(version, env) {
   const buildId = env.ANYSWITCH_DESKTOP_BUILD_ID ?? randomUUID();
   assert(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(buildId), 'Invalid desktop build ID');
-  const feed = env.ANYSWITCH_DESKTOP_FEED_URL;
-  const key = env.ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE;
-  if (feed === undefined && key === undefined) return { version, buildId, feedUrl: null, publicKey: null };
-  assert(feed && key, 'Desktop update feed and public key must be configured together');
-  const url = new URL(feed);
-  assert(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash,
-    'Desktop update feed must be an HTTPS directory URL');
-  if (!url.pathname.endsWith('/')) url.pathname += '/';
-  const pem = (await readFile(resolve(key), 'utf8')).trim();
-  assert(/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----$/.test(pem),
-    'Only a public SPKI PEM can be used for Desktop updates');
-  const publicKey = createPublicKey(pem);
-  assert.equal(publicKey.asymmetricKeyType, 'ed25519');
-  return { version, buildId, feedUrl: url.href, publicKey: publicKey.export({ type: 'spki', format: 'pem' }) };
+  return { version, buildId };
 }
 
 async function stageNode(env, nodeDir) {
@@ -94,6 +81,8 @@ async function stageNode(env, nodeDir) {
   if (!env.ANYSWITCH_DESKTOP_NODE_ZIP) await rm(zip);
 }
 
+// Keep the separate Node service's native dependencies out of
+// electron-builder's dependency/rebuild scan.
 async function stageService(service, version) {
   for (const path of serviceFiles) await copy(join(root, path), join(service, path));
   await cp(join(root, 'src'), join(service, 'src'), { recursive: true, filter: async (src) => {
@@ -119,46 +108,12 @@ async function stageService(service, version) {
   } });
 }
 
-// Keep the updater dependency tree in app.asar and the separate Node service's
-// native dependencies out of electron-builder's dependency/rebuild scan.
-async function stageUpdater(appDir) {
-  const modules = await realpath(join(root, 'node_modules'));
-  const seen = new Set();
-  async function visit(name, importer) {
-    let directory = importer;
-    let pkg;
-    let installed;
-    while (true) {
-      installed = join(directory, 'node_modules', name);
-      try {
-        pkg = await json(join(installed, 'package.json'));
-        break;
-      } catch (error) {
-        if (error.code !== 'ENOENT' || directory === resolve(root)) throw error;
-        directory = dirname(directory);
-      }
-    }
-    installed = await realpath(installed);
-    const path = relative(modules, installed);
-    assert(path && path !== '..' && !path.startsWith('..' + sep), 'Unexpected installed dependency: ' + installed);
-    if (seen.has(installed)) return;
-    seen.add(installed);
-    await cp(installed, join(appDir, 'node_modules', path), { recursive: true, filter: async (source) => {
-      if (source !== installed && basename(source) === 'node_modules') return false;
-      const stat = await lstat(source);
-      return stat.isDirectory() || stat.isFile();
-    } });
-    for (const dependency of Object.keys(pkg.dependencies ?? {})) await visit(dependency, installed);
-  }
-  await visit('electron-updater', resolve(root));
-}
-
 export async function stageDesktop(env = process.env) {
   assert.equal(process.platform, 'win32', 'Desktop packaging runs on Windows');
   assert.equal(process.arch, 'x64', 'Desktop packaging requires Windows x64 Node');
   const manifest = await json(join(root, 'package.json'));
   assert.equal(manifest.name, 'anyswitch');
-  const build = await buildMetadata(manifest.version, env);
+  const build = buildMetadata(manifest.version, env);
   const app = join(stage, 'app');
   const resources = join(stage, 'resources');
   const service = join(resources, 'service');
@@ -178,9 +133,8 @@ export async function stageDesktop(env = process.env) {
   for (const path of ['LICENSE', 'NOTICE', 'anyswitch.ico', 'docs/assets/logo.png']) await copy(join(root, path), join(app, path));
   await writeJson(join(app, 'package.json'), {
     name: manifest.name, version: manifest.version, description: manifest.description, license: manifest.license,
-    main: manifest.main, dependencies: { 'electron-updater': manifest.dependencies['electron-updater'] },
+    main: manifest.main,
   });
-  await stageUpdater(app);
   await stageService(service, manifest.version);
   for (const file of ['restore.ps1']) {
     await copy(join(root, 'installer/desktop', file), join(resources, 'installer', file));

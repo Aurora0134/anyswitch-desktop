@@ -136,6 +136,7 @@ function releaseUrl(value, repository, tag) {
 }
 
 const APP_RELEASES = "https://api.github.com/repos/Aurora0134/anyswitch-desktop/releases";
+const APP_TAG = /^v(?:0|[1-9]\d{0,14})\.(?:0|[1-9]\d{0,14})\.(?:0|[1-9]\d{0,14})(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 function nextPage(link, page) {
   if (!link) return null;
@@ -266,10 +267,34 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
       };
     }
   }
-  async function queryAppUpdate(channel = "stable") {
-    const base = { currentVersion: currentVersion ?? null, channel, checkedAt: new Date(now()).toISOString(), release: null, errorCode: null };
+  function parseRelease(item, { tag = null } = {}) {
+    if (!item || typeof item !== "object" || Array.isArray(item) ||
+        typeof item.draft !== "boolean" || typeof item.prerelease !== "boolean") {
+      throw new ReleaseError("invalid_response");
+    }
+    if (item.draft) return null;
+    if (tag !== null && item.tag_name !== tag) throw new ReleaseError("invalid_response");
+    const version = typeof item.tag_name === "string" ? item.tag_name.replace(/^v/, "") : null;
+    const parsed = parseVersion(version);
+    if (!parsed) throw new ReleaseError("invalid_response");
+    if (typeof item.published_at !== "string" || !Number.isFinite(Date.parse(item.published_at))) throw new ReleaseError("invalid_response");
+    const url = releaseUrl(item.html_url, "Aurora0134/anyswitch-desktop", item.tag_name);
+    return {
+      version, tag: item.tag_name, prerelease: item.prerelease || parsed.prerelease.length > 0,
+      url, publishedAt: item.published_at, assets: Array.isArray(item.assets) ? item.assets : [],
+    };
+  }
+
+  function releaseSummary(release) {
+    if (!release) return null;
+    const { version, tag, prerelease, url, publishedAt } = release;
+    return { version, tag, prerelease, url, publishedAt };
+  }
+
+  async function queryAppChannel(channel) {
+    if (channel !== "stable" && channel !== "preview") throw new ReleaseError("invalid_channel");
     const current = parseVersion(currentVersion);
-    if (!current) return { ...base, state: "unknown_version" };
+    if (!current) return { state: "unknown_version", release: null, checkedAt: new Date(now()).toISOString(), errorCode: null };
     try {
       let endpoint = `${APP_RELEASES}?per_page=100&page=1`;
       let stable = null, preview = null;
@@ -283,39 +308,74 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
         const data = parseJson(text);
         if (!Array.isArray(data)) throw new ReleaseError("invalid_response");
         for (const item of data) {
-          if (!item || typeof item.draft !== "boolean" || typeof item.prerelease !== "boolean") throw new ReleaseError("invalid_response");
-          if (item.draft) continue;
-          const version = typeof item.tag_name === "string" ? item.tag_name.replace(/^v/, "") : null;
-          const parsed = parseVersion(version);
-          if (!parsed) throw new ReleaseError("invalid_response");
-          if (typeof item.published_at !== "string" || !Number.isFinite(Date.parse(item.published_at))) throw new ReleaseError("invalid_response");
-          const url = releaseUrl(item.html_url, "Aurora0134/anyswitch-desktop", item.tag_name);
-          const candidate = { version, tag: item.tag_name, prerelease: item.prerelease || parsed.prerelease.length > 0, url, publishedAt: item.published_at };
-          if (candidate.prerelease) { if (!preview || compareVersions(version, preview.version) === 1) preview = candidate; }
-          else if (!stable || compareVersions(version, stable.version) === 1) stable = candidate;
+          const candidate = parseRelease(item);
+          if (!candidate) continue;
+          if (candidate.prerelease) { if (!preview || compareVersions(candidate.version, preview.version) === 1) preview = candidate; }
+          else if (!stable || compareVersions(candidate.version, stable.version) === 1) stable = candidate;
         }
         endpoint = nextPage(response.headers.get("link"), page);
       }
       // 渠道判定（打包更新裁决 2026-11-20）：stable 只认正式发布，一个都没有时报
       // 暂无发布版本、绝不拿预览版充数；preview 认预发布身份（Release 的 prerelease
       // 标记或版本号自带的预发布段，两者任一）。渠道是用户的显式选择，不互相兜底。
-      if (channel !== "stable" && channel !== "preview") throw new ReleaseError("invalid_channel");
       const target = channel === "preview" ? preview : stable;
       const order = target ? compareVersions(currentVersion, target.version) : null;
-      return { ...base, channel, checkedAt: new Date(now()).toISOString(), release: target, state: !target ? "no_releases" : order < 0 ? "update_available" : order > 0 ? "ahead" : "current" };
+      return { state: !target ? "no_releases" : order < 0 ? "update_available" : order > 0 ? "ahead" : "current",
+        release: target, checkedAt: new Date(now()).toISOString(), errorCode: null };
     } catch (error) {
-      return { ...base, checkedAt: new Date(now()).toISOString(), state: "error", errorCode: error instanceof ReleaseError ? error.code : "network_error" };
+      return { state: "error", release: null, checkedAt: new Date(now()).toISOString(),
+        errorCode: error instanceof ReleaseError ? error.code : "network_error" };
     }
   }
+
+  async function queryAppTag(tag) {
+    if (typeof tag !== "string" || !APP_TAG.test(tag)) {
+      return { state: "error", tag: typeof tag === "string" ? tag : null, release: null, assets: [], errorCode: "invalid_tag" };
+    }
+    try {
+      const { response, text } = await request(`${APP_RELEASES}/tags/${tag}`, {
+        credentials: "omit", redirect: "error", headers: { Accept: "application/json" },
+      });
+      if (!response.ok) {
+        if (response.status === 404 || response.status === 410) throw new ReleaseError("release_missing");
+        const limited = response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0");
+        throw new ReleaseError(limited ? "rate_limited" : "http_error");
+      }
+      const item = parseJson(text);
+      if (!Array.isArray(item?.assets)) throw new ReleaseError("invalid_response");
+      const parsed = parseRelease(item, { tag });
+      if (!parsed) throw new ReleaseError("invalid_response");
+      return { state: "ok", tag, release: releaseSummary(parsed), assets: parsed.assets, errorCode: null };
+    } catch (error) {
+      return { state: "error", tag, release: null, assets: [],
+        errorCode: error instanceof ReleaseError ? error.code : "network_error" };
+    }
+  }
+
+  const appChannel = (channel, force) => cached(`app:${channel}`, force, () => queryAppChannel(channel));
+
   function getClientLatest(id, { force = false } = {}) {
     if (typeof id !== "string" || !Object.hasOwn(CLIENTS, id)) return Promise.reject(new TypeError("Unsupported client id"));
     return cached(`client:${id}`, force, () => queryClientLatest(id));
   }
 
-  function getAppUpdate({ force = false, channel = "stable" } = {}) {
-    if (channel !== "stable" && channel !== "preview") return Promise.resolve({ currentVersion: currentVersion ?? null, channel, state: "error", release: null, checkedAt: new Date(now()).toISOString(), errorCode: "invalid_channel" });
-    return cached(`app:${channel}`, force, () => queryAppUpdate(channel));
+  async function getAppUpdate({ force = false, channel = "stable" } = {}) {
+    if (channel !== "stable" && channel !== "preview") return { currentVersion: currentVersion ?? null, channel, state: "error", release: null, checkedAt: new Date(now()).toISOString(), errorCode: "invalid_channel" };
+    const value = await appChannel(channel, force);
+    return { currentVersion: currentVersion ?? null, channel, state: value.state, checkedAt: value.checkedAt, release: releaseSummary(value.release), errorCode: value.errorCode };
   }
 
-  return { getClientLatest, getAppUpdate };
+  async function getAppRelease({ force = false, channel = "stable" } = {}) {
+    if (channel !== "stable" && channel !== "preview") return { currentVersion: currentVersion ?? null, channel, state: "error", release: null, assets: [], checkedAt: new Date(now()).toISOString(), errorCode: "invalid_channel" };
+    const value = await appChannel(channel, force);
+    return { currentVersion: currentVersion ?? null, channel, state: value.state, checkedAt: value.checkedAt,
+      release: releaseSummary(value.release), assets: value.state === "update_available" && value.release ? value.release.assets : [],
+      errorCode: value.errorCode };
+  }
+
+  function getAppReleaseTag(tag, { force = true } = {}) {
+    return cached(`app-tag:${tag}`, force, () => queryAppTag(tag));
+  }
+
+  return { getClientLatest, getAppUpdate, getAppRelease, getAppReleaseTag };
 }

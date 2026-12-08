@@ -1,16 +1,19 @@
 'use strict';
 
-const { createHash, createPublicKey, randomUUID, verify } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { lstat, open, readFile, realpath, rename, unlink } = require('node:fs/promises');
 const { join, resolve } = require('node:path');
 
-const MAX_MANIFEST_SIZE = 16 * 1024;
 const MAX_INSTALLER_SIZE = 1024 ** 3;
 const INSTALLED_SETUP = 'desktop-installed-setup.exe';
-const FIELDS = ['buildId', 'channel', 'platform', 'schema', 'sha512', 'size', 'url', 'version'];
-const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const RELEASE_FIELDS = ['assetName', 'channel', 'schema', 'sha256', 'size', 'tag', 'url', 'version'];
+const RELEASE_FIELD_LIST = RELEASE_FIELDS.slice().sort().join(',');
+const INSTALLER_FIELDS = ['sha256', 'sha512', 'size'];
+const INSTALLER_FIELD_LIST = INSTALLER_FIELDS.join(',');
+const REPOSITORY = 'Aurora0134/anyswitch-desktop';
 const VERSION = /^(0|[1-9]\d{0,14})\.(0|[1-9]\d{0,14})\.(0|[1-9]\d{0,14})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const BUILD_ID = /^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 const NUMERIC = /^\d+$/;
 
 function parseVersion(value) {
@@ -57,36 +60,11 @@ function installerName(version) {
   return 'anyswitch-desktop-v' + version + '-win-x64-setup.exe';
 }
 
-function parseFeedUrl(value) {
-  if (typeof value !== 'string' || !value || value.length > 2048) throw new Error('desktop feed unavailable');
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || value !== url.href ||
-      !/^\/(?:[A-Za-z0-9._~-]+\/)*$/.test(url.pathname) || url.search || url.hash || /[?#]/.test(value)) {
-    throw new Error('invalid desktop feed URL');
-  }
-  return url;
-}
-
 function decodeBase64(value, size) {
   if (typeof value !== 'string' || value.length !== 4 * Math.ceil(size / 3)) throw new Error('invalid base64 length');
   const decoded = Buffer.from(value, 'base64');
   if (decoded.length !== size || decoded.toString('base64') !== value) throw new Error('invalid base64');
   return decoded;
-}
-
-function parsePublicKey(value) {
-  if (typeof value !== 'string' || !value || value.length > 256) throw new Error('desktop signing key unavailable');
-  let key;
-  if (value.startsWith('-----BEGIN PUBLIC KEY-----')) {
-    key = createPublicKey(value);
-  } else {
-    const der = value.length === 44
-      ? Buffer.concat([SPKI_PREFIX, decodeBase64(value, 32)])
-      : decodeBase64(value, 44);
-    key = createPublicKey({ key: der, format: 'der', type: 'spki' });
-  }
-  if (key.asymmetricKeyType !== 'ed25519') throw new Error('invalid desktop signing key');
-  return key;
 }
 
 function validateInstallerDigest({ size, sha512 }) {
@@ -118,29 +96,31 @@ async function readSetupRecord(installDir, identity) {
   return validateSetupRecord(JSON.parse(text), identity);
 }
 
-function validateManifest(document, { feedUrl, channel }) {
+function validateReleaseRecord(document, { channel } = {}) {
   if (!document || typeof document !== 'object' || Array.isArray(document) ||
-      Object.keys(document).sort().join(',') !== FIELDS.join(',')) throw new Error('invalid desktop manifest fields');
-  const { schema, platform, version, url } = document;
-  validateIdentity(document);
-  if (schema !== 1 || platform !== 'win-x64' || document.channel !== channel ||
-      !['stable', 'preview'].includes(channel) || (channel === 'stable' && parseVersion(version).prerelease.length > 0)) {
-    throw new Error('invalid desktop manifest identity');
+      Object.keys(document).sort().join(',') !== RELEASE_FIELD_LIST) throw new Error('invalid desktop release fields');
+  const { schema, channel: recordChannel, version, tag, assetName, url, size, sha256 } = document;
+  if (schema !== 1 || !['stable', 'preview'].includes(recordChannel) ||
+      (channel !== undefined && channel !== recordChannel) ||
+      (recordChannel === 'stable' && parseVersion(version).prerelease.length > 0)) {
+    throw new Error('invalid desktop release identity');
   }
-  if (url !== new URL(installerName(version), parseFeedUrl(feedUrl)).href) throw new Error('invalid desktop installer URL');
-  validateInstallerDigest(document);
+  if (tag !== 'v' + version || assetName !== installerName(version)) throw new Error('invalid desktop release asset');
+  const expected = new URL('https://github.com/' + REPOSITORY + '/releases/download/' + tag + '/' + assetName).href;
+  if (url !== expected) throw new Error('invalid desktop release URL');
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_INSTALLER_SIZE) throw new Error('invalid desktop installer size');
+  if (typeof sha256 !== 'string' || !SHA256.test(sha256)) throw new Error('invalid desktop installer SHA-256');
   return Object.freeze(document);
 }
 
-function verifyManifest(bytes, signature, { feedUrl, publicKey, channel }) {
-  if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > MAX_MANIFEST_SIZE) {
-    throw new Error('invalid desktop manifest bytes');
+function validateInstallerSnapshot(snapshot, release) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) ||
+      Object.keys(snapshot).sort().join(',') !== INSTALLER_FIELD_LIST) throw new Error('invalid desktop installer snapshot');
+  if (snapshot.size !== release.size || snapshot.sha256 !== release.sha256) {
+    throw new Error('desktop installer snapshot differs from its release');
   }
-  // Check the original payload, including whitespace and the final newline.
-  const detached = decodeBase64(String(signature).replace(/\r?\n$/, ''), 64);
-  if (!verify(null, bytes, parsePublicKey(publicKey), detached)) throw new Error('invalid desktop manifest signature');
-  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-  return validateManifest(JSON.parse(text), { feedUrl, channel });
+  decodeBase64(snapshot.sha512, 64);
+  return Object.freeze(snapshot);
 }
 
 function samePath(left, right) {
@@ -184,12 +164,14 @@ async function digestInstaller(path, { destination, expected } = {}) {
       output = await open(destination, 'wx', 0o600);
       created = true;
     }
-    const hash = createHash('sha512');
+    const hash512 = createHash('sha512');
+    const hash256 = createHash('sha256');
     let size = 0;
     for await (const chunk of source.createReadStream({ autoClose: false })) {
       size += chunk.length;
       if (size > info.size) throw new Error('desktop installer grew during verification');
-      hash.update(chunk);
+      hash512.update(chunk);
+      hash256.update(chunk);
       if (output) {
         for (let offset = 0; offset < chunk.length;) {
           const { bytesWritten } = await output.write(chunk, offset, chunk.length - offset);
@@ -198,11 +180,15 @@ async function digestInstaller(path, { destination, expected } = {}) {
         }
       }
     }
-    const sha512 = hash.digest('base64');
-    if (size !== info.size || (expected && sha512 !== expected.sha512)) throw new Error('desktop installer digest mismatch');
+    const sha512 = hash512.digest('base64');
+    const sha256 = hash256.digest('hex');
+    if (size !== info.size || (expected && (sha512 !== expected.sha512 ||
+        (expected.sha256 !== undefined && sha256 !== expected.sha256)))) {
+      throw new Error('desktop installer digest mismatch');
+    }
     if (output) await output.sync();
     complete = true;
-    return { size, sha512 };
+    return { size, sha256, sha512 };
   } finally {
     await source.close();
     if (output) await output.close();
@@ -228,7 +214,7 @@ async function atomicJson(path, value) {
 }
 
 module.exports = {
-  INSTALLED_SETUP, MAX_MANIFEST_SIZE, assertDirectoryIdentity, assertLocalPath, atomicJson, compareVersions, digestInstaller,
-  installerName, parseFeedUrl, parsePublicKey, parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateRestartArgs,
-  validateSetupRecord, verifyManifest,
+  INSTALLED_SETUP, assertDirectoryIdentity, assertLocalPath, atomicJson, compareVersions, digestInstaller,
+  installerName, parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateInstallerSnapshot,
+  validateReleaseRecord, validateRestartArgs, validateSetupRecord,
 };
