@@ -14,6 +14,10 @@ anyswitch.cmd src/launchers/codex-launcher.mjs
 
 桌面版直接管理当前用户目录下的真实受支持客户端配置（如 `~/.codex/config.toml`、`~/.config/opencode/opencode.json` 等）与 `%USERPROFILE%\.config\anyswitch-bin` shim，并同步更新当前用户的 `HKCU` `Path` 与广播环境变更，行为与 Web 版一致。数据根（`%LOCALAPPDATA%\Anyswitch Desktop`）、安装根、DPAPI 熵与服务端口（`47920/47921/47923`）仍与 Web 版相互独立；若同一台机器同时运行 Web 版与桌面版，两者会读写同一批真实客户端配置文件，后同步的一方会覆盖先同步的一方，需自行控制两边 Relay 的启停与同步时序。
 
+## 应用内更新
+
+安装后的桌面版从官方 GitHub Releases 检查更新，发布格式、频道与校验规则见 [desktop-updates.md](desktop-updates.md)。`1.1.2` 及更早的版本没有这条链路，需要手动安装一次包含新逻辑的普通安装包，之后才能在应用内更新。安装包未做 Authenticode 代码签名，Windows 可能显示 SmartScreen 提示；下载完整性由 GitHub 记录的 SHA-256 与字节大小校验，应用时还会核对本地安装记录的 SHA-512。
+
 ## 卸载
 
 卸载前请先从托盘退出应用。卸载会清理本安装拥有的 **Anyswitch Desktop.lnk** 和 **Anyswitch Desktop Panel** 登录任务，并删除桌面程序文件；若快捷方式或任务已被用户改写，卸载会保留它。默认保留 `%LOCALAPPDATA%\Anyswitch Desktop` 中的用户数据与凭据。只有在卸载向导中勾选 **卸载时删除当前用户的 Anyswitch Desktop 数据**，才会删除运行卸载程序的 Windows 用户的这份数据。
@@ -34,7 +38,5 @@ npm run build:desktop
 | ANYSWITCH_DESKTOP_NODE_ZIP | 本地官方 Node.js v22.23.5 Windows x64 ZIP；构建会校验固定 SHA-256。未设置时从官方站点下载。 |
 | ANYSWITCH_DESKTOP_ELECTRON_DIST | 官方 Electron 45.5.0 Windows x64 ZIP 所在目录或已解压的发行目录。 |
 | ANYSWITCH_DESKTOP_BUILD_ID | 上报和验证所用的构建编号；未设置时生成 UUID，与产品版本独立。 |
-| ANYSWITCH_DESKTOP_FEED_URL | 预先确定的 HTTPS 更新目录。 |
-| ANYSWITCH_DESKTOP_PUBLIC_KEY_FILE | 与更新目录配套的 Ed25519 SPKI PEM 公钥路径；未同时提供两项时不能启用更新。两项均未设置时不配置更新源。 |
 
-electron-builder 可复用 ELECTRON_BUILDER_NSIS_DIR、ELECTRON_BUILDER_NSIS_RESOURCES_DIR、ELECTRON_BUILDER_RCEDIT_PATH 和 ELECTRON_BUILDER_7ZIP_PATH 指定的预取工具。签名私钥不用于打包，也不进入桌面产物。
+electron-builder 可复用 ELECTRON_BUILDER_NSIS_DIR、ELECTRON_BUILDER_NSIS_RESOURCES_DIR、ELECTRON_BUILDER_RCEDIT_PATH 和 ELECTRON_BUILDER_7ZIP_PATH 指定的预取工具。构建只写入产品版本与构建编号，不生成更新清单、不读取发布地址或签名密钥，也不访问 GitHub Releases。
