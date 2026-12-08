@@ -164,6 +164,20 @@ function createDesktopRuntime({
     return import(pathToFileURL(join(serviceRoot, path)).href);
   }
 
+  let updateReleaseService = null;
+  function getUpdateReleaseService() {
+    // The panel's release query lives in resources/service; reuse it instead of
+    // staging another copy into app.asar for the updater.
+    updateReleaseService ??= importService("src/ops/release-service.mjs")
+      .then(({ createReleaseService }) => createReleaseService({ currentVersion: version }))
+      .catch((error) => { updateReleaseService = null; throw error; });
+    return updateReleaseService;
+  }
+
+  function loadUpdateNetwork() {
+    return importService("src/ops/net-proxy.mjs");
+  }
+
   function relayState(status, pid = null, health = {}) {
     return { status, pid, port: ports.relay, degraded: health.degraded === true,
       consecutiveFailures: health.consecutiveFailures ?? 0, lastFailureKind: health.lastFailureKind ?? null };
@@ -412,7 +426,8 @@ function createDesktopRuntime({
   }
 
   return { start, stop, restart, startRelay, isRelayRunning: async () => (await getRelayStatus()).status === "running",
-    panelUrl, isolated, nodePath, dataRoot, readUpdateSettings, authorizeClientSync };
+    panelUrl, isolated, nodePath, dataRoot, readUpdateSettings, authorizeClientSync,
+    getUpdateReleaseService, loadUpdateNetwork };
 }
 
 module.exports = { createDesktopRuntime };

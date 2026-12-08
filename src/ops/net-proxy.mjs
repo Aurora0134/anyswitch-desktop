@@ -59,21 +59,27 @@ export async function resolveHttpProxy({ env = process.env, spawnFn = execFileDe
 }
 
 // 经 http:// 代理的 HTTPS GET：CONNECT 建隧道，隧道里跑标准 TLS（证书对目标
-// 主机名校验，代理无法旁观或篡改内容），返回与全局 fetch 同形的最小响应面
-// （ok/status/headers.get/text），调用方不需要知道走没走代理。
+// 主机名校验，代理无法旁观或篡改内容）。resolve 出流式响应面（status/headers/
+// stream/close），下载腿按字节校验时不需要先把整个资产读进内存。
 // 中止语义交给调用方传入的 AbortSignal：abort 即拆隧道、以失败收尾。
-export function fetchViaProxy({ url, proxyUrl, headers = {}, signal, bodyCapBytes = HARD_BODY_CAP_BYTES }) {
+export function openViaProxy({ url, proxyUrl, headers = {}, signal }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let activeSocket = null;
+    let response = null;
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      response?.off?.("close", cleanup);
+    };
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
-      signal?.removeEventListener("abort", onAbort);
+      if (fn === reject) cleanup();
       fn(value);
     };
     const onAbort = () => {
       try { activeSocket?.destroy(); } catch { /* 收尾尽力而为 */ }
+      try { response?.destroy?.(new Error("aborted")); } catch { /* 同上 */ }
       finish(reject, new Error("aborted"));
     };
     if (signal?.aborted) return onAbort();
@@ -91,8 +97,12 @@ export function fetchViaProxy({ url, proxyUrl, headers = {}, signal, bodyCapByte
       ? { "Proxy-Authorization": `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}` }
       : {};
     // 全局 fetch 会自带 User-Agent，隧道腿必须对齐：GitHub API 对不带 UA 的
-    // 请求一律 403，缺了这一头代理腿会把可通的通道打成「服务端拒绝」。
-    const requestHeaders = { "user-agent": "anyswitch-self-update", ...headers };
+    // 请求一律 403，缺了这一头代理腿会把可通的通道打成「服务端拒绝」。调用方
+    // 明确带 UA（下载腿）时以调用方为准，不叠加两个大小写不同的头。
+    const requestHeaders = { ...headers };
+    if (!Object.keys(requestHeaders).some((name) => name.toLowerCase() === "user-agent")) {
+      requestHeaders["user-agent"] = "anyswitch-self-update";
+    }
     const connectReq = http.request({
       host: proxy.hostname,
       port: proxy.port || 80,
@@ -123,28 +133,24 @@ export function fetchViaProxy({ url, proxyUrl, headers = {}, signal, bodyCapByte
           activeSocket = tunneled;
           return tunneled;
         },
-      }, (response) => {
-        const chunks = [];
-        let size = 0;
-        response.on("data", (chunk) => {
-          size += chunk.length;
-          if (size > bodyCapBytes) { response.destroy(new Error("response_too_large")); return; }
-          chunks.push(chunk);
-        });
-        response.on("error", (error) => finish(reject, error));
-        response.on("end", () => {
-          const rawHeaders = response.headers;
-          finish(resolve, {
-            ok: response.statusCode >= 200 && response.statusCode < 300,
-            status: response.statusCode,
-            headers: {
-              get: (name) => {
-                const value = rawHeaders[String(name).toLowerCase()];
-                return Array.isArray(value) ? value.join(", ") : value ?? null;
-              },
+      }, (incoming) => {
+        response = incoming;
+        const rawHeaders = incoming.headers;
+        incoming.once("close", cleanup);
+        finish(resolve, {
+          ok: incoming.statusCode >= 200 && incoming.statusCode < 300,
+          status: incoming.statusCode,
+          headers: {
+            get: (name) => {
+              const value = rawHeaders[String(name).toLowerCase()];
+              return Array.isArray(value) ? value.join(", ") : value ?? null;
             },
-            text: async () => Buffer.concat(chunks).toString("utf8"),
-          });
+          },
+          stream: incoming,
+          close: () => {
+            try { incoming.destroy(); } catch { /* 收尾尽力而为 */ }
+            try { activeSocket?.destroy(); } catch { /* 同上 */ }
+          },
         });
       });
       request.on("error", (error) => finish(reject, error));
@@ -152,4 +158,25 @@ export function fetchViaProxy({ url, proxyUrl, headers = {}, signal, bodyCapByte
     });
     connectReq.end();
   });
+}
+
+// 经代理的缓冲响应：保留既有调用方看到的 fetch 形（ok/status/headers.get/text）。
+export async function fetchViaProxy({ bodyCapBytes = HARD_BODY_CAP_BYTES, ...options }) {
+  const response = await openViaProxy(options);
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const chunk of response.stream) {
+      size += chunk.length;
+      if (size > bodyCapBytes) {
+        response.close();
+        throw new Error("response_too_large");
+      }
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    response.close();
+    throw error;
+  }
+  return { ok: response.ok, status: response.status, headers: response.headers, text: async () => Buffer.concat(chunks).toString("utf8") };
 }

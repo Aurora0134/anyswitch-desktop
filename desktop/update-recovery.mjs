@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import verification from './update-manifest.cjs';
 
 const { INSTALLED_SETUP, assertDirectoryIdentity, assertLocalPath, atomicJson, compareVersions, digestInstaller, readSetupRecord, samePath,
-  validateIdentity, validateRestartArgs, validateSetupRecord, verifyManifest } = verification;
+  validateIdentity, validateInstallerSnapshot, validateReleaseRecord, validateRestartArgs, validateSetupRecord } = verification;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const APP_EXE = 'AnyswitchDesktop.exe';
 const FAILED = '更新失败，请重新检查更新';
@@ -23,7 +23,7 @@ const DESKTOP_SANDBOX_ENV = new Set([
 
 // Hold a no-write/no-delete handle while verifying and executing the same file.
 // Directory handles keep the path bound while CreateProcess resolves it.
-const INSTALL_COMMAND = String.raw`
+export const INSTALL_COMMAND = String.raw`
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -TypeDefinition @'
@@ -265,8 +265,12 @@ public static class DesktopSetup {
     }
   }
   $receipt = $env:ANYSWITCH_UPDATE_PAIR_RECEIPT
+  $incoming = $null
   $journalPath = ''
   $journal = ''
+  if ($env:ANYSWITCH_UPDATE_INCOMING_RECEIPT) {
+    $incoming = ConvertFrom-Json $env:ANYSWITCH_UPDATE_INCOMING_RECEIPT
+  }
   if ($receipt) {
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     if (-not $local) { throw 'Unexpected Desktop rollback path.' }
@@ -278,7 +282,7 @@ public static class DesktopSetup {
     $journal = @{
       schema = 1; sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; installRoot = $root;
       instance = 'vol-' + $env:ANYSWITCH_UPDATE_EXPECTED_VOLUME + '-file-' + $env:ANYSWITCH_UPDATE_EXPECTED_FILE_ID;
-      phase = 'rollback'; old = ConvertFrom-Json $receipt; new = ConvertFrom-Json $env:ANYSWITCH_UPDATE_INCOMING_RECEIPT
+      phase = 'rollback'; old = ConvertFrom-Json $receipt; new = $incoming
     } | ConvertTo-Json -Compress -Depth 4
   }
   exit [DesktopSetup]::Run($env:ANYSWITCH_UPDATE_SETUP, $root,
@@ -327,7 +331,7 @@ function start(exe, args, options) {
   return { child, closed };
 }
 
-function validateTransaction(dir, tx, manifest) {
+function validateTransaction(dir, tx) {
   const { run, before, backup, appExe, installDir, parentPid } = tx;
   const location = relative(installDir, dir);
   if (tx.schema !== 1 || !UUID.test(run?.runId) || !UUID.test(run.transactionId) || basename(dir) !== run.transactionId ||
@@ -335,17 +339,20 @@ function validateTransaction(dir, tx, manifest) {
       run.state !== 'running' || run.step !== 'apply' || parentPid !== process.ppid || parentPid <= 0 ||
       !(location === '..' || location.startsWith('..' + sep) || isAbsolute(location)) ||
       !/^[a-z]:\\/i.test(installDir) || /["\r\n]/.test(installDir) || resolve(installDir) !== installDir ||
-      !samePath(appExe, join(installDir, APP_EXE)) || run.targetVersion !== manifest.version ||
-      run.channel !== manifest.channel || !tx.installIdentity ||
+      !samePath(appExe, join(installDir, APP_EXE)) || !tx.installIdentity ||
       typeof tx.installIdentity.volume !== 'string' || typeof tx.installIdentity.fileId !== 'string') {
     throw new Error('invalid desktop update transaction');
   }
   checkedPanelUrl(tx.panelUrl);
   validateIdentity(before);
-  if (compareVersions(manifest.version, before.version) <= 0 || manifest.buildId === before.buildId) {
-    throw new Error('desktop update is not newer');
+  const release = validateReleaseRecord(tx.release, { channel: run.channel });
+  const installer = validateInstallerSnapshot(tx.installer, release);
+  if (run.targetVersion !== release.version || run.targetTag !== release.tag || run.channel !== release.channel) {
+    throw new Error('invalid desktop update transaction');
   }
+  if (compareVersions(release.version, before.version) <= 0) throw new Error('desktop update is not newer');
   validateSetupRecord(backup, before);
+  return { release, installer };
 }
 
 export async function runPowerShellStdin(powershell, script, options = {}, spawnFn = spawn) {
@@ -390,36 +397,57 @@ export async function runPowerShellStdin(powershell, script, options = {}, spawn
   } finally { clearTimeout(timeout); }
 }
 
-export async function install(file, expected, tx, incomingReceipt = null) {
+export async function install(file, expected, tx, options = {}) {
+  const { incomingReceipt = null, rollback = false, runStdin = runPowerShellStdin, env = null } = options;
   const { installDir, installIdentity } = tx;
   await assertLocalPath(file);
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot || !/^[a-z]:\\/i.test(systemRoot)) throw new Error('Windows directory unavailable');
   const powershell = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const installerEnv = Object.fromEntries(Object.entries(process.env)
+  const baseEnv = env ? { ...process.env, ...env } : process.env;
+  const installerEnv = Object.fromEntries(Object.entries(baseEnv)
     .filter(([name]) => !DESKTOP_SANDBOX_ENV.has(name.toUpperCase())));
-  return runPowerShellStdin(powershell, INSTALL_COMMAND, {
+  return runStdin(powershell, INSTALL_COMMAND, {
     cwd: dirname(file),
     env: { ...installerEnv, ANYSWITCH_UPDATE_SETUP: file, ANYSWITCH_UPDATE_DESTINATION: installDir,
       ANYSWITCH_UPDATE_SIZE: String(expected.size), ANYSWITCH_UPDATE_SHA512: expected.sha512,
       ANYSWITCH_UPDATE_EXPECTED_VOLUME: installIdentity.volume, ANYSWITCH_UPDATE_EXPECTED_FILE_ID: installIdentity.fileId,
-      ANYSWITCH_UPDATE_PAIR_RECEIPT: incomingReceipt ? JSON.stringify(tx.backup) : '',
-      ANYSWITCH_UPDATE_INCOMING_RECEIPT: incomingReceipt ? JSON.stringify(incomingReceipt) : '' },
+      ANYSWITCH_UPDATE_PAIR_RECEIPT: rollback ? JSON.stringify(tx.backup) : '',
+      ANYSWITCH_UPDATE_INCOMING_RECEIPT: rollback && incomingReceipt ? JSON.stringify(incomingReceipt) : '' },
   });
 }
 
-async function installedBuild(installDir, identity) {
+export async function readInstalledIdentity(installDir) {
   const current = await readJson(join(installDir, 'resources', 'desktop-build.json'));
-  if (current.version !== identity.version || current.buildId !== identity.buildId) {
-    throw new Error('installed desktop build differs from transaction');
-  }
+  validateIdentity(current);
+  return { version: current.version, buildId: current.buildId };
 }
 
 async function installedIdentity(installDir, identity, setup) {
-  await installedBuild(installDir, identity);
+  const current = await readInstalledIdentity(installDir);
+  if (current.version !== identity.version || current.buildId !== identity.buildId) {
+    throw new Error('installed desktop build differs from transaction');
+  }
   const record = await readSetupRecord(installDir, identity);
   if (record.size !== setup.size || record.sha512 !== setup.sha512) throw new Error('unexpected desktop installer record');
   await digestInstaller(join(installDir, INSTALLED_SETUP), { expected: setup });
+}
+
+export async function verifiedInstalledIdentity(installDir, release, installer) {
+  const identity = await readInstalledIdentity(installDir);
+  if (identity.version !== release.version) throw new Error('installed desktop build differs from the update');
+  await installedIdentity(installDir, identity, installer);
+  return identity;
+}
+
+export async function candidateReceipt(installDir, release, installer) {
+  try {
+    const identity = await readInstalledIdentity(installDir);
+    if (identity.version !== release.version) return null;
+    const record = await readSetupRecord(installDir, identity);
+    if (record.size !== installer.size || record.sha512 !== installer.sha512) return null;
+    return { version: record.version, buildId: record.buildId, size: record.size, sha512: record.sha512 };
+  } catch { return null; }
 }
 
 async function stopCandidate(child, closed, healthFile, token) {
@@ -504,9 +532,9 @@ async function recordFailure(dir, error) {
   await writeFile(join(dir, 'failure.log'), String(error.message).slice(0, 4096) + '\n', { mode: 0o600 }).catch(() => {});
 }
 
-async function recover(dir, tx, manifest, status, staged) {
+async function recover(dir, tx, release, installer, status, staged) {
   const beforeVersion = tx.before.version;
-  const latestVersion = manifest.version;
+  const latestVersion = release.version;
   const failed = { outcome: 'failed', message: FAILED, beforeVersion, latestVersion };
   const previousSetup = join(dir, 'previous-setup.exe');
   let installResult;
@@ -521,32 +549,33 @@ async function recover(dir, tx, manifest, status, staged) {
     installRootTrusted = true;
     await installedIdentity(tx.installDir, tx.before, tx.backup);
     await digestInstaller(previousSetup, { expected: tx.backup });
-    installResult = await install(join(dir, 'update-setup.exe'), manifest, tx);
+    installResult = await install(join(dir, 'update-setup.exe'), installer, tx);
   } catch (error) {
     await recordFailure(dir, error);
     if (!installRootTrusted) return failed;
     // No installer ran. Authenticate the intact previous application on restart.
     await assertDirectoryIdentity(tx.installDir, tx.installIdentity);
-    await installedBuild(tx.installDir, tx.before);
+    await installedIdentity(tx.installDir, tx.before, tx.backup);
     await healthyStart(dir, tx, tx.before);
     return failed;
   }
   if (installResult === 'unknown') return { ...failed, installerState: 'unconfirmed' };
   if (installResult === 'ok') {
-    let candidateInstalled = false;
+    let candidateInstalled = null;
     try {
       await assertDirectoryIdentity(tx.installDir, tx.installIdentity);
-      await installedIdentity(tx.installDir, manifest, manifest);
-      candidateInstalled = true;
+      candidateInstalled = await verifiedInstalledIdentity(tx.installDir, release, installer);
     } catch (error) { await recordFailure(dir, error); }
     // If the exact candidate cannot be stopped, preserve its files.
-    if (candidateInstalled && await healthyStart(dir, tx, manifest)) {
-      return { outcome: 'updated', message: '已更新到 ' + latestVersion, beforeVersion, latestVersion, afterVersion: latestVersion };
+    if (candidateInstalled && await healthyStart(dir, tx, candidateInstalled)) {
+      return { outcome: 'updated', message: '已更新到 ' + latestVersion, beforeVersion, latestVersion, afterVersion: candidateInstalled.version };
     }
   }
-  // Older installers need a complete retained pair before they can run.
-  const { version, buildId, size, sha512 } = manifest;
-  const restored = await install(previousSetup, tx.backup, tx, { version, buildId, size, sha512 });
+  // A rollback always records the old pair. Only a candidate receipt that
+  // matches the downloaded installer may name the incoming build; otherwise
+  // journal.new stays null and the old installer restores the real old pair.
+  const incomingReceipt = await candidateReceipt(tx.installDir, release, installer);
+  const restored = await install(previousSetup, tx.backup, tx, { rollback: true, incomingReceipt });
   if (restored === 'unknown') return { ...failed, installerState: 'unconfirmed' };
   if (restored !== 'ok') return failed;
   await assertDirectoryIdentity(tx.installDir, tx.installIdentity);
@@ -567,8 +596,7 @@ async function main() {
   const transactionHash = process.argv[2];
   if (createHash('sha512').update(bytes).digest('base64') !== transactionHash) throw new Error('desktop transaction integrity mismatch');
   const tx = JSON.parse(bytes);
-  const manifest = verifyManifest(Buffer.from(tx.manifest, 'base64'), tx.signature, tx.trust);
-  validateTransaction(dir, tx, manifest);
+  const { release, installer } = validateTransaction(dir, tx);
   const paths = dirname(dirname(dir));
   const status = join(paths, 'apply.json');
   if (!process.send || !process.connected) throw new Error('desktop recovery requires the app IPC channel');
@@ -602,7 +630,7 @@ async function main() {
       return processIsAlive(tx.parentPid) ? null : 'exited';
     }) === 'exited') {
       released = true;
-      result = await recover(dir, tx, manifest, status, join(paths, 'staged.json'));
+      result = await recover(dir, tx, release, installer, status, join(paths, 'staged.json'));
     }
   } catch (error) { await recordFailure(dir, error); }
 
