@@ -69,11 +69,11 @@ npm ci --ignore-scripts
 npm run build:desktop
 ```
 
-The setup executable is written to `dist/desktop/anyswitch-desktop-v<version>-win-x64-setup.exe`. Pass `-- --dir` for an unpacked directory only, or `-- --stage-only` to stage and validate bundled resources. See the [desktop installation and packaging guide](docs/desktop-install.md) for environment variables covering prefetched Node.js/Electron archives and update public-key injection.
+The setup executable is written to `dist/desktop/anyswitch-desktop-v<version>-win-x64-setup.exe`. Pass `-- --dir` for an unpacked directory only, or `-- --stage-only` to stage and validate bundled resources. See the [desktop installation and packaging guide](docs/desktop-install.md) for environment variables covering prefetched Node.js/Electron archives.
 
 ## Updates and uninstall
 
-- **In-app updates**: Check for updates in **Settings → About**, or enable background downloads under **Settings → General**. Downloaded updates verify the release manifest and Ed25519 signature, wait for confirmation before installing, and retain rollback metadata. If an update stops in an unconfirmed state, follow the [offline recovery steps](docs/desktop-updates.md#安装结果未确认时的离线恢复).
+- **In-app updates**: Check for updates in **Settings → About**, or enable background downloads under **Settings → General**. Updates are discovered and downloaded from the official GitHub Releases; downloads are verified against the SHA-256 digest and size recorded by GitHub, then wait for confirmation before installing and retain rollback metadata. If an update stops in an unconfirmed state, follow the [offline recovery steps](docs/desktop-updates.md#安装结果未确认时的离线恢复).
 - **Uninstall**: Exit **Anyswitch Desktop** from the tray menu before uninstalling. The uninstaller removes shortcuts it created, the **Anyswitch Desktop Panel** scheduled task, and the application files, while preserving user data and credentials in `%LOCALAPPDATA%\Anyswitch Desktop`.
 
 ## Documentation

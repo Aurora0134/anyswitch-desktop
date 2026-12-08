@@ -7,7 +7,8 @@ const { constants } = require('node:fs');
 const { basename, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path');
 const {
   INSTALLED_SETUP, assertLocalPath, atomicJson, compareVersions, digestInstaller, installerName,
-  parseFeedUrl, parsePublicKey, parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateRestartArgs, verifyManifest,
+  parseVersion, readDirectoryIdentity, readSetupRecord, samePath, validateIdentity, validateInstallerSnapshot,
+  validateReleaseRecord, validateRestartArgs,
 } = require('./update-manifest.cjs');
 
 const BASE = '/panel/api/self-update';
@@ -50,10 +51,10 @@ function startInfo(run) {
   return { ok: true, ...CLIENT, runId, step, channel, targetVersion };
 }
 
-function newRun(manifest) {
+function newRun(release) {
   return {
     ok: true, ...CLIENT, runId: randomUUID(), state: 'running', phase: 'staging', step: 'download',
-    startedAt: stamp(), channel: manifest.channel, targetVersion: manifest.version, targetTag: 'v' + manifest.version,
+    startedAt: stamp(), channel: release.channel, targetVersion: release.version, targetTag: release.tag,
   };
 }
 
@@ -63,8 +64,8 @@ function publicRun(run) {
   return installerState === 'unconfirmed' ? { ...display, installerState } : display;
 }
 
-function newer(manifest, build) {
-  return compareVersions(manifest.version, build.version) > 0 && manifest.buildId !== build.buildId;
+function newer(release, build) {
+  return compareVersions(release.version, build.version) > 0;
 }
 
 function packedTrust(app, build) {
@@ -72,14 +73,39 @@ function packedTrust(app, build) {
   try {
     validateIdentity(build);
     if (app.getVersion() !== build.version) return null;
-    parseFeedUrl(build.feedUrl);
-    parsePublicKey(build.publicKey);
-    return Object.freeze({ version: build.version, buildId: build.buildId, feedUrl: build.feedUrl, publicKey: build.publicKey });
+    return Object.freeze({ version: build.version, buildId: build.buildId });
   } catch { return null; }
 }
 
-function installerPath(paths, manifest) {
-  return join(paths.cache, installerName(manifest.version));
+function releaseView(release) {
+  if (!release) return null;
+  return {
+    version: release.version, tag: release.tag,
+    prerelease: release.prerelease === true || parseVersion(release.version).prerelease.length > 0,
+    url: release.url ?? null, publishedAt: release.publishedAt ?? null,
+  };
+}
+
+function runtimeReleaseSource(runtime) {
+  const service = async () => {
+    if (typeof runtime.getUpdateReleaseService !== 'function') throw new Error('desktop update service unavailable');
+    return runtime.getUpdateReleaseService();
+  };
+  return {
+    getAppRelease: async options => (await service()).getAppRelease(options),
+    getAppReleaseTag: async (tag, options) => (await service()).getAppReleaseTag(tag, options),
+  };
+}
+
+function runtimeInstallerDownloader(runtime) {
+  const { createDownloader } = require('./update-provider.cjs');
+  return createDownloader({
+    loadNetwork: () => (typeof runtime.loadUpdateNetwork === 'function' ? runtime.loadUpdateNetwork() : null),
+  });
+}
+
+function installerPath(paths, release) {
+  return join(paths.cache, installerName(release.version));
 }
 
 function outsideInstall(path, installDir) {
@@ -101,7 +127,7 @@ async function checkIsolation(runtime, installDir, dataDir) {
   await assertLocalPath(root, true);
 }
 
-async function prepareRecovery({ paths, run, proof, build, runtime }) {
+async function prepareRecovery({ paths, run, release, installer, build, runtime }) {
   const appExe = resolve(process.execPath);
   const installDir = dirname(appExe);
   if (basename(appExe).toLowerCase() !== APP_EXE.toLowerCase() ||
@@ -121,9 +147,11 @@ async function prepareRecovery({ paths, run, proof, build, runtime }) {
   let worker;
   try {
     await assertLocalPath(dir, true);
-    const manifest = verifyManifest(proof.bytes, proof.signature, { ...build, channel: run.channel });
-    if (!newer(manifest, build) || manifest.version !== run.targetVersion) throw new Error('desktop update no longer newer');
-    await digestInstaller(installerPath(paths, manifest), { destination: join(dir, NEXT), expected: manifest });
+    const verifiedRelease = validateReleaseRecord(release, { channel: run.channel });
+    const verifiedInstaller = validateInstallerSnapshot(installer, verifiedRelease);
+    if (!newer(verifiedRelease, build) || verifiedRelease.version !== run.targetVersion ||
+        verifiedRelease.tag !== run.targetTag) throw new Error('desktop update no longer newer');
+    await digestInstaller(installerPath(paths, verifiedRelease), { destination: join(dir, NEXT), expected: verifiedInstaller });
     await digestInstaller(join(installDir, INSTALLED_SETUP), { destination: join(dir, PREVIOUS), expected: backup });
     // Keep the verified bytes when the runner removes its execution paths before writing the result.
     for (const [name, retained] of RETAINED_SETUPS) await link(join(dir, name), join(dir, retained));
@@ -136,8 +164,7 @@ async function prepareRecovery({ paths, run, proof, build, runtime }) {
       schema: 1, run, installDir, installIdentity,
       appExe, parentPid: process.pid, backup, panelUrl: runtime.panelUrl,
       before: { version: build.version, buildId: build.buildId },
-      trust: { feedUrl: build.feedUrl, publicKey: build.publicKey, channel: run.channel },
-      manifest: proof.bytes.toString('base64'), signature: proof.signature,
+      release: verifiedRelease, installer: verifiedInstaller,
     };
     const transactionFile = join(dir, 'transaction.json');
     const bytes = await atomicJson(transactionFile, transaction);
@@ -189,7 +216,10 @@ function workerGone(pid) {
   catch (error) { return error.code === 'ESRCH'; }
 }
 
-function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.argv, verifyInstalled = false, migrationCommitted = false }) {
+function createDesktopUpdater({
+  app, build, runtime, onInstall, argv = process.argv, verifyInstalled = false, migrationCommitted = false,
+  releaseSource, installerDownloader,
+}) {
   // A first-migration retained instance carries the health-file startup
   // argument, so its updater starts out disabled exactly like the update
   // runner's own health probe: until the migration accepts its proof the
@@ -200,12 +230,14 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
   const isHealthProbe = verifyInstalled !== true && !migrationCommitted
     && argv.some(arg => arg.startsWith('--desktop-health-file='));
   const trust = isHealthProbe ? null : packedTrust(app, build);
+  const source = releaseSource ?? runtimeReleaseSource(runtime);
+  const downloader = installerDownloader ?? runtimeInstallerDownloader(runtime);
   const cache = new Map();
   const checking = new Map();
   let storage;
   let disposed = false;
   let operation = null;
-  let downloadToken = null;
+  let downloadAbort = null;
   let latestDownload = null;
   let readingStaged = null;
   let readingApply = null;
@@ -238,59 +270,72 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
 
   async function check(channel, force) {
     const base = { currentVersion: build?.version ?? null, edition: 'desktop', channel, track: channel, drift: null };
-    const unavailable = () => ({ status: { ...base, state: 'error', checkedAt: stamp(), release: null, errorCode: 'update_unavailable' } });
+    const unavailable = (errorCode = 'update_unavailable') => ({
+      status: { ...base, state: 'error', checkedAt: stamp(), release: null, errorCode },
+    });
     if (!trust || disposed) return unavailable();
     const prior = cache.get(channel);
     if (!force && prior && Date.now() - prior.at < CHECK_TTL) return prior.value;
     if (checking.has(channel)) return checking.get(channel);
     const pending = (async () => {
       try {
-        const { readSignedRelease } = require('./update-provider.cjs');
-        const proof = await readSignedRelease({ ...trust, channel });
-        const manifest = proof.manifest;
-        const order = compareVersions(manifest.version, trust.version);
-        const state = newer(manifest, trust) ? 'update_available' : order < 0 ? 'ahead' : 'current';
-        const release = { version: manifest.version, buildId: manifest.buildId, tag: 'v' + manifest.version,
-          prerelease: parseVersion(manifest.version).prerelease.length > 0, url: null, publishedAt: null };
-        const value = { status: { ...base, state, checkedAt: stamp(), release, errorCode: null }, proof };
-        cache.set(channel, { at: Date.now(), value });
-        return value;
+        const result = await source.getAppRelease({ channel, force });
+        if (result?.state === 'update_available') {
+          const { releaseRecord } = require('./update-provider.cjs');
+          const record = releaseRecord(result, channel);
+          if (!newer(record, trust)) throw Object.assign(new Error('desktop update no longer newer'), { code: 'invalid_release' });
+          const value = { status: { ...base, state: 'update_available', checkedAt: stamp(), release: releaseView(result.release), errorCode: null }, record };
+          cache.set(channel, { at: Date.now(), value });
+          return value;
+        }
+        if (['current', 'ahead', 'no_releases'].includes(result?.state)) {
+          const value = { status: { ...base, state: result.state, checkedAt: stamp(), release: releaseView(result.release), errorCode: null } };
+          cache.set(channel, { at: Date.now(), value });
+          return value;
+        }
+        cache.delete(channel);
+        return unavailable(result?.errorCode || 'update_unavailable');
       } catch (error) {
         cache.delete(channel);
         console.warn('Desktop update check:', error.message);
-        return unavailable();
+        const code = ['invalid_release', 'rate_limited', 'network_error', 'timeout', 'http_error', 'invalid_response', 'response_too_large'].includes(error?.code)
+          ? error.code : 'update_unavailable';
+        return unavailable(code);
       } finally { checking.delete(channel); }
     })();
     checking.set(channel, pending);
     return pending;
   }
 
-  async function discardCachedInstaller(paths, manifest) {
-    // Only remove this signed, fixed filename and the downloader's index.
+  async function discardCachedInstaller(paths, release) {
+    // Only remove this fixed filename and any leftover downloader index.
     await assertLocalPath(paths.cache, true);
-    await Promise.all([installerPath(paths, manifest), join(paths.cache, 'update-info.json')]
+    await Promise.all([installerPath(paths, release), join(paths.cache, 'update-info.json')]
       .map(file => rm(file, { force: true })));
+  }
+
+  async function discardStaged(paths, selected) {
+    await rm(paths.staged, { force: true });
+    await discardCachedInstaller(paths, selected.release).catch(cleanup => console.warn('Desktop update cache:', cleanup.message));
   }
 
   async function inspectStaged(paths) {
     const saved = await readJson(paths.staged);
     const run = saved?.run;
     if (!RUN_ID.test(run?.runId) || run.state !== 'done' || run.outcome !== 'downloaded') return null;
-    const { signature } = saved;
-    let manifest;
-    let bytes;
+    let release;
     try {
-      bytes = Buffer.from(saved.manifest, 'base64');
-      manifest = verifyManifest(bytes, signature, { ...trust, channel: run.channel });
-      if (!newer(manifest, trust) || run.targetVersion !== manifest.version) return null;
+      release = validateReleaseRecord(saved.release, { channel: run.channel });
+      if (!newer(release, trust) || run.targetVersion !== release.version || run.targetTag !== release.tag) return null;
     } catch { return null; }
     try {
-      await digestInstaller(installerPath(paths, manifest), { expected: manifest });
-      return { run, proof: { manifest, bytes, signature } };
+      const installer = validateInstallerSnapshot(saved.installer, release);
+      await digestInstaller(installerPath(paths, release), { expected: installer });
+      return { run, release, installer };
     } catch (error) {
       console.warn('Desktop staged download:', error.message);
       await rm(paths.staged, { force: true });
-      await discardCachedInstaller(paths, manifest).catch(cleanup => console.warn('Desktop update cache:', cleanup.message));
+      await discardCachedInstaller(paths, release).catch(cleanup => console.warn('Desktop update cache:', cleanup.message));
       const previous = latestDownload ?? await readJson(paths.download);
       if (previous?.runId === run.runId) await persistDownload(paths, outcome(run, { outcome: 'failed', message: FAILED }));
       return null;
@@ -344,38 +389,38 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
     await atomicJson(paths.download, run);
   }
 
-  async function download(paths, run, proof) {
+  async function download(paths, run, release) {
+    let expected;
     try {
-      const { createDownload } = require('./update-provider.cjs');
-      const manifest = verifyManifest(proof.bytes, proof.signature, { ...trust, channel: run.channel });
-      if (!newer(manifest, trust)) throw new Error('desktop update no longer newer');
+      const verified = validateReleaseRecord(release, { channel: run.channel });
+      if (!newer(verified, trust)) throw new Error('desktop update no longer newer');
       await assertLocalPath(paths.cache, true);
-      const updater = createDownload({ app, build: trust, paths, manifest });
-      const info = await updater.checkForUpdates();
-      if (disposed) return;
-      if (!info?.isUpdateAvailable || info.updateInfo.version !== manifest.version) throw new Error('desktop update version mismatch');
-      downloadToken = info.cancellationToken;
-      const files = await updater.downloadUpdate(downloadToken);
-      const expected = installerPath(paths, manifest);
-      try {
-        if (files.length !== 1 || !samePath(files[0], expected)) throw new Error('unexpected desktop download path');
-        await digestInstaller(expected, { expected: manifest });
-      } catch (error) {
-        await discardCachedInstaller(paths, manifest).catch(cleanup => console.warn('Desktop update cache:', cleanup.message));
-        throw error;
+      expected = installerPath(paths, verified);
+      await rm(expected, { force: true });
+      const controller = new AbortController();
+      downloadAbort = controller;
+      const snapshot = await downloader.download(verified, expected, { signal: controller.signal });
+      if (!snapshot || snapshot.size !== verified.size || snapshot.sha256 !== verified.sha256) {
+        throw new Error('desktop download does not match the GitHub release');
       }
-      if (disposed) return;
-      const done = outcome(run, { outcome: 'downloaded', message: '已下载 ' + manifest.version + '，应用后生效',
-        beforeVersion: trust.version, latestVersion: manifest.version }, 'staged');
-      await atomicJson(paths.staged, { run: done, manifest: proof.bytes.toString('base64'), signature: proof.signature });
+      const installer = validateInstallerSnapshot({ size: snapshot.size, sha256: snapshot.sha256, sha512: snapshot.sha512 }, verified);
+      await digestInstaller(expected, { expected: installer });
+      if (disposed) {
+        await rm(expected, { force: true }).catch(() => {});
+        return;
+      }
+      const done = outcome(run, { outcome: 'downloaded', message: '已下载 ' + verified.version + '，应用后生效',
+        beforeVersion: trust.version, latestVersion: verified.version }, 'staged');
+      await atomicJson(paths.staged, { run: done, release: verified, installer });
       await persistDownload(paths, done);
     } catch (error) {
+      if (expected) await rm(expected, { force: true }).catch(() => {});
       if (!disposed) {
         console.warn('Desktop update download:', error.message);
         await persistDownload(paths, outcome(run, { outcome: 'failed', message: FAILED })).catch(() => {});
       }
     } finally {
-      downloadToken = null;
+      downloadAbort = null;
       operation = null;
     }
   }
@@ -391,10 +436,10 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
       if (existing) return reply(202, startInfo(existing.run));
       const result = await check(channel, !automatic);
       if (disposed || result.status.state !== 'update_available') return fail(409, 'no_update', '当前没有可安装的更新，请先检查更新');
-      const run = newRun(result.proof.manifest);
+      const run = newRun(result.record);
       operation = { kind: 'download', run };
       started = true;
-      void download(paths, run, result.proof);
+      void download(paths, run, result.record);
       return reply(202, startInfo(run));
     } finally { if (!started) operation = null; }
   }
@@ -412,10 +457,21 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
     try {
       const selected = await staged(paths, channel);
       if (!selected || selected.run.runId !== runId) return fail(409, 'no_staged', '没有已下载待应用的更新，请先检查更新');
+      const { tagRecord } = require('./update-provider.cjs');
+      let release;
+      try {
+        release = tagRecord(await source.getAppReleaseTag(selected.release.tag, { force: true }), selected.release, channel);
+      } catch (error) {
+        if (error?.code === 'asset_changed') {
+          await discardStaged(paths, selected);
+          return fail(409, 'no_staged', '没有已下载待应用的更新，请先检查更新');
+        }
+        throw error;
+      }
       run = { ...startInfo(selected.run), step: 'apply', state: 'running', phase: 'installing',
-        targetTag: selected.run.targetTag, startedAt: stamp(), transactionId: randomUUID() };
+        targetTag: release.tag, startedAt: stamp(), transactionId: randomUUID() };
       operation.run = run;
-      prepared = await prepareRecovery({ paths, run, proof: selected.proof, build: trust, runtime });
+      prepared = await prepareRecovery({ paths, run, release, installer: selected.installer, build: trust, runtime });
       if (disposed) throw new Error('desktop updater is disposed');
       run.workerPid = prepared.worker.pid;
       await atomicJson(paths.apply, { ...run, installerState: 'prepared' });
@@ -521,7 +577,7 @@ function createDesktopUpdater({ app, build, runtime, onInstall, argv = process.a
     dispose() {
       disposed = true;
       clearTimeout(timer);
-      downloadToken?.cancel();
+      downloadAbort?.abort();
       if (prepared?.worker.connected && !prepared.authorized) prepared.worker.send({ type: 'cancel' }, () => {});
     },
   };
