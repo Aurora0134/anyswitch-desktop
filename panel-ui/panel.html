@@ -60,6 +60,14 @@ try {
   }
 } catch (e) {}
 </script>
+<script id="panelDesktopPrepaint">
+// 桌面窗口形态首帧落位——preload 桥（contextBridge 注入）在场即先把 data-desktop-window
+// 写上 <html>：这枚标记管一整族桌面窗口样式（标题栏占位、左栏下移、终端高度、根文档
+// 滚动条隐藏）。若等 panel.js 挂完标题栏再写，首帧就按浏览器形态先画一遍，首绘后才
+// 跳到桌面形态（标题栏 32px 跳变、右缘闪一条原生滚动条）。浏览器访问没有桥，标记
+// 不落，桌面样式族均不生效；panel.js 事后重设同值，幂等。
+if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop-window", "");
+</script>
 <script id="panelStartupBootstrap">
 (function () {
   const root = document.documentElement;
