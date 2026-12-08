@@ -11,6 +11,7 @@ const { installerName, validateReleaseRecord } = require('./update-manifest.cjs'
 const REPOSITORY = 'Aurora0134/anyswitch-desktop';
 const RELEASE_HOST = 'github.com';
 const ASSET_HOSTS = new Set([RELEASE_HOST, 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+const OPEN_TIMEOUT_MS = 20_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const MAX_REDIRECTS = 5;
 const DOWNLOAD_HEADERS = Object.freeze({
@@ -35,21 +36,21 @@ function installerAsset(release, channel) {
   }
   const name = installerName(version);
   const matches = (Array.isArray(release.assets) ? release.assets : []).filter(asset => asset?.name === name);
-  if (matches.length !== 1) throw new DesktopUpdateError('invalid_release', 'desktop release installer asset is missing or duplicated');
+  if (matches.length !== 1) throw new DesktopUpdateError('asset_changed', 'desktop release installer asset is missing or duplicated');
   const asset = matches[0];
   if (asset.state !== 'uploaded' || !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
       typeof asset.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/i.test(asset.digest) ||
       typeof asset.browser_download_url !== 'string') {
-    throw new DesktopUpdateError('invalid_release', 'desktop release installer asset is incomplete');
+    throw new DesktopUpdateError('asset_changed', 'desktop release installer asset is incomplete');
   }
   let url;
   try { url = new URL(asset.browser_download_url); }
-  catch { throw new DesktopUpdateError('invalid_release', 'desktop release installer URL is invalid'); }
+  catch { throw new DesktopUpdateError('asset_changed', 'desktop release installer URL is invalid'); }
   const expectedPath = '/' + REPOSITORY + '/releases/download/' + tag + '/' + name;
   if (url.href !== asset.browser_download_url || url.protocol !== 'https:' || url.username || url.password ||
       url.port || url.search || url.hash || url.hostname !== RELEASE_HOST ||
       decodeURIComponent(url.pathname) !== expectedPath) {
-    throw new DesktopUpdateError('invalid_release', 'desktop release installer URL is not official');
+    throw new DesktopUpdateError('asset_changed', 'desktop release installer URL is not official');
   }
   const record = {
     schema: 1, channel, version, tag, assetName: name, url: url.href,
@@ -71,6 +72,13 @@ function tagRecord(result, expected, channel) {
   }
   if (result.release.tag !== expected.tag) {
     throw new DesktopUpdateError('invalid_release', 'desktop release tag changed');
+  }
+  if (!Array.isArray(result.assets)) {
+    throw new DesktopUpdateError('invalid_release', 'desktop release assets are malformed');
+  }
+  const prerelease = result.release.prerelease === true;
+  if ((expected.channel === 'stable' && prerelease) || (expected.channel === 'preview' && !prerelease)) {
+    throw new DesktopUpdateError('release_ineligible', 'desktop release no longer belongs to the selected channel');
   }
   const record = installerAsset({ ...result.release, assets: result.assets }, channel);
   if (record.version !== expected.version || record.tag !== expected.tag || record.channel !== expected.channel ||
@@ -124,7 +132,10 @@ function redirectTarget(current, location, record) {
   return next;
 }
 
-function createDownloader({ openDirect = openHttps, loadNetwork = null } = {}) {
+function createDownloader({
+  openDirect = openHttps, loadNetwork = null,
+  openTimeoutMs = OPEN_TIMEOUT_MS, downloadTimeoutMs = DOWNLOAD_TIMEOUT_MS, now = Date.now,
+} = {}) {
   let networkPromise = null;
   let proxyPromise = null;
 
@@ -145,23 +156,79 @@ function createDownloader({ openDirect = openHttps, loadNetwork = null } = {}) {
     return proxyPromise;
   }
 
-  async function openUrl(url, options) {
+  const timeoutError = () => new DesktopUpdateError('timeout', 'desktop download timed out');
+  const abortedError = () => new DesktopUpdateError('aborted', 'aborted');
+
+  async function openWithLimit(open, url, { headers, parentSignal, timeoutMs, bodySignal }) {
+    if (parentSignal?.aborted) throw abortedError();
+    if (!(timeoutMs > 0)) throw timeoutError();
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort();
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    let rejectAbort;
+    const onControllerAbort = () => rejectAbort(controller.signal.reason ?? new Error('aborted'));
+    const aborted = new Promise((_resolve, reject) => {
+      rejectAbort = reject;
+      controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+    });
     try {
-      return await openDirect(url, options);
+      const response = await Promise.race([open(url, { headers, signal: controller.signal, bodySignal }), aborted]);
+      if (parentSignal?.aborted) {
+        response.close?.();
+        throw abortedError();
+      }
+      if (timedOut) {
+        response.close?.();
+        throw timeoutError();
+      }
+      return response;
     } catch (error) {
-      if (options.signal?.aborted) throw error;
+      if (parentSignal?.aborted) throw abortedError();
+      if (timedOut) throw timeoutError();
+      if (error instanceof DesktopUpdateError) throw error;
+      throw new DesktopUpdateError('network_error', error?.message || 'desktop download failed');
+    } finally {
+      clearTimeout(timer);
+      controller.signal.removeEventListener('abort', onControllerAbort);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  async function openUrl(url, { parentSignal, bodySignal, deadline }) {
+    const left = deadline - now();
+    if (left <= 0) throw timeoutError();
+    try {
+      return await openWithLimit(openDirect, url, {
+        headers: DOWNLOAD_HEADERS, parentSignal, bodySignal,
+        timeoutMs: Math.min(openTimeoutMs, left),
+      });
+    } catch (error) {
+      if (error.code === 'aborted') throw error;
       const proxyUrl = await resolveProxy();
       if (!proxyUrl) throw error;
+      const remaining = deadline - now();
+      if (remaining <= 0) throw timeoutError();
       const module = await network();
       if (typeof module?.openViaProxy !== 'function') throw error;
-      return module.openViaProxy({ url: url.href, proxyUrl, headers: options.headers, signal: options.signal });
+      const proxyOpen = (target, options) => module.openViaProxy({
+        url: target.href, proxyUrl, headers: options.headers, signal: options.signal, bodySignal,
+      });
+      return openWithLimit(proxyOpen, url, {
+        headers: DOWNLOAD_HEADERS, parentSignal, bodySignal,
+        timeoutMs: Math.min(openTimeoutMs, remaining),
+      });
     }
   }
 
   async function openAsset(record, options) {
     let current = new URL(record.url);
     for (let redirects = 0; ; redirects++) {
-      const response = await openUrl(current, { ...options, headers: DOWNLOAD_HEADERS });
+      const response = await openUrl(current, options);
       if (![301, 302, 303, 307, 308].includes(response.status)) return response;
       const location = response.headers.get('location');
       response.close?.();
@@ -173,9 +240,10 @@ function createDownloader({ openDirect = openHttps, loadNetwork = null } = {}) {
 
   async function download(record, destination, { signal } = {}) {
     validateReleaseRecord(record, { channel: record.channel });
-    const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const response = await openAsset(record, { signal: requestSignal });
+    const deadline = now() + downloadTimeoutMs;
+    const budget = Math.max(1, Math.floor(deadline - now()));
+    const bodySignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(budget)]) : AbortSignal.timeout(budget);
+    const response = await openAsset(record, { parentSignal: signal, bodySignal, deadline });
     if (response.status !== 200) {
       response.close?.();
       throw new DesktopUpdateError('http_error', 'desktop download HTTP ' + response.status);
@@ -215,7 +283,7 @@ function createDownloader({ openDirect = openHttps, loadNetwork = null } = {}) {
     let created = false;
     output.once('open', () => { created = true; });
     try {
-      await pipeline(response.stream, check, output, { signal: requestSignal });
+      await pipeline(response.stream, check, output, { signal: bodySignal });
     } catch (error) {
       if (created) await rm(destination, { force: true }).catch(() => {});
       throw error;

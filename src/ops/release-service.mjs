@@ -337,10 +337,12 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
         credentials: "omit", redirect: "error", headers: { Accept: "application/json" },
       });
       if (!response.ok) {
+        if (response.status === 404 || response.status === 410) throw new ReleaseError("release_missing");
         const limited = response.status === 429 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0");
         throw new ReleaseError(limited ? "rate_limited" : "http_error");
       }
       const item = parseJson(text);
+      if (!Array.isArray(item?.assets)) throw new ReleaseError("invalid_response");
       const parsed = parseRelease(item, { tag });
       if (!parsed) throw new ReleaseError("invalid_response");
       return { state: "ok", tag, release: releaseSummary(parsed), assets: parsed.assets, errorCode: null };
