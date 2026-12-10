@@ -64,11 +64,29 @@ function notSkipped(src) {
   return !src.split(/[\\/]/).some((part) => SKIP_NAMES.has(part));
 }
 
+// 悬空链接：链接本身还在，目标已经没了（skill 的 workbench 常拿 junction 指向
+// 另一个工程，工程一删链接就悬空）。dereference 复制要先 stat 目标，一个悬空
+// 链接就让整包失败；这种链接没有任何内容可以带走，直接跳过，包里不出现该条目。
+function isDanglingLink(src) {
+  try {
+    if (!lstatSync(src).isSymbolicLink()) return false;
+    // throwIfNoEntry 只把「目标确实不存在」判成悬空；目标在但读不了（EACCES 等）
+    // 仍然抛出去，让 cpSync 把真实原因报上来，不把故障伪装成一次静默跳过。
+    return statSync(src, { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
+}
+
 // dereference：Skills 仓库里可能有符号链接（如 skill 内指回自己 demos 目录的
 // workbench 链接）。Windows 上创建符号链接要特权，原样复制直接 EPERM；zip 包
 // 也装不下链接语义。复制链接目标的真实内容，导出包与导入落盘都是实体文件。
 function copyTree(src, dest) {
-  cpSync(src, dest, { recursive: true, dereference: true, filter: notSkipped });
+  cpSync(src, dest, {
+    recursive: true,
+    dereference: true,
+    filter: (entry) => notSkipped(entry) && !isDanglingLink(entry),
+  });
 }
 
 function within(path, root) {
