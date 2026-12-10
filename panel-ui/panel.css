@@ -2034,8 +2034,9 @@
   .data-import-drop-subtitle,.data-import-drop-file { color:var(--text-3); font-size:12px; overflow-wrap:anywhere; }
   /* 已读态的标题位摆的是文件名（数据，不是引导语）：等宽加粗，长名允许折行。
      拖拽中标题位临时改报「松开鼠标以替换配置包」——那是操作提示不是数据，
-     交回正文字体，别让它看着像一串代码。 */
-  .data-import-dropzone.is-read:not(.is-dragover) .data-import-drop-title { font-family:var(--font-mono); font-weight:700; max-width:100%; overflow-wrap:anywhere; }
+     交回正文字体，别让它看着像一串代码；换包读取中的「正在读取配置包…」同理，
+     同一句话在首读与换包时必须是同一副长相。 */
+  .data-import-dropzone.is-read:not(.is-dragover):not(.is-loading) .data-import-drop-title { font-family:var(--font-mono); font-weight:700; max-width:100%; overflow-wrap:anywhere; }
   .data-import-dropzone.is-dragover .data-import-drop-title { color:var(--accent); }
   .data-import-reselect { margin-top:4px; }
   #dataImportModal .modal-card { max-width:600px; }

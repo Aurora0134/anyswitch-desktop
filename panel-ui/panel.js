@@ -3855,6 +3855,7 @@ async function api(method, path, body, signal) {
       dropzone.hidden = false;
       dropzone.classList.remove("is-error", "is-dragover");
       dropzone.classList.remove("is-read");
+      dropzone.classList.remove("is-loading");
       // 空闲态：四行回到引导语 + 点击提示，状态行与计数收起。
       renderDropFacts({ status: "", title: "将配置包拖到此处", subtitle: "也可以点击此处选择文件", counts: "" });
       dropFile.textContent = ""; dropFile.hidden = true; reselectBtn.hidden = true;
@@ -3872,12 +3873,13 @@ async function api(method, path, body, signal) {
         // 回来，否则框里只剩一个文件名。
         loading = false;
         applyBtn.disabled = !ticket;
+        dropzone.classList.remove("is-loading");
         renderDropFacts(dropFacts(preview, previewName));
         modalError.hidden = false;
         show(modalError, "danger", text);
         return;
       }
-      resetDropzone(); loading = false; dropzone.classList.add("is-error"); dropTitle.textContent = text; dropSubtitle.textContent = ""; reselectBtn.hidden = false;
+      resetDropzone(); dropzone.classList.add("is-error"); dropTitle.textContent = text; dropSubtitle.textContent = ""; dropSubtitle.hidden = true; reselectBtn.hidden = false;
     }
     async function cleanupUpload(id) {
       if (!id) return;
@@ -3898,6 +3900,9 @@ async function api(method, path, body, signal) {
         dropFile.textContent = name;
         dropFile.hidden = !name;
       }
+      // 读取中：图标仍是包裹线稿（is-read 不动），只让标题让出等宽/加粗——同一句
+      // 「正在读取配置包…」在首读与换包时必须同一副长相。
+      dropzone.classList.add("is-loading");
       // 置在最后：resetDropzone 会把 loading 清掉，读取中态以这里为准。
       loading = true;
       openModal();
@@ -4007,6 +4012,7 @@ async function api(method, path, body, signal) {
       // 投放框本体和「重新选择」都留着。
       dropzone.hidden = false;
       dropzone.classList.remove("is-error");
+      dropzone.classList.remove("is-loading");
       dropzone.classList.add("is-read");
       loading = false;
       renderDropFacts(facts);
