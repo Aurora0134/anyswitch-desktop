@@ -3631,8 +3631,10 @@ async function api(method, path, body, signal) {
   // 高级选项页的数据搬迁（「配置迁移」卡）。导出与导入都只把「路径」交给后端，
   // 包体不过界面，所以十几 MB 的包也不受请求体上限影响。导入分两步：先读包回摘要
   // 与一次性票据，用户点「备份并导入」才写入；票据过期只能重选包，不做静默重试。
-  // 结构沿用本页其它设置卡的写法：两行 .modal-item、按钮收进行内右侧；状态色只由
-  // data-tone 决定。
+  // 结构：投放框读完包后仍在框内自证「这是什么包」——状态行、文件名、来源时间、
+  // 计数纵向叠，框外只留兼容性提示；Skills 段是一个「导入包内 Skills」勾选框 +
+  // 一行保存位置（勾选回答导不导，落点行回答导到哪，取消勾选整段落点收起）。
+  // 状态色只由 data-tone 决定。
   function createDataBundleController({ request, doc, notify = () => {}, errorText = (err, fallback) => err?.code || fallback, onImportApplied = () => {} }) {
     const get = (id) => doc.getElementById(id);
     const exportBtn = get("dataExportBtn");
@@ -3665,6 +3667,9 @@ async function api(method, path, body, signal) {
     let preview = null;
     // 已读态的标题位摆的是文件名（数据），拖拽离开时得原样还回去，所以记一份。
     let previewName = "";
+    // 读包请求在飞：框里此时只该有「正在读取配置包…」，标题与可读名都认这一态
+    // （换包时 is-read 还挂着，光看它会把标题报成旧包名）。
+    let loading = false;
     // Skills 落点：null = 跟随默认落点（已配仓库就是仓库本身，未配就是服务端给的
     // ~/.agents/skills）；非 null = 用户点「更改」选定的目录。勾选框只回答导不导，
     // 落点只回答导到哪，两者互不取消——旧版把它们做成互斥控件，才有「勾着却说不导入」。
@@ -3809,24 +3814,49 @@ async function api(method, path, body, signal) {
       showMeta(importMeta, "");
     }
 
-    // 标题位有两种身份：空闲态是引导语，已读态是文件名（数据）。拖拽 enter 会临时
-    // 占用它，leave 与复位必须按当前身份还回去——已读态下写死「将配置包拖到此处」，
-    // 拖一下就把「这是什么包」擦成空闲态，用户会以为包没了。
+    // 标题位有三种身份：空闲态是引导语，已读态是文件名（数据），读取中是进度话术。
+    // 拖拽 enter 会临时占用它，leave 与复位必须按当前身份还回去——已读态下写死
+    // 「将配置包拖到此处」，拖一下就把「这是什么包」擦成空闲态，用户会以为包没了。
     // 判据取投放框的 is-read 态而不是 preview 变量：写入失败后票据作废、preview 已
     // 置空，但框里那份包信息还在屏上，此时按屏上状态复位才不会前后矛盾。
+    // 投放框的可读名与屏上标题同一份：aria-label 写死一句，已读态就与内容对不上。
     const dropShowsPackage = () => dropzone.classList.contains("is-read");
+    function setDropTitle(text) {
+      dropTitle.textContent = text;
+      // 宿主没提供 setAttribute 时跳过：可读名不是渲染的必需品，不能因此拖垮整屏。
+      dropzone.setAttribute?.("aria-label", text);
+    }
     function syncDropTitle() {
-      dropTitle.textContent = dropShowsPackage() ? previewName : "将配置包拖到此处";
+      // 读取中优先于已读态：换包时 is-read 还挂着（旧包还在框里），标题不能报旧文件名。
+      setDropTitle(loading ? "正在读取配置包…" : dropShowsPackage() ? previewName : "将配置包拖到此处");
+    }
+    // 框内四行（状态行 / 标题 / 来源时间 / 计数）只有这一处写法：首次上屏、换包失败
+    // 把旧包原样还回来、空闲复位共用它，几份写法迟早会漂。空串等于收起该行。
+    function renderDropFacts({ status, title, subtitle, counts }) {
+      dropStatus.textContent = status; dropStatus.hidden = !status;
+      setDropTitle(title);
+      dropSubtitle.textContent = subtitle; dropSubtitle.hidden = !subtitle;
+      dropCounts.textContent = counts; dropCounts.hidden = !counts;
+    }
+    // 一份已读包在框里该是什么样（纯计算，不碰 DOM）。同一份数据只经这一遍转换：
+    // 换包失败时按仍活着的 preview 重算，结果与当初上屏的一字不差。
+    function dropFacts(result, name) {
+      const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
+      return {
+        status: "配置包已读取",
+        title: name,
+        subtitle: `${from}${timeText(result.createdAt)}`,
+        counts: countsText(result.counts),
+      };
     }
     function resetDropzone() {
+      loading = false;
       dragDepth = 0;
       dropzone.hidden = false;
-      dropzone.classList.remove("is-error");
-      dropzone.classList.remove("is-dragover");
+      dropzone.classList.remove("is-error", "is-dragover");
       dropzone.classList.remove("is-read");
-      syncDropTitle(); dropSubtitle.textContent = "也可以点击此处选择文件"; dropSubtitle.hidden = false;
-      dropStatus.textContent = ""; dropStatus.hidden = true;
-      dropCounts.textContent = ""; dropCounts.hidden = true;
+      // 空闲态：四行回到引导语 + 点击提示，状态行与计数收起。
+      renderDropFacts({ status: "", title: "将配置包拖到此处", subtitle: "也可以点击此处选择文件", counts: "" });
       dropFile.textContent = ""; dropFile.hidden = true; reselectBtn.hidden = true;
       modalMeta.hidden = true; applyBtn.hidden = true; modalError.hidden = true;
       // Skills 段整段收起：下一次预览由 showPreview 按包内有无 Skills 重新渲染。
@@ -3836,17 +3866,18 @@ async function api(method, path, body, signal) {
     }
     function setDropError(text) {
       if (preview) {
-        // 换包失败时旧预览仍完整在屏上（票据还能用）：错误只出在错误行，标题回到
-        // 已读态该有的文件名。旧代码把它写回「将配置包拖到此处」，读包失败后框里
-        // 明明还摆着旧包，用户会以为包已经没了；而读包期间留下的「正在读取配置包…」
-        // 也不能就这么挂着——那件事已经结束了。
+        // 换包失败时旧预览仍完整在屏上（票据还能用）：错误只出在错误行，框内四行按
+        // 旧包原样还回来。旧代码把标题写回「将配置包拖到此处」，读包失败后框里明明
+        // 还摆着旧包，用户会以为包已经没了；读包期间清掉的状态行/来源/计数也得跟着
+        // 回来，否则框里只剩一个文件名。
+        loading = false;
         applyBtn.disabled = !ticket;
-        syncDropTitle();
+        renderDropFacts(dropFacts(preview, previewName));
         modalError.hidden = false;
         show(modalError, "danger", text);
         return;
       }
-      resetDropzone(); dropzone.classList.add("is-error"); dropTitle.textContent = text; dropSubtitle.textContent = ""; reselectBtn.hidden = false;
+      resetDropzone(); loading = false; dropzone.classList.add("is-error"); dropTitle.textContent = text; dropSubtitle.textContent = ""; reselectBtn.hidden = false;
     }
     async function cleanupUpload(id) {
       if (!id) return;
@@ -3854,15 +3885,21 @@ async function api(method, path, body, signal) {
     }
     function showLoading(name) {
       if (preview) {
+        // 换包读取中：上一包的来源与计数已经不成立了，框里只留图标 + 读取中，
+        // 免得「配置包已读取」和「正在读取配置包…」同时挂在屏上。
         applyBtn.disabled = true;
         modalError.hidden = true;
+        renderDropFacts({ status: "", title: "正在读取配置包…", subtitle: "", counts: "" });
       } else {
+        // 首读：框里还没有任何包信息，四行只留读取中；文件名挂在 dropFile 这行
+        //（已读态它让位给标题位，这里仍有它的用处）。
         resetDropzone();
-        dropSubtitle.textContent = "";
+        renderDropFacts({ status: "", title: "正在读取配置包…", subtitle: "", counts: "" });
         dropFile.textContent = name;
         dropFile.hidden = !name;
       }
-      dropTitle.textContent = "正在读取配置包…";
+      // 置在最后：resetDropzone 会把 loading 清掉，读取中态以这里为准。
+      loading = true;
       openModal();
     }
     async function previewPath(zipPath, name, candidateUploadId, generation) {
@@ -3954,10 +3991,8 @@ async function api(method, path, body, signal) {
     }
 
     function showPreview(result, name) {
-      // 先完成包内字段的文案转换。转换失败时，原预览的 DOM 还没有被改动。
-      const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
-      const sourceLine = `${from}${timeText(result.createdAt)}`;
-      const counts = countsText(result.counts);
+      // 先把框内四行的文本全部算完再动 DOM：转换失败时原预览还完整挂在屏上。
+      const facts = dropFacts(result, name);
       // 框外只留兼容性提示：它讲的是「导入它会有什么后果」，与框内「包是什么」
       // 分属两层，混在一起会让已读态的信息多出一条警告、反而看不清包本身。
       const notices = (result.compatibilityNotices ?? []).filter(Boolean).join(" · ");
@@ -3973,13 +4008,8 @@ async function api(method, path, body, signal) {
       dropzone.hidden = false;
       dropzone.classList.remove("is-error");
       dropzone.classList.add("is-read");
-      dropStatus.textContent = "配置包已读取";
-      dropStatus.hidden = false;
-      dropTitle.textContent = name;
-      dropSubtitle.textContent = sourceLine;
-      dropSubtitle.hidden = false;
-      dropCounts.textContent = counts;
-      dropCounts.hidden = counts === "";
+      loading = false;
+      renderDropFacts(facts);
       dropFile.textContent = "";
       dropFile.hidden = true;
       reselectBtn.hidden = false;
@@ -4040,7 +4070,10 @@ async function api(method, path, body, signal) {
     }
 
     // 「恢复默认」把落点退回默认（已配仓库 = 仓库本身，未配 = ~/.agents/skills）。
+    // 写入失败后票据作废、preview 已置空，段里只是残影：没有可恢复的对象，直接不理
+    // （与 runCustomPick 同判，否则会把路径清成空串再挂一条误导注行）。
     function runCustomClear() {
+      if (!preview) return;
       skillsTarget = defaultSkillsTarget();
       syncSkillsTarget();
     }
@@ -4128,11 +4161,19 @@ async function api(method, path, body, signal) {
       dragDepth++;
       dropzone.classList.add("is-dragover");
       // 框里已经有一个包时再拖入是「替换」，不是「添加」。
-      dropTitle.textContent = dropShowsPackage() ? "松开鼠标以替换配置包" : "松开鼠标以添加配置包";
+      setDropTitle(dropShowsPackage() ? "松开鼠标以替换配置包" : "松开鼠标以添加配置包");
     });
     dropzone.addEventListener("dragover", (event) => { event.preventDefault(); });
     dropzone.addEventListener("dragleave", (event) => { event.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; dropzone.classList.remove("is-dragover"); syncDropTitle(); } });
-    dropzone.addEventListener("drop", (event) => { event.preventDefault(); dragDepth = 0; dropzone.classList.remove("is-dragover"); acceptDrop(event.dataTransfer); });
+    dropzone.addEventListener("drop", (event) => {
+      event.preventDefault();
+      dragDepth = 0;
+      dropzone.classList.remove("is-dragover");
+      // 先把标题还原再交给 acceptDrop：忙时 acceptDrop 直接返回，若不还原就停在
+      // 「松开鼠标以替换配置包」；放在它前面，后续的错误行/读取中文案才不会被覆盖。
+      syncDropTitle();
+      acceptDrop(event.dataTransfer);
+    });
     applyBtn.onclick = runApply;
     get("dataImportModalClose").onclick = closeModal;
     get("dataImportModalCancel").onclick = closeModal;
