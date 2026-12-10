@@ -2022,8 +2022,20 @@
   .data-import-dropzone:hover, .data-import-dropzone.is-dragover { border-color:var(--accent); background:var(--surface-hover); }
   .data-import-dropzone.is-error { border-color:var(--danger); }
   .data-import-drop-icon { width:40px; height:40px; fill:none; stroke:var(--accent); stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+  /* 两个图标讲两件事：空闲态是「往这里放」（上传箭头），已读态是「这是什么包」（包裹
+     线稿）。切换只认投放框的 is-read 一个开关，JS 不直接摸 svg——两枚图标不会出现
+     同时亮或同时灭的中间态。 */
+  .data-import-drop-icon-bundle { display:none; }
+  .data-import-dropzone.is-read .data-import-drop-icon { display:none; }
+  .data-import-dropzone.is-read .data-import-drop-icon-bundle { display:block; }
+  .data-import-drop-status { font-size:12px; font-weight:600; color:var(--accent); }
+  .data-import-drop-counts { font-size:11.5px; line-height:1.6; color:var(--text-3); overflow-wrap:anywhere; }
   .data-import-drop-title { color:var(--text); font-size:14px; font-weight:650; }
   .data-import-drop-subtitle,.data-import-drop-file { color:var(--text-3); font-size:12px; overflow-wrap:anywhere; }
+  /* 已读态的标题位摆的是文件名（数据，不是引导语）：等宽加粗，长名允许折行。
+     拖拽中标题位临时改报「松开鼠标以替换配置包」——那是操作提示不是数据，
+     交回正文字体，别让它看着像一串代码。 */
+  .data-import-dropzone.is-read:not(.is-dragover) .data-import-drop-title { font-family:var(--font-mono); font-weight:700; max-width:100%; overflow-wrap:anywhere; }
   .data-import-dropzone.is-dragover .data-import-drop-title { color:var(--accent); }
   .data-import-reselect { margin-top:4px; }
   #dataImportModal .modal-card { max-width:600px; }
@@ -2033,6 +2045,8 @@
   .data-bundle-status[data-tone="danger"] { color: var(--danger); }
   .data-bundle-meta { font-size: 11px; line-height: 1.6; color: var(--text-3); overflow-wrap: anywhere; }
   .data-bundle-meta:empty { display: none; }
+  /* 兼容性提示带 warn 色：它说的是「导入它会有什么后果」，与框内「包是什么」分开 */
+  .data-bundle-meta[data-tone="warn"] { color: var(--warn); }
   .data-bundle-note { font-size: 11.5px; line-height: 1.6; color: var(--text-3); }
   .data-bundle-note[data-tone="warn"] { color: var(--warn); }
   /* 备份位置：用户会照着这行去资源管理器里找，等宽字更易逐段核对 */
@@ -2056,16 +2070,21 @@
   .data-backup-del { background: transparent; border: none; color: var(--text-3); cursor: pointer; padding: 4px; border-radius: 4px; display: flex; align-items: center; justify-content: center; flex: none; }
   .data-backup-del:hover { color: var(--danger); background: var(--danger-soft); }
   .data-backup-del:disabled { opacity: .45; cursor: default; }
-  /* 导入弹窗里的 Skills 落点：仓库勾选是小字注释量级（不是正栏），路径等宽再小一档；
-     自选位置与勾选互斥——自选选到文件夹后勾选强制退出并锁定，锁定的点击在 JS 里
-     拦下弹报错，这里只负责把它画得不可点。 */
+  /* 导入弹窗里的 Skills 段：一个「导入包内 Skills」勾选框 + 一行保存位置。旧版把
+     「导入到仓库」勾选和「自选位置」并排摆又互相锁定，勾着却显示「不导入 Skills」，
+     用户看不出什么状态不导入；现在勾选只回答「导不导」，落点行只回答「导到哪」，
+     取消勾选整段落点收起，互斥锁定态连同 .is-locked 一并退场。
+     落点行缩进对齐勾选框文字；注行只在需要解释落点含义时出现，随段落一起收。 */
   .modal-item[hidden] { display: none; }
-  .data-skills-inline { padding: 12px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.5; }
-  .data-skills-inline label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-  .data-skills-inline input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
-  .data-skills-inline.is-locked label { opacity: .45; cursor: not-allowed; }
+  .data-skills-section { padding: 12px 0 0; }
+  .data-skills-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); cursor: pointer; }
+  .data-skills-check input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+  .data-skills-target { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 8px; padding-left: 20px; }
+  .data-skills-target-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1 1 auto; }
+  .data-skills-target-title { flex: none; font-size: 12px; color: var(--text-2); }
+  .data-skills-actions { display: flex; gap: 8px; flex: none; }
+  .data-skills-note { flex-basis: 100%; font-size: 11.5px; line-height: 1.5; color: var(--text-3); }
   .data-skills-path { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); overflow-wrap: anywhere; }
-  .data-skills-inline .data-skills-path { padding-left: 20px; }
   /* Claude Code 档位映射行：复用 .modal-number 的全部取值（底色/边框/焦点环都走
      主题 token），这里只把它从「右对齐的小数字框」改成「左对齐的模型名框」——
      不引入任何颜色声明，因此三套主题与亮暗都无需特化片段。 */

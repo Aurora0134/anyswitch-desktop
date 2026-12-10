@@ -3643,30 +3643,32 @@ async function api(method, path, body, signal) {
     const importMeta = get("dataImportMeta");
     const modal = get("dataImportModal");
     if (!exportBtn || !pickBtn || !modal) return { enter() {}, leave() {} };
-    const modalSummary = get("dataImportModalSummary");
     const modalMeta = get("dataImportModalMeta");
     const modalError = get("dataImportModalError");
     const dropzone = get("dataImportDropzone");
     const dropTitle = get("dataImportDropTitle");
     const dropSubtitle = get("dataImportDropSubtitle");
     const dropFile = get("dataImportDropFile");
+    const dropStatus = get("dataImportDropStatus");
+    const dropCounts = get("dataImportDropCounts");
     const reselectBtn = get("dataImportReselect");
     const applyBtn = get("dataImportApplyBtn");
-    const repoLine = get("dataSkillsRepoLine");
-    const repoLabel = get("dataSkillsRepoLabel");
-    const repoCheck = get("dataSkillsRepoCheck");
-    const repoPath = get("dataSkillsRepoPath");
-    const customItem = get("dataSkillsCustomItem");
-    const customPathLine = get("dataSkillsCustomPath");
-    const customPickBtn = get("dataSkillsCustomPickBtn");
-    const customClearBtn = get("dataSkillsCustomClearBtn");
-    const defaultItem = get("dataSkillsDefaultItem");
-    const defaultPathLine = get("dataSkillsDefaultPath");
-    const defaultPickBtn = get("dataSkillsDefaultPickBtn");
+    const skillsSection = get("dataSkillsSection");
+    const skillsCheck = get("dataSkillsCheck");
+    const skillsTargetRow = get("dataSkillsTargetRow");
+    const skillsTargetPath = get("dataSkillsTargetPath");
+    const skillsPickBtn = get("dataSkillsPickBtn");
+    const skillsResetBtn = get("dataSkillsResetBtn");
+    const skillsNote = get("dataSkillsNote");
 
     let ticket = null;
     let preview = null;
-    let customPath = null;
+    // 已读态的标题位摆的是文件名（数据），拖拽离开时得原样还回去，所以记一份。
+    let previewName = "";
+    // Skills 落点：null = 跟随默认落点（已配仓库就是仓库本身，未配就是服务端给的
+    // ~/.agents/skills）；非 null = 用户点「更改」选定的目录。勾选框只回答导不导，
+    // 落点只回答导到哪，两者互不取消——旧版把它们做成互斥控件，才有「勾着却说不导入」。
+    let skillsTarget = null;
     let busy = false;
     let applying = false;
     let uploadId = null;
@@ -3786,7 +3788,8 @@ async function api(method, path, body, signal) {
       }
       ticket = null;
       preview = null;
-      customPath = null;
+      previewName = "";
+      skillsTarget = null;
     }
     function openModal() { modal.classList.add("show"); }
     function openImportModal() {
@@ -3806,18 +3809,39 @@ async function api(method, path, body, signal) {
       showMeta(importMeta, "");
     }
 
+    // 标题位有两种身份：空闲态是引导语，已读态是文件名（数据）。拖拽 enter 会临时
+    // 占用它，leave 与复位必须按当前身份还回去——已读态下写死「将配置包拖到此处」，
+    // 拖一下就把「这是什么包」擦成空闲态，用户会以为包没了。
+    // 判据取投放框的 is-read 态而不是 preview 变量：写入失败后票据作废、preview 已
+    // 置空，但框里那份包信息还在屏上，此时按屏上状态复位才不会前后矛盾。
+    const dropShowsPackage = () => dropzone.classList.contains("is-read");
+    function syncDropTitle() {
+      dropTitle.textContent = dropShowsPackage() ? previewName : "将配置包拖到此处";
+    }
     function resetDropzone() {
       dragDepth = 0;
-      dropzone.hidden = false; dropzone.classList.remove("is-error", "is-dragover");
-      dropTitle.textContent = "将配置包拖到此处"; dropSubtitle.textContent = "也可以点击此处选择文件";
+      dropzone.hidden = false;
+      dropzone.classList.remove("is-error");
+      dropzone.classList.remove("is-dragover");
+      dropzone.classList.remove("is-read");
+      syncDropTitle(); dropSubtitle.textContent = "也可以点击此处选择文件"; dropSubtitle.hidden = false;
+      dropStatus.textContent = ""; dropStatus.hidden = true;
+      dropCounts.textContent = ""; dropCounts.hidden = true;
       dropFile.textContent = ""; dropFile.hidden = true; reselectBtn.hidden = true;
-      modalSummary.hidden = true; modalMeta.hidden = true; applyBtn.hidden = true; modalError.hidden = true;
-      repoLine.hidden = true; customItem.hidden = true; defaultItem.hidden = true;
+      modalMeta.hidden = true; applyBtn.hidden = true; modalError.hidden = true;
+      // Skills 段整段收起：下一次预览由 showPreview 按包内有无 Skills 重新渲染。
+      skillsSection.hidden = true; skillsCheck.checked = true;
+      skillsTargetRow.hidden = true; skillsNote.hidden = true; skillsResetBtn.hidden = true;
+      skillsTarget = null;
     }
     function setDropError(text) {
       if (preview) {
-        dropTitle.textContent = "将配置包拖到此处";
+        // 换包失败时旧预览仍完整在屏上（票据还能用）：错误只出在错误行，标题回到
+        // 已读态该有的文件名。旧代码把它写回「将配置包拖到此处」，读包失败后框里
+        // 明明还摆着旧包，用户会以为包已经没了；而读包期间留下的「正在读取配置包…」
+        // 也不能就这么挂着——那件事已经结束了。
         applyBtn.disabled = !ticket;
+        syncDropTitle();
         modalError.hidden = false;
         show(modalError, "danger", text);
         return;
@@ -3867,11 +3891,11 @@ async function api(method, path, body, signal) {
         setDropError("配置包未能读取，请重试。");
         return;
       }
-      // 新包完整上屏后才移交票据和上传 ID，再清理原预览。
+      // 新包完整上屏后才移交票据、上传 ID 与文件名，再清理原预览。
       ticket = result.token;
       preview = result;
+      previewName = name;
       uploadId = candidateUploadId;
-      customPath = null;
       if (previousTicket !== ticket) void releaseTicket(previousTicket);
       if (previousUploadId !== uploadId) void cleanupUpload(previousUploadId);
     }
@@ -3901,56 +3925,76 @@ async function api(method, path, body, signal) {
       if (!files.length) { setDropError("请选择 .zip 格式的配置包。"); return; }
       void handleFile(files[0]);
     }
-    // 自选位置与「导入到仓库」勾选互斥：自选一旦选到文件夹，勾选强制退出并锁定，
-    // 再点弹报错；清除自选后勾选恢复默认打上。锁定不置 disabled——禁用的控件
-    // 点不出任何反馈，用户只会以为坏了。
-    const repoLocked = () => customPath != null;
-    function syncRepoLock() { repoLine.classList.toggle("is-locked", repoLocked()); }
-    function repoLockGuard(ev) {
-      if (!repoLocked()) return;
-      ev?.preventDefault?.();
-      notify("已选择自选位置，与导入到仓库二选一；如需改回，请先清除自选位置", true);
+    // Skills 段只回答两个问题：勾选框回答「导不导」，落点行回答「导到哪」。
+    // 旧版把「导入到仓库」勾选和「自选位置」做成互斥控件（自选一有内容就强制退出
+    // 勾选并锁定，再点弹报错），勾着却显示「不导入 Skills」，用户看不出什么状态
+    // 不导入——那套锁定机制连同它的 toast 一起退场。
+    // 默认落点：已配仓库就是那个仓库，没配过就是服务端给的 ~/.agents/skills。
+    // 「默认」不是这里写死的路径，而是这次预览里服务端回报的那一份。
+    const defaultSkillsTarget = (result = preview) =>
+      String(result?.skillsRepoPath || result?.skillsDefaultPath || "");
+    function syncSkillsTarget(result = preview) {
+      const included = skillsCheck.checked;
+      // 取消勾选时整段落点收起（含注行），提交按 skip 落；重新勾上回到默认落点。
+      skillsTargetRow.hidden = !included;
+      if (!included) return;
+      const fallback = defaultSkillsTarget(result);
+      const target = skillsTarget || fallback;
+      skillsTargetPath.textContent = target;
+      const changed = Boolean(target) && target !== fallback;
+      // 落点被改到默认以外才需要「恢复默认」。注行讲「落到这里意味着什么」：
+      // 未配仓库时这个目录会变成仓库；已配仓库而落点改到别处时，主仓库指向不动
+      // （与 applyBundle 的改指规则一致）。
+      skillsResetBtn.hidden = !changed;
+      const note = result?.skillsRepoPath
+        ? (changed ? "不改动本机 Skills 仓库指向" : "")
+        : "导入后此目录会成为这台机器的 Skills 仓库";
+      skillsNote.textContent = note;
+      skillsNote.hidden = note === "";
     }
 
     function showPreview(result, name) {
       // 先完成包内字段的文案转换。转换失败时，原预览的 DOM 还没有被改动。
       const from = result.sourceComputer ? `来自 ${result.sourceComputer} · ` : "";
-      const summary = `已读取包内容：${from}${timeText(result.createdAt)}`;
-      const meta = [countsText(result.counts), ...(result.compatibilityNotices ?? [])].filter(Boolean).join(" · ");
+      const sourceLine = `${from}${timeText(result.createdAt)}`;
+      const counts = countsText(result.counts);
+      // 框外只留兼容性提示：它讲的是「导入它会有什么后果」，与框内「包是什么」
+      // 分属两层，混在一起会让已读态的信息多出一条警告、反而看不清包本身。
+      const notices = (result.compatibilityNotices ?? []).filter(Boolean).join(" · ");
       const hasSkills = Boolean(result.includes?.skills);
-      const hasRepo = hasSkills && Boolean(result.skillsRepoPath);
-      const repoPathText = hasRepo ? String(result.skillsRepoPath) : "";
-      const defaultPathText = hasSkills && !hasRepo ? String(result.skillsDefaultPath ?? "") : "";
 
       // 上一次导入的忙碌文案可能还挂在按钮上，新包进来先回到 idle 文案。
       applyBtn.textContent = "备份并导入";
       applyBtn.disabled = false;
       modalError.hidden = true;
-      show(modalSummary, "", summary);
-      modalSummary.hidden = false;
-      showMeta(modalMeta, meta);
-      modalMeta.hidden = false;
+      // 框内自证「这是什么包」：状态行 + 文件名 + 来源时间 + 计数，纵向一行行叠。
+      // 读完包后仍是投放区（再拖一个进来是「替换」），所以只换图标与文案，
+      // 投放框本体和「重新选择」都留着。
       dropzone.hidden = false;
-      dropTitle.textContent = "将配置包拖到此处";
-      dropSubtitle.textContent = "";
-      dropFile.textContent = name;
-      dropFile.hidden = !name;
+      dropzone.classList.remove("is-error");
+      dropzone.classList.add("is-read");
+      dropStatus.textContent = "配置包已读取";
+      dropStatus.hidden = false;
+      dropTitle.textContent = name;
+      dropSubtitle.textContent = sourceLine;
+      dropSubtitle.hidden = false;
+      dropCounts.textContent = counts;
+      dropCounts.hidden = counts === "";
+      dropFile.textContent = "";
+      dropFile.hidden = true;
       reselectBtn.hidden = false;
       applyBtn.hidden = false;
-      repoLine.hidden = true;
-      customItem.hidden = true;
-      defaultItem.hidden = true;
-      if (hasRepo) {
-        repoLine.hidden = false;
-        customItem.hidden = false;
-        repoPath.textContent = repoPathText;
-        repoCheck.checked = true;
-        repoLine.classList.remove("is-locked");
-        customPathLine.textContent = "尚未选择文件夹（不导入 Skills）";
-        customClearBtn.hidden = true;
-      } else if (hasSkills) {
-        defaultItem.hidden = false;
-        defaultPathLine.textContent = defaultPathText;
+      showMeta(modalMeta, notices);
+      modalMeta.hidden = notices === "";
+      // 包内没有 Skills 时整段不出：没包可导时摆一个开关，只会让人以为漏导了。
+      // 本机未配仓库时同样出勾选框（允许这次不导入），落点默认给 skillsDefaultPath。
+      skillsSection.hidden = !hasSkills;
+      skillsCheck.checked = true;
+      skillsTarget = hasSkills ? defaultSkillsTarget(result) : null;
+      if (hasSkills) {
+        syncSkillsTarget(result);
+      } else {
+        skillsTargetRow.hidden = true; skillsNote.hidden = true; skillsResetBtn.hidden = true;
       }
       openModal();
     }
@@ -3985,11 +4029,9 @@ async function api(method, path, body, signal) {
       try {
         const result = await request("POST", "/api/skills/repo/pick", {});
         if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
-        customPath = result.path;
-        customPathLine.textContent = customPath;
-        customClearBtn.hidden = false;
-        repoCheck.checked = false;
-        syncRepoLock();
+        // 选目录只改落点，不动勾选：勾选回答导不导，落点回答导到哪，两个问题各归各的控件。
+        skillsTarget = result.path;
+        syncSkillsTarget(pickedFor);
       } catch (err) {
         const detail = errorText(err, SKILLS_PICK_FAILURE);
         if (preview === pickedFor && !applying) notify(detail, true);
@@ -3997,46 +4039,29 @@ async function api(method, path, body, signal) {
       }
     }
 
+    // 「恢复默认」把落点退回默认（已配仓库 = 仓库本身，未配 = ~/.agents/skills）。
     function runCustomClear() {
-      customPath = null;
-      customPathLine.textContent = "尚未选择文件夹（不导入 Skills）";
-      customClearBtn.hidden = true;
-      repoCheck.checked = true;
-      syncRepoLock();
-    }
-
-    async function runDefaultPick() {
-      const pickedFor = preview;
-      if (!pickedFor || applying) return;
-      try {
-        const result = await request("POST", "/api/skills/repo/pick", {});
-        if (preview !== pickedFor || applying || result.cancelled || !result.path) return;
-        defaultPathLine.textContent = result.path;
-      } catch (err) {
-        const detail = errorText(err, SKILLS_PICK_FAILURE);
-        if (preview === pickedFor && !applying) notify(detail, true);
-        else reportSuppressedSkillsPickError(err, detail);
-      }
+      skillsTarget = defaultSkillsTarget();
+      syncSkillsTarget();
     }
 
     async function runApply() {
       if (busy || !ticket) return;
       const usedTicket = ticket;
       const usedPreview = preview;
+      // 界面只有一个勾选框 + 一个落点，服务端契约要四种模式：没勾 → skip；落点等于
+      // 本机已配仓库 → repo；未配仓库且等于默认落点 → default；其余 → custom。
+      // 映射在提交前一刻现算，不缓存「上次是什么模式」，勾选与落点怎么组合都不会漂。
       let decision = { skillsMode: "skip" };
-      if (usedPreview?.includes?.skills) {
-        if (usedPreview.skillsRepoPath) {
-          decision = repoCheck.checked
-            ? { skillsMode: "repo" }
-            : customPath
-              ? { skillsMode: "custom", skillsTarget: customPath }
-              : { skillsMode: "skip" };
-        } else {
-          const shown = defaultPathLine.textContent;
-          decision = shown === usedPreview.skillsDefaultPath
+      if (usedPreview?.includes?.skills && skillsCheck.checked) {
+        const repoPath = String(usedPreview.skillsRepoPath || "");
+        const fallback = defaultSkillsTarget(usedPreview);
+        const target = skillsTarget || fallback;
+        decision = repoPath && target === repoPath
+          ? { skillsMode: "repo" }
+          : !repoPath && target === fallback
             ? { skillsMode: "default" }
-            : { skillsMode: "custom", skillsTarget: shown };
-        }
+            : { skillsMode: "custom", skillsTarget: target };
       }
       applying = true;
       setBusy(true);
@@ -4065,7 +4090,8 @@ async function api(method, path, body, signal) {
         }
         ticket = null;
         preview = null;
-        customPath = null;
+        previewName = "";
+        skillsTarget = null;
         uploadId = null;
         modal.classList.remove("show");
         showCardLine(summaryLine, "ok", summary);
@@ -4097,18 +4123,28 @@ async function api(method, path, body, signal) {
     dropzone.addEventListener("click", (event) => { if (event.target === reselectBtn) return; runPick(); });
     dropzone.addEventListener("keydown", (event) => { if (event.target !== dropzone) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); runPick(); } });
     reselectBtn.onclick = (event) => { event.stopPropagation(); runPick(); };
-    dropzone.addEventListener("dragenter", (event) => { event.preventDefault(); dragDepth++; dropzone.classList.add("is-dragover"); dropTitle.textContent = "松开鼠标以添加配置包"; });
+    dropzone.addEventListener("dragenter", (event) => {
+      event.preventDefault();
+      dragDepth++;
+      dropzone.classList.add("is-dragover");
+      // 框里已经有一个包时再拖入是「替换」，不是「添加」。
+      dropTitle.textContent = dropShowsPackage() ? "松开鼠标以替换配置包" : "松开鼠标以添加配置包";
+    });
     dropzone.addEventListener("dragover", (event) => { event.preventDefault(); });
-    dropzone.addEventListener("dragleave", (event) => { event.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; dropzone.classList.remove("is-dragover"); dropTitle.textContent = "将配置包拖到此处"; } });
+    dropzone.addEventListener("dragleave", (event) => { event.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; dropzone.classList.remove("is-dragover"); syncDropTitle(); } });
     dropzone.addEventListener("drop", (event) => { event.preventDefault(); dragDepth = 0; dropzone.classList.remove("is-dragover"); acceptDrop(event.dataTransfer); });
     applyBtn.onclick = runApply;
     get("dataImportModalClose").onclick = closeModal;
     get("dataImportModalCancel").onclick = closeModal;
-    repoLabel.onclick = repoLockGuard;
-    repoCheck.onclick = repoLockGuard;
-    customPickBtn.onclick = runCustomPick;
-    customClearBtn.onclick = runCustomClear;
-    defaultPickBtn.onclick = runDefaultPick;
+    // 勾选只管「导不导」；取消时落点回到默认，重新勾上就落在默认位置。
+    // 写入失败后票据作废、preview 已置空，这一段只是残影，不再接受改动（与目录选择同判）。
+    skillsCheck.onchange = () => {
+      if (!preview) return;
+      if (!skillsCheck.checked) skillsTarget = defaultSkillsTarget();
+      syncSkillsTarget();
+    };
+    skillsPickBtn.onclick = runCustomPick;
+    skillsResetBtn.onclick = runCustomClear;
     // 初始显隐由控制器定，不靠 markup 上的 disabled：票据状态只有一处真相。
     setBusy(false);
     applyBtn.disabled = true; // 弹窗只能随预览打开，打开时才按票据放开
