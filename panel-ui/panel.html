@@ -2824,9 +2824,11 @@ if (window.panelStartupController) panelStartupPlay();
 </div>
 
 <!-- 导入配置包：包内容预览与 Skills 落点选择都在这个弹窗里确认（复用 .modal-overlay 体系）。
-     已配仓库时勾选收成小字注释行，自选位置常开、与勾选互斥——自选一旦选到文件夹，
-     勾选就强制退出并锁定（点它弹报错，清除自选后解锁）；未配过仓库时勾选行整段不出，
-     直接给默认落点。「备份并导入」单击即落定：写入前服务端先把整份数据备份一遍，
+     投放框读完包后仍是投放区：框内自证「这是什么包」——包裹线稿图标、状态行、文件名、
+     来源时间、计数，纵向一行行叠；框外只留兼容性提示，它讲的是「导入它会有什么后果」，
+     不是「包是什么」。Skills 段收成一个「导入包内 Skills」勾选框 + 一行保存位置：
+     勾选回答导不导，落点行回答导到哪，取消勾选整段落点收起（未配仓库时勾选框同样出现，
+     允许这次不导入）。「备份并导入」单击即落定：写入前服务端先把整份数据备份一遍，
      所以不再要二次确认，取消随时可点。 -->
 <div class="modal-overlay" id="dataImportModal">
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="dataImportModalTitle">
@@ -2839,39 +2841,35 @@ if (window.panelStartupController) panelStartupPlay();
     <div class="modal-body">
       <div class="data-import-dropzone" id="dataImportDropzone" role="button" tabindex="0" aria-label="将配置包拖到此处">
         <svg class="data-import-drop-icon" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 31V7m0 0-9 9m9-9 9 9M9 29v10h30V29"/></svg>
+        <svg class="data-import-drop-icon data-import-drop-icon-bundle" id="dataImportDropIconBundle" viewBox="0 0 48 48" aria-hidden="true"><path d="M33 18.8 15.1 8.48M42 32V16a4 4 0 0 0-2-3.46l-14-8a4 4 0 0 0-4 0l-14 8A4 4 0 0 0 6 16v16a4 4 0 0 0 2 3.46l14 8a4 4 0 0 0 4 0l14-8A4 4 0 0 0 42 32zM6.54 13.92 24 24.02l17.46-10.1M24 44.16V24"/></svg>
+        <div class="data-import-drop-status" id="dataImportDropStatus" hidden></div>
         <div class="data-import-drop-title" id="dataImportDropTitle">将配置包拖到此处</div>
         <div class="data-import-drop-subtitle" id="dataImportDropSubtitle">也可以点击此处选择文件</div>
         <div class="data-import-drop-file" id="dataImportDropFile" hidden></div>
+        <div class="data-import-drop-counts" id="dataImportDropCounts" hidden></div>
         <button type="button" class="btn btn-mini data-import-reselect" id="dataImportReselect" hidden>重新选择</button>
       </div>
-      <div class="data-bundle-status" id="dataImportModalSummary" hidden></div>
-      <div class="data-bundle-meta" id="dataImportModalMeta" hidden></div>
-      <div class="data-skills-inline" id="dataSkillsRepoLine" hidden>
-        <label id="dataSkillsRepoLabel">
-          <input type="checkbox" id="dataSkillsRepoCheck" checked>
-          导入到这台机器的 Skills 仓库
+      <!-- 兼容性提示留在框外：它讲的是「导入它会有什么后果」，与框内「包是什么」不是同一件事，
+           混进框里会让已读态的信息层多出一条警告，反而看不清包本身。 -->
+      <div class="data-bundle-meta" id="dataImportModalMeta" data-tone="warn" hidden></div>
+      <div class="data-skills-section" id="dataSkillsSection" hidden>
+        <label class="data-skills-check">
+          <input type="checkbox" id="dataSkillsCheck" checked>
+          导入包内 Skills
         </label>
-        <div class="data-skills-path" id="dataSkillsRepoPath"></div>
-      </div>
-      <div class="modal-item" id="dataSkillsCustomItem" hidden>
-        <div>
-          <div class="modal-item-title">自选位置</div>
-          <div class="data-skills-path" id="dataSkillsCustomPath">尚未选择文件夹（不导入 Skills）</div>
+        <div class="data-skills-target" id="dataSkillsTargetRow" hidden>
+          <div class="data-skills-target-main">
+            <span class="data-skills-target-title">保存位置</span>
+            <span class="data-skills-path" id="dataSkillsTargetPath"></span>
+          </div>
+          <div class="data-skills-actions">
+            <button type="button" class="btn btn-mini" id="dataSkillsResetBtn" hidden>恢复默认</button>
+            <button type="button" class="btn btn-mini" id="dataSkillsPickBtn">更改</button>
+          </div>
+          <div class="data-skills-note" id="dataSkillsNote" hidden></div>
         </div>
-        <div style="display:flex; gap:8px; flex:none;">
-          <button type="button" class="btn btn-mini" id="dataSkillsCustomClearBtn" hidden>清除</button>
-          <button type="button" class="btn btn-mini" id="dataSkillsCustomPickBtn">选择文件夹</button>
-        </div>
       </div>
-      <div class="modal-item" id="dataSkillsDefaultItem" hidden>
-        <div>
-          <div class="modal-item-title">Skills 保存位置</div>
-          <div class="data-skills-path" id="dataSkillsDefaultPath"></div>
-          <div class="modal-item-desc">导入后此目录会成为这台机器的 Skills 仓库</div>
-        </div>
-        <button type="button" class="btn btn-mini" id="dataSkillsDefaultPickBtn">更改位置</button>
-      </div>
-      <div class="data-bundle-status" id="dataImportModalError" data-tone="danger" hidden></div>
+      <div class="data-bundle-status" id="dataImportModalError" data-tone="danger" role="alert" hidden></div>
     </div>
     <div class="modal-foot">
       <button class="btn" id="dataImportModalCancel">取消</button>
