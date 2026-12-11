@@ -24,13 +24,14 @@ import { writeOpencodeConfig, opencodeConfigPath } from "../launchers/opencode-l
 import { writeGrokConfig, grokConfigPath } from "../launchers/grok-merge-config.mjs";
 import { writeWorkbuddyModels, workbuddyModelsPath } from "../launchers/workbuddy-merge-models.mjs";
 import { writeClaudeDesktopConfig, claudeDesktopProfileDir } from "../launchers/claude-merge-config.mjs";
+import { writeMcodeConfig, mcodeConfigPath } from "../launchers/mcode-merge-config.mjs";
 
 // --- 同步结果的机器可读摘要 -----------------------------------------------
 // 同步子进程除了人看的日志，还在 stdout 上打一行定长前缀的 JSON 摘要，面板靠它
-// 区分「整次没做成」和「个别端点没写进去」：十个端点里挂掉一个，不该让同步按钮
+// 区分「整次没做成」和「个别端点没写进去」：十一个端点里挂掉一个，不该让同步按钮
 // 整颗报红。端点名与字段名固定，前端按名字取用。claude 在同步面维护的是 3p 配置
 // 的静态密钥（模型仍经中继动态发现），写入手见 claude-merge-config.mjs 模块头。
-export const AGENT_ENDPOINTS = ["claude", "zcode", "dsh", "pi", "kimi", "qoder", "codex", "opencode", "grok", "workbuddy"];
+export const AGENT_ENDPOINTS = ["claude", "zcode", "dsh", "pi", "kimi", "qoder", "codex", "opencode", "grok", "workbuddy", "mcode"];
 export const SYNC_RESULT_PREFIX = "__ANYSWITCH_SYNC_RESULT__";
 
 // Codex 的模型目录每次同步都整份重写，而只改模型不动配置文本时 unchanged 为真，
@@ -348,6 +349,27 @@ export async function syncAllAgentConfigs({
   } catch (err) {
     results.claude = { ok: false, error: err.message };
     logger?.warn?.(`claude config sync failed: ${err.message}`);
+  }
+
+  // 11. MiniMax Code config.yaml sync（~/.minimax/config.yaml，MINIMAX_DATA_DIR /
+  // MAVIS_DATA_DIR 可改根）。mcode 本接入面仅桌面形态（官方另有 mcode CLI，未纳入
+  // 本车道）：无 shim、无终端托管，安装判定只认 MiniMax Code.exe，配置写入走
+  // custom_provider 的 anyswitch- 前缀命名空间，身份走 URL 段前缀
+  // /openai/mcode~<渠道>/v1。
+  try {
+    const mcodePath = mcodeConfigPath(writeBase);
+    const mcodeResult = !isAbsolute(mcodePath)
+      ? relativeHomeFailure(mcodePath)
+      : agentInstallState("mcode", base) === "absent"
+        ? skippedEndpointResult("mcode", logger)
+        : await writeMcodeConfig(store, port, token, root, mcodePath);
+    results.mcode = mcodeResult;
+    if (!mcodeResult.ok) {
+      logger?.warn?.(`mcode config.yaml not updated: ${mcodeResult.reason ?? "unknown"}`);
+    }
+  } catch (err) {
+    results.mcode = { ok: false, error: err.message };
+    logger?.warn?.(`mcode config sync skipped: ${err.message}`);
   }
 
   // 完整性守卫：AGENT_ENDPOINTS 登记的每个端点都必须有写手结果。写手块漏写

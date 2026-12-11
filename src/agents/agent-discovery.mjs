@@ -546,6 +546,16 @@ export function resolveWorkbuddyDesktopExecutable(base = process.env) {
   );
 }
 
+// MiniMax Code 官方桌面端（Electron 包，安装器默认落点，与 dsh/kimi/workbuddy
+// 三处桌面解析器同型）。安装判定只认它——官方另有 mcode CLI（@minimax-ai/code），
+// 未纳入本接入车道，不在判定面内。
+export function resolveMcodeDesktopExecutable(base = process.env) {
+  return join(
+    base.LOCALAPPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Local"),
+    "Programs", "MiniMax Code", "MiniMax Code.exe",
+  );
+}
+
 // agent-sync 闸门的安装形态表：每端点「任意一份形态在盘就算在装」的解析器清单。
 // 与 environment-service 的 CLIENTS 接线是同一批形态的两侧消费，改端点形态时
 // 两侧同步动；端点覆盖面由 agent-discovery.test.mjs 与 AGENT_ENDPOINTS 互钉。
@@ -569,6 +579,7 @@ export const AGENT_INSTALL_FORMS = Object.freeze({
   opencode: Object.freeze([resolveOpencodeExecutable]),
   grok: Object.freeze([resolveGrokExecutable]),
   workbuddy: Object.freeze([resolveWorkbuddyExecutable, resolveWorkbuddyDesktopExecutable]),
+  mcode: Object.freeze([resolveMcodeDesktopExecutable]),
 });
 
 // 端点在盘判定，三态："installed"（任一形态解析出一个存在的文件）／"absent"
