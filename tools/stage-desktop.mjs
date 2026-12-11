@@ -83,7 +83,7 @@ async function stageNode(env, nodeDir) {
 
 // Keep the separate Node service's native dependencies out of
 // electron-builder's dependency/rebuild scan.
-async function stageService(service, version) {
+export async function stageService(service, version) {
   for (const path of serviceFiles) await copy(join(root, path), join(service, path));
   await cp(join(root, 'src'), join(service, 'src'), { recursive: true, filter: async (src) => {
     const name = basename(src);

@@ -22,7 +22,8 @@
   "main": "desktop/main.cjs",
   "scripts": {
     "build:desktop": "node tools/build-desktop.mjs",
-    "stage:desktop": "node tools/build-desktop.mjs --stage-only"
+    "stage:desktop": "node tools/build-desktop.mjs --stage-only",
+    "dev-sync:desktop": "node tools/dev-sync-service.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
