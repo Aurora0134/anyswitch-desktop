@@ -730,7 +730,7 @@ async function api(method, path, body, signal) {
   // 这套分层只有取到 /api/agents 才算得出来，晚于首绘；刷新后取数落地前的那一帧
   // 由 panel.html 的 panelCardOrderPrepaint 按「上一次重排出来的卡序」画，真重排
   // 那一刻交棒回 DOM 顺序（见下方 reorderAgentCards 末段）。
-  const AGENT_CARD_ORDER = ["zcode", "claude", "dsh", "pi", "kimi", "opencode", "qoder", "codex", "grok", "workbuddy"];
+  const AGENT_CARD_ORDER = ["zcode", "claude", "dsh", "pi", "kimi", "opencode", "qoder", "codex", "grok", "workbuddy", "mcode"];
   const STANDBY_SINK_MS = 5000;
 
   // 每卡历史最大活动锚点：claude 会话整行退出后 payload 锚点会消失（relay
@@ -1067,6 +1067,7 @@ async function api(method, path, body, signal) {
     codex: (a) => renderCodex(a),
     grok: (a) => renderGrok(a),
     workbuddy: (a) => renderWorkbuddy(a),
+    mcode: (a) => renderMcode(a),
   };
 
   function syncRouteChainsVer() {
@@ -2731,6 +2732,61 @@ async function api(method, path, body, signal) {
       }
     } else {
       setInstanceCount("grok", 0);
+      empty.hidden = false;
+      metricsBlock.hidden = true;
+    }
+  }
+
+  // MiniMax Code：本接入面仅桌面形态（无终端启动入口），卡片形态与 Grok 同型
+  //（无分面副行）——渲染器逐行取 renderGrok 的骨架，只换 id 前缀。
+  function renderMcode(p) {
+    const modelBadgesList = $("mcodeModelBadgesList");
+    const errorBanner = $("mcodeErrorBanner");
+    const empty = $("mcodeEmpty");
+    const metricsBlock = $("mcodeMetricsBlock");
+
+    if (modelBadgesList) renderModelBadges(modelBadgesList, "mcode", p);
+
+    applyFaultBanner(p, errorBanner, $("mcodeErrorMsg"), $("mcodeErrorTime"));
+    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
+
+    if (p.status === "running") {
+      empty.hidden = true;
+      metricsBlock.hidden = false;
+      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
+
+      const m = p.metrics || {};
+      const sess = (p.sessions && p.sessions[0]) || {};
+      const tokens = m.tokens || sess.tokens || {};
+
+      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
+      const instances = Array.isArray(p.instances) ? p.instances : [];
+      setInstanceCount("mcode", instances.length);
+      renderInstanceRows({ prefix: "mcode", listEl: $("mcodeInstancesList"), instances, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
+      applyDetailFold("mcode");
+      gateAggregateRow("mcode", $("mcodeSessionRow"), instances.length);
+
+      $("mcodeSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
+      $("mcodeSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
+
+      const activeTag = $("mcodeActiveTag");
+      if (isGenerating) {
+        activeTag.hidden = false;
+      } else {
+        activeTag.hidden = true;
+      }
+
+      const activeList = p.activeModels || (p.currentModel ? [p.currentModel] : []);
+      const lastModelTag = $("mcodeLastModelTag");
+      if (activeList.length > 0) {
+        lastModelTag.textContent = "模型: " + activeList.join(", ");
+      } else if (p.lastModel) {
+        lastModelTag.textContent = "模型: " + p.lastModel;
+      } else {
+        lastModelTag.textContent = "模型: 待命";
+      }
+    } else {
+      setInstanceCount("mcode", 0);
       empty.hidden = false;
       metricsBlock.hidden = true;
     }
@@ -13068,7 +13124,7 @@ async function api(method, path, body, signal) {
       try {
         const data = await api("GET", "/api/agents");
         const agents = (data && data.agents) || [];
-        const labels = { zcode: "ZCode", claude: "Claude Code", dsh: "DeepSeek Harness", opencode: "OpenCode", pi: "Pi", kimi: "Kimi Code", qoder: "Qoder", codex: "Codex", grok: "Grok Build", workbuddy: "WorkBuddy" };
+        const labels = { zcode: "ZCode", claude: "Claude Code", dsh: "DeepSeek Harness", opencode: "OpenCode", pi: "Pi", kimi: "Kimi Code", qoder: "Qoder", codex: "Codex", grok: "Grok Build", workbuddy: "WorkBuddy", mcode: "MiniMax Code" };
         const busy = agents.filter((a) => {
           const generating = (a.metrics && a.metrics.activeRequests > 0) || a.activeRequests > 0;
           return generating || a.status === "running";
@@ -22864,7 +22920,7 @@ async function api(method, path, body, signal) {
   // node 为渠道或号池 id（池优先），model 为绑定上游模型。保存/删除走
   // /api/store/route-chain/save|delete，校验口径与 store-schema 对齐（1-8 节点、
   // node+model 组合不重复——同节点可绑定不同模型分别入链）。
-  const ROUTE_CHAIN_ENDPOINTS = ["claude", "zcode", "opencode", "pi", "kimi", "dsh", "qoder", "codex", "grok", "workbuddy"];
+  const ROUTE_CHAIN_ENDPOINTS = ["claude", "zcode", "opencode", "pi", "kimi", "dsh", "qoder", "codex", "grok", "workbuddy", "mcode"];
   const ROUTE_CHAIN_MAX_NODES = 8;
   const routeChainEndpointLabel = (id) => STATS_ENDPOINT_LABELS[id] || id;
 
@@ -23994,6 +24050,7 @@ async function api(method, path, body, signal) {
     zcode: "ZCode", claude: "Claude Code", dsh: "DeepSeek Harness",
     opencode: "OpenCode", pi: "Pi", kimi: "Kimi Code",
     qoder: "Qoder", codex: "Codex", grok: "Grok Build", workbuddy: "WorkBuddy",
+    mcode: "MiniMax Code",
   };
   const statsEndpointLabel = (id) => STATS_ENDPOINT_LABELS[id] || id || "未知端点";
 
@@ -26173,7 +26230,7 @@ async function api(method, path, body, signal) {
     pi: "var(--ep-pi)", kimi: "var(--ep-kimi)",
     opencode: "var(--ep-opencode)", qoder: "var(--ep-qoder)",
     codex: "var(--ep-codex)", grok: "var(--ep-grok)",
-    workbuddy: "var(--ep-workbuddy)",
+    workbuddy: "var(--ep-workbuddy)", mcode: "var(--ep-mcode)",
   };
   const SESSIONS_ENDPOINTS = AGENT_CARD_ORDER.map((id) => ({
     id,
