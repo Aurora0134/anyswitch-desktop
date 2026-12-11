@@ -58,10 +58,11 @@ import { readModelsJson } from "../launchers/pi-merge-models.mjs";
 import { dshManagedKeys, dshProfilePatchPaths, getYamlModule, dshYamlSchema } from "../launchers/dsh-merge-config.mjs";
 import { readQoderSettings, qoderSettingsPath, QODER_EDITIONS } from "../launchers/qoder-merge-config.mjs";
 import { workbuddyModelsPath } from "../launchers/workbuddy-merge-models.mjs";
+import { readMcodeCustomProviders, mcodeConfigPath } from "../launchers/mcode-merge-config.mjs";
 
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
 
-export const BYOK_IMPORT_AGENTS = Object.freeze(["zcode", "kimi", "codex", "opencode", "pi", "dsh", "qoder", "grok", "workbuddy"]);
+export const BYOK_IMPORT_AGENTS = Object.freeze(["zcode", "kimi", "codex", "opencode", "pi", "dsh", "qoder", "grok", "workbuddy", "mcode"]);
 
 const AGENT_NAMES = {
   zcode: "ZCode",
@@ -73,6 +74,7 @@ const AGENT_NAMES = {
   qoder: "Qoder",
   grok: "Grok Build",
   workbuddy: "WorkBuddy",
+  mcode: "MiniMax Code",
 };
 
 // The relay fingerprint an injected entry always carries (zcode-personal-config
@@ -495,6 +497,37 @@ function scanQoder(homeDir, sidecarIds) {
   return candidates;
 }
 
+// mcode: ~/.minimax/config.yaml 的 custom_provider 子树。只扫该子树——保留键名
+//（minimax/minimax_api/openai-codex/provider/custom_provider）不在子树内作键，
+// 天然不涉；app 托管 provider: 树（npm 形态）不是用户 BYOK 面，不扫。托管项识别
+// 凭 anyswitch- 键前缀（写入侧的命名空间），sidecar 只作补充。unparseable 抛
+//（读面 fail-closed），由 scanLocalConfigs 的逐端点 catch 接管。
+function scanMcode(homeDir, sidecarIds) {
+  const cfgPath = mcodeConfigPath({}, homeDir);
+  const entries = readMcodeCustomProviders(cfgPath); // {} when absent / no section
+  const candidates = [];
+  for (const [id, entry] of Object.entries(entries)) {
+    if (!isRecord(entry)) continue;
+    if (id.startsWith("anyswitch-") || sidecarIds.has(id)) continue;
+    const baseURL = entry.options?.baseURL;
+    if (typeof baseURL !== "string" || baseURL.length === 0) continue;
+    candidates.push({
+      sourceId: id,
+      sourcePath: cfgPath,
+      displayName: typeof entry.name === "string" && entry.name ? entry.name : id,
+      baseURL,
+      models: Object.entries(isRecord(entry.models) ? entry.models : {})
+        .filter(([, model]) => isRecord(model))
+        .map(([modelId, model]) => ({
+          id: modelId,
+          displayName: typeof model.name === "string" && model.name ? model.name : modelId,
+        })),
+      keySource: literalKey(entry.options?.apiKey),
+    });
+  }
+  return candidates;
+}
+
 function scanGrok(homeDir, sidecarIds) {
   const configPath = join(homeDir, ".grok", "config.toml");
   const preserved = stripGrokManagedTables(stripGrokManagedBlock(readGrokConfigToml(configPath)));
@@ -688,6 +721,7 @@ export function createByokImportService({
     qoder: () => scanQoder(homeDir, readSidecarIds(paths.root, "qoder")),
     grok: () => scanGrok(homeDir, readSidecarIds(paths.root, "grok")),
     workbuddy: () => scanWorkbuddy(homeDir, env, readSidecarIds(paths.root, "workbuddy")),
+    mcode: () => scanMcode(homeDir, readSidecarIds(paths.root, "mcode")),
   };
 
   async function scanLocalConfigs() {

@@ -53,6 +53,7 @@ import { MANAGED_BEGIN as KIMI_MANAGED_BEGIN, MANAGED_END as KIMI_MANAGED_END } 
 import { MANAGED_BEGIN as CODEX_MANAGED_BEGIN, MANAGED_END as CODEX_MANAGED_END } from "../launchers/codex-merge-config.mjs";
 import { MANAGED_BEGIN as GROK_MANAGED_BEGIN, MANAGED_END as GROK_MANAGED_END } from "../launchers/grok-merge-config.mjs";
 import { getYamlModule, dshYamlSchema, DSH_LLM_ENTRY_ID } from "../launchers/dsh-merge-config.mjs";
+import { spliceMcodeCustomProviderKey, mcodeConfigPath } from "../launchers/mcode-merge-config.mjs";
 import { ANYSWITCH_CHANNEL_NAME } from "../launchers/merge-common.mjs";
 import { desktopMirrorRoot, isDesktopClientGuardrailActive } from "../shared/desktop-client-guardrail.mjs";
 
@@ -105,6 +106,7 @@ const MANAGED_ID_PREFIXES = {
   // workbuddy 的托管 id 是 packChannelModelSlug 的 <渠道>~<模型>（或伪渠道的裸模型名），
   // 没有可用前缀；托管身份只由 url 的 workbuddy~ 段认（见 removeWorkbuddyEntry）。
   workbuddy: [],
+  mcode: ["anyswitch-"],
 };
 
 // Managed ids that are not prefix-shaped: the Anyswitch pseudo-channel's
@@ -933,6 +935,38 @@ async function removeDshEntry(entry, ctx) {
   ctx.writeFile(filePath, entry.agentId, exciseDshProvider(text, entry.sourceId, emptied));
 }
 
+// mcode：~/.minimax/config.yaml 的 custom_provider 子树里用户自建键的删除。
+// 文本手术用写手导出的 spliceMcodeCustomProviderKey（键子块删除、节空连节行
+// 删），落盘前复检新文本可解析且键已不在——行级拼接没落对位置就整条失败不动。
+async function removeMcodeEntry(entry, ctx) {
+  const filePath = entry.sourcePath || mcodeConfigPath(ctx.env);
+  if (!existsSync(filePath)) throw new RemovalError("entry-not-found", filePath);
+  const text = readFileSync(filePath, "utf8");
+  const yaml = await getYamlModule();
+  let parsed;
+  try {
+    parsed = yaml.load(stripBom(text));
+  } catch (error) {
+    throw new RemovalError("unparseable-source", `${filePath}: ${error.message}`);
+  }
+  const providers = isRecord(parsed) && isRecord(parsed.custom_provider) ? parsed.custom_provider : null;
+  if (!providers || !Object.hasOwn(providers, entry.sourceId)) {
+    throw new RemovalError("entry-not-found", `${entry.sourceId} in ${filePath}`);
+  }
+  assertEntryIdentity(entry, providers[entry.sourceId]?.options?.baseURL);
+  const next = spliceMcodeCustomProviderKey(text, entry.sourceId);
+  let reparsed;
+  try {
+    reparsed = yaml.load(stripBom(next));
+  } catch {
+    throw new RemovalError("unparseable-source", `${filePath}: splice output does not parse`);
+  }
+  if (isRecord(reparsed) && isRecord(reparsed.custom_provider) && Object.hasOwn(reparsed.custom_provider, entry.sourceId)) {
+    throw new RemovalError("unsupported-layout", `provider key "${entry.sourceId}" still present after splice`);
+  }
+  ctx.writeFile(filePath, entry.agentId, next);
+}
+
 // --- driver ------------------------------------------------------------------
 
 const HANDLERS = {
@@ -945,6 +979,7 @@ const HANDLERS = {
   qoder: removeQoderEntry,
   grok: removeGrokEntry,
   workbuddy: removeWorkbuddyEntry,
+  mcode: removeMcodeEntry,
 };
 
 function isUnder(path, root) {

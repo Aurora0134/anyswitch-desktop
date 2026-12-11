@@ -62,6 +62,7 @@ import * as piMerge from "../launchers/pi-merge-models.mjs";
 import { dshHomePath } from "../launchers/dsh-launcher.mjs";
 import * as dshMerge from "../launchers/dsh-merge-config.mjs";
 import * as workbuddyMerge from "../launchers/workbuddy-merge-models.mjs";
+import * as mcodeMerge from "../launchers/mcode-merge-config.mjs";
 
 // Placeholder port/token for the strip syncs: with an empty managed set no
 // provider entry is ever built, so neither value reaches a file. They exist
@@ -751,6 +752,23 @@ async function stripWorkbuddy(ctx) {
   return steps;
 }
 
+// mcode 的清理面只有 config.yaml 的托管命名空间：空 store 同步即完成收敛——
+// 文件在盘时按 anyswitch- 前缀删光托管键 + defaultModel 托管指针自愈（空集删行
+// 回落内置默认）；config.yaml 已不存在（用户先卸了 mcode）时写手的「空集收敛 +
+// ENOENT」分支跳过不建文件、只把 sidecar 清账——卸载动作绝不凭空新建空壳
+// config.yaml。无 prompt-block / skill-junction 步骤（mcode 无注入面，本机
+// ~/.minimax 实测无规则文件与用户级 skills 目录）；不删 config.yaml 本体
+//（app 自有文件，非我们创建）。
+async function stripMcode(ctx) {
+  const steps = [];
+  try {
+    steps.push(syncStep(await mcodeMerge.writeMcodeConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, mcodeMerge.mcodeConfigPath(ctx.env, ctx.homeDir))));
+  } catch (error) {
+    steps.push(stepFail("config-sync", error));
+  }
+  return steps;
+}
+
 // ─────────────────────────────────────────────────────────────
 // Endpoint registry + driver
 // ─────────────────────────────────────────────────────────────
@@ -766,6 +784,7 @@ const ENDPOINT_DEFS = Object.freeze([
   { id: "zcode", strip: stripZcode, sidecar: zcodeMerge.sidecarPath, shim: "zcode" },
   { id: "pi", strip: stripPi, sidecar: piMerge.sidecarPath, shim: "pi" },
   { id: "workbuddy", strip: stripWorkbuddy, sidecar: workbuddyMerge.sidecarPath, shim: "workbuddy" },
+  { id: "mcode", strip: stripMcode, sidecar: mcodeMerge.sidecarPath },
 ]);
 
 export const UNINSTALL_ENDPOINT_IDS = Object.freeze(ENDPOINT_DEFS.map((def) => def.id));

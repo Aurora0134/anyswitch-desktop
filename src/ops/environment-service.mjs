@@ -9,6 +9,7 @@ import {
   resolveQoderDesktopExecutable, resolveQoderCnCliLaunchExecutable, resolveQoderCnDesktopExecutable,
   resolveDshDesktopExecutable,
   resolveKimiDesktopExecutable, resolveWorkbuddyDesktopExecutable,
+  resolveMcodeDesktopExecutable,
 } from "../agents/agent-discovery.mjs";
 import { compareVersions, parseVersion } from "./version-check.mjs";
 
@@ -96,12 +97,15 @@ const CLIENTS = [
   // WorkBuddy：桌面壳为主形态，CLI 内核随安装包附带（不在 PATH）。主记录按
   // 契约是 CLI 安装记录，桌面端作为第二条记录由 inspectWorkbuddyDesktop 产出。
   ["workbuddy", "WorkBuddy", resolveWorkbuddyExecutable],
+  // MiniMax Code：本接入面仅桌面形态（官方另有 mcode CLI，未纳入本车道），
+  // 主记录即桌面端安装记录。
+  ["mcode", "MiniMax Code", resolveMcodeDesktopExecutable],
 ];
 
 // 只有桌面形态的端点：本地那条记录就是桌面端，inspect 走 kind="desktop" 分支
 // （版本从 app.asar 读）。dsh / kimi / codex / qoder / claude 是「CLI + 桌面端」
-// 两形态，不在此列。
-const DESKTOP_CLIENTS = new Set(["zcode"]);
+// 两形态，不在此列。mcode 同例——本接入面仅桌面形态，官方另有 CLI 未纳入。
+const DESKTOP_CLIENTS = new Set(["zcode", "mcode"]);
 
 // 原生二进制、没有 npm 包清单可读的安装记录：本地版本只认执行体自报的
 // --version（inspect 里的 probeVersion 分支），探不出来降级 not_runnable。
@@ -130,6 +134,8 @@ export const CLIENT_ENTRY_FORMS = Object.freeze({
   grok: Object.freeze(["CLI"]),
   // WorkBuddy 桌面壳为主入口，内置 CLI 随安装包附带（同一端点两种形态）。
   workbuddy: Object.freeze(["Desktop", "CLI"]),
+  // MiniMax Code 本接入面仅桌面形态（官方另有 mcode CLI，未纳入本车道）。
+  mcode: Object.freeze(["Desktop"]),
   // ZCode 桌面端是主形态；CLI 形态为显式配置制——没有官方发行渠道，仅在
   // 用户以 ZCODE_CLI_EXECUTABLE 指定入口时出现，不参团官方版本比对。
   zcode: Object.freeze(["Desktop", "CLI"]),
@@ -262,6 +268,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
         : id === "kimi-desktop" ? ["kimi-code-app"]
         : id === "workbuddy-desktop" ? ["@genie/workbuddy-desktop", "workbuddy-desktop"]
         : id === "qoder-cn" ? ["qoder-cn"]
+        : id === "mcode" ? ["@mmx-agent/electron"]
         : ["qoder"];
       return [pkg.name, pkg.productName].some((name) => typeof name === "string" && expected.includes(name.toLowerCase()))
         ? productVersion(pkg.version) : null;
