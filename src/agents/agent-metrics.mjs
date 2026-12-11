@@ -113,6 +113,7 @@ const RUN_ANCHOR_SCOPE = {
   opencode: "opencodePids",
   grok: "grokPids",
   workbuddy: "workbuddyPids",
+  mcode: "mcodePids",
 };
 
 // Sliding window of recent successful requests. TPS is computed from this
@@ -655,6 +656,9 @@ const AGENT_IMAGE_BUCKETS = [
   // --type= 辅助 / daemon / sidecar / agent 运行时）。
   // 镜像名只负责把整族收进桶；谁是会话由 workbuddy 桶分支的命令行谓词裁决。
   ["workbuddy.exe", "workbuddy"],
+  // MiniMax Code 官方桌面 Electron 包，'Kimi Code.exe' 同型：镜像名收家族进
+  // 桶，--type= 辅助进程由桶分支过滤（mcode 本接入面仅桌面形态，无 CLI 镜像）。
+  ["minimax code.exe", "mcode"],
   // The official DSH desktop app is Electron too, but its image name must not
   // in itself make a DSH session: the app spawns itself as the harness host,
   // and the desktop branch claims only the child that carries the host flag
@@ -1437,7 +1441,7 @@ export function parseDshConsoleQueryOutput(out) {
 //   可信模式常关。自进程与裸 node 脚本的命令行不带 node_modules，不入计数；
 //   unclaimedNodeRows === 0 的轮次，护栏逐位等价于不存在。
 function createEmptyProcessScan() {
-  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddySurfaceByPid: new Map(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map() };
+  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map() };
 }
 
 // Claude 桌面形态的镜像路径分型。桌面壳是 MSIX 应用（包名 Claude，
@@ -1809,6 +1813,20 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
       if (countsAsSession && !workbuddyIdlePrewarm(pid)) {
         result.workbuddy += 1;
         if (pid) result.workbuddyEnginePids.add(pid);
+      }
+    } else if (bucket === "mcode") {
+      // MiniMax Code 官方桌面 Electron 包（'Kimi Code.exe' 同型）：一个 app 一个
+      // 主进程，--type= 辅助子进程照 kimi 的口径只进家族集不计数；主进程即会话
+      // 宿主（网络请求出自它，连接属主反查与行 id 同键）。命令行整行读不出时只按
+      // 连续性认（qoder 的 priorCountedIn 形态：降级轮整轮没有命令行，凭镜像名
+      // 直接计数会把辅助进程全误算成会话）。
+      if (commandLine?.includes("--type=")) {
+        if (pid) result.mcodePids.add(pid);
+      } else if (isCommandLineUnreadable(commandLine) && !priorCountedIn(priorCounted, "mcode", pid)) {
+        // helper / unclassifiable row, skip
+      } else {
+        result.mcode += 1;
+        if (pid) result.mcodePids.add(pid);
       }
     } else if (bucket === "pi") {
       // pi 原生形态：镜像名即会话进程，accept-by-name 直接计数（无命令列的
@@ -3542,7 +3560,7 @@ export function createAgentMetricsCollector(options = {}) {
   // Served from the cached scan (≤ scan TTL old); an empty lineage table
   // (tasklist fallback path) yields empty ancestor lists — the panel then
   // cannot attribute and sessions stay plain shells.
-  const DETECTED_CLIENT_ENDPOINTS = ["codex", "dsh", "kimi", "claude", "opencode", "grok", "pi", "qoder", "workbuddy", "zcode"];
+  const DETECTED_CLIENT_ENDPOINTS = ["codex", "dsh", "kimi", "claude", "opencode", "grok", "pi", "qoder", "workbuddy", "zcode", "mcode"];
 
   // ── 提交窗在途桥（2026-11-17）：per-pid 非 background 在途请求计数 ──
   // socket 兜底家族（白名单见 late-socket-instance.mjs）的请求按「连接属主
@@ -4082,7 +4100,7 @@ export function createAgentMetricsCollector(options = {}) {
   // the late-attach mechanism and the PID housekeeping all work unmodified —
   // the desktop app points its gateway straight at the resident relay, so it
   // has no session reporter and the socket reverse lookup is its only identity.
-  const instanceBuckets = { dsh: new Map(), kimi: new Map(), opencode: new Map(), pi: new Map(), codex: new Map(), grok: new Map(), qoder: new Map(), claude: new Map(), workbuddy: new Map(), zcode: new Map() };
+  const instanceBuckets = { dsh: new Map(), kimi: new Map(), opencode: new Map(), pi: new Map(), codex: new Map(), grok: new Map(), qoder: new Map(), claude: new Map(), workbuddy: new Map(), zcode: new Map(), mcode: new Map() };
 
   // 会话行桶的家族在场状态（最近一次可信扫描）与连续缺席轮计数。行全灭后
   // per-row misses 表已无条目可推，家族回场判据按桶另行记账。三处消费：
