@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -59,16 +59,6 @@ async function collectFiles(dir, base = dir, acc = []) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) await collectFiles(join(dir, entry.name), base, acc);
     else if (entry.isFile()) acc.push(relative(base, join(dir, entry.name)).replaceAll(BACKSLASH, '/'));
-  }
-  return acc;
-}
-
-async function collectDirs(dir, base = dir, acc = []) {
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const full = join(dir, entry.name);
-    acc.push(relative(base, full).replaceAll(BACKSLASH, '/'));
-    await collectDirs(full, base, acc);
   }
   return acc;
 }
@@ -281,25 +271,38 @@ async function main() {
       console.log('干跑完成：未写入任何文件，buildId 将改为 ' + buildId + '。');
       return;
     }
-    const installedDirs = (await collectDirs(serviceRoot)).sort().reverse();
-    for (const file of toDelete) await rm(join(serviceRoot, file), { force: true });
-    let copied = 0;
+    // 只清理因删除而腾空的目录：取被删文件的各级祖先，自深向浅；非空与已不存在
+    // 都无需处理。原本就空的目录不在此列。（rm 不带 recursive 在目录上恒报
+    // EISDIR，不能用来试探目录是否为空。）
+    const emptied = new Set();
+    for (const file of toDelete) {
+      for (let dir = dirname(file); dir !== '.'; dir = dirname(dir)) emptied.add(dir);
+    }
+    let changed = 0;
+    const locked = file => '文件被占用（' + file + '）：请确认应用与内置终端已全部退出后重试。'
+      + (changed > 0 ? '已有 ' + changed + ' 个文件变动，安装目录处于新旧混合状态；确认退出后再次同步即可修复。' : '');
+    for (const file of toDelete) {
+      try {
+        await rm(join(serviceRoot, file), { force: true });
+        changed++;
+      } catch (error) {
+        if (error.code === 'EBUSY' || error.code === 'EPERM') refuse(locked(file));
+        throw error;
+      }
+    }
     for (const { file, current } of toCopy) {
       const destination = join(serviceRoot, file);
       try {
         await mkdir(dirname(destination), { recursive: true });
         await writeFile(destination, current);
-        copied++;
+        changed++;
       } catch (error) {
-        if (error.code === 'EBUSY' || error.code === 'EPERM') {
-          refuse('文件被占用（' + file + '）：请确认应用与内置终端已全部退出后重试。'
-            + (copied > 0 ? '已有 ' + copied + ' 个文件更新，安装目录处于新旧混合状态；确认退出后再次同步即可修复。' : ''));
-        }
+        if (error.code === 'EBUSY' || error.code === 'EPERM') refuse(locked(file));
         throw error;
       }
     }
-    for (const dir of installedDirs) {
-      await rm(join(serviceRoot, dir)).catch(error => {
+    for (const dir of [...emptied].sort().reverse()) {
+      await rmdir(join(serviceRoot, dir)).catch(error => {
         if (error.code !== 'ENOTEMPTY' && error.code !== 'ENOENT') throw error;
       });
     }
