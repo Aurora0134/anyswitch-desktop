@@ -28,8 +28,8 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 ┌───────────────────────────────┐  ┌────────────────────────────────────┐
 │  relay（127.0.0.1:47921）     │  │  端点配置写手（src/launchers/*）   │
 │  loopback HTTP 服务：鉴权/    │  │  把托管渠道写进各端点配置文件      │
-│  路由/协议转换/退避/流式转发  │  │  （zcode/dsh/pi/kimi/qoder/        │
-│  与稳定性监控                 │  │   codex/opencode/grok/workbuddy）  │
+│  路由/协议转换/退避/流式转发  │  │  （zcode/dsh/pi/kimi/qoder/codex/  │
+│  与稳定性监控                 │  │   opencode/grok/workbuddy/mcode）  │
 └───────────────────────────────┘  └────────────────────────────────────┘
         ▲                                   ▲
         └───────────────┬───────────────────┘
@@ -129,7 +129,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/version-check.mjs` / `src/ops/release-service.mjs` — 第三方客户端官方版本比较与查询，以及桌面版自更新的 GitHub Releases 发现（远端缓存 10 分钟、本地检测缓存 1 分钟）。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
 - `src/relay/relay-process-manager.mjs` — relay 生命周期管理（探针探测、状态查询）。
-- `src/agents/agent-sync.mjs` — store 变更毫秒级同步下游 agent 配置（zcode/dsh/pi/kimi/qoder/codex/opencode/grok/workbuddy）。
+- `src/agents/agent-sync.mjs` — store 变更毫秒级同步下游 agent 配置（zcode/dsh/pi/kimi/qoder/codex/opencode/grok/workbuddy/mcode）。
 - `src/relay/relay-settings.mjs` — 持久设置（`%LOCALAPPDATA%\Anyswitch Desktop\settings.json`，原子写）：keep-alive（`mode: "off" | "on"`、`maxRetries`、`backoffMs`、`endpoints`）、`updateChannel`、Claude 四档接管开关（`claudeTierMappingsEnabled`）、bypassPermissions 启动开关（`claudeBypassPermissions`）、运行日志总开关（`loggingEnabled`）、最低显示级别（`logLevel`）与上游密钥缓存开关（`credentialCacheEnabled`）等，由现读闸门即时生效、不按 mtime 缓存。
 - `src/agents/instance-socket-owner.mjs` — relay 侧 socket→PID 兜底数据源：解析 netstat 输出维护「连接对端端口 → 客户端进程 PID」缓存，openai 服务器在请求无 `x-agent-instance` 头时用它合成 `<agentId>-<PID>` 实例 id。
 - `src/ops/autostart.mjs` / `src/ops/desktop-shortcut.mjs` — 桌面版开机登录任务（**Anyswitch Desktop Panel**）与桌面快捷方式（**Anyswitch Desktop.lnk**）管理。
@@ -145,7 +145,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/launchers/qoder-cdp-refresh.mjs` — Qoder 模型目录重载：带只绑 127.0.0.1 的 DevTools 端口拉起并通知渲染进程重载目录（尽力而为，不阻塞启动）。
 - opencode 启动器经 `writeOpencodeConfig` 同步 `~/.config/opencode/opencode.json`、注入 `ANYSWITCH_AGENT_INSTANCE`（`<cwd基名>-<launcher pid>`），直启无该环境变量时由 relay 走 socket→PID 兜底。
 - 消费侧（collector.startRequest 内的 `normalizeInstanceId`）按进程血缘将 `<cwd基名>-<launcher pid>` 归一为规范的 `<agentId>-<客户端pid>`。
-- `src/launchers/kimi-merge-config.mjs` / `zcode-merge-config.mjs` / `dsh-merge-config.mjs` / `pi-merge-models.mjs` / `qoder-merge-config.mjs` / `opencode-merge-config.mjs` / `grok-merge-config.mjs` / `workbuddy-merge-models.mjs` — 各家客户端配置合并（直接写入真实用户配置目录；未显式传入沙箱覆盖时与 Web 版生产直管路径一致）。
+- `src/launchers/kimi-merge-config.mjs` / `zcode-merge-config.mjs` / `dsh-merge-config.mjs` / `pi-merge-models.mjs` / `qoder-merge-config.mjs` / `opencode-merge-config.mjs` / `grok-merge-config.mjs` / `workbuddy-merge-models.mjs` / `mcode-merge-config.mjs` — 各家客户端配置合并（直接写入真实用户配置目录；未显式传入沙箱覆盖时与 Web 版生产直管路径一致）。
 - `src/launchers/codex-merge-config.mjs` — codex 客户端配置合并：写入 `~/.codex/config.toml` 的 `[model_providers.anyswitch-*]` 表并生成模型目录 `~/.codex/model-catalogs/anyswitch-models.json`（模板取自 `codex-model-catalog-template.json`）。
 - `src/launchers/merge-common.mjs` — sidecar 读写契约：记录 anyswitch 托管了哪些条目，解除托管时据此精确剥离、不碰用户自有条目。
 - 不经启动器直接启动客户端（例如在终端里跑 `kimi`）时，直连请求由 relay 侧 socket→PID 兜底归组，实例 id 形如 `kimi-<PID>`。

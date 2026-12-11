@@ -892,7 +892,8 @@ export async function startResidentRelay(options = {}) {
   }
 
   // Initial sync of all agent configs (zcode, dsh, pi, kimi, qoder, codex,
-  // opencode, grok).
+  // opencode, grok, claude, workbuddy, mcode) — the list had gone stale here
+  // (claude/workbuddy never made it in; mcode rounds it to the full eleven).
   // Spawned as a child process so the merge logic always loads from disk —
   // catalog-writer fixes take effect on the next sync without restarting
   // this resident host.

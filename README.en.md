@@ -50,6 +50,7 @@ Anyswitch Desktop provides config synchronization, environment detection, or lau
 | Qoder | CLI / Desktop | [qoder-launcher.mjs](src/launchers/qoder-launcher.mjs) · [qoder-merge-config.mjs](src/launchers/qoder-merge-config.mjs) |
 | Grok Build | CLI | [grok-launcher.mjs](src/launchers/grok-launcher.mjs) · [grok-merge-config.mjs](src/launchers/grok-merge-config.mjs) |
 | WorkBuddy | Desktop / CLI | [workbuddy-launcher.mjs](src/launchers/workbuddy-launcher.mjs) · [workbuddy-merge-models.mjs](src/launchers/workbuddy-merge-models.mjs) |
+| MiniMax Code | Desktop | [mcode-merge-config.mjs](src/launchers/mcode-merge-config.mjs) |
 
 Note: ZCode CLI requires your own CLI distribution with `ZCODE_CLI_EXECUTABLE` pointing to its `bin\zcode.mjs` entry point.
 
