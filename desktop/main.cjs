@@ -539,7 +539,14 @@ async function launchDesktop({
       handlePanelLoadFailure(current, error);
       return false;
     });
-    const restored = options.startRelay ? restoreRelay().then(() => true, error => {
+    // --start-relay is the updater's relay-resume signal; the login autostart
+    // path has no flag, so the runtime's persisted ledger ("was the relay
+    // running when the desktop last stopped?") is what makes the relay boot
+    // with the desktop. restoreRelay's failure path stays an error report +
+    // panel-visible stopped state — the user retries from the panel.
+    const restoreRelayIntent = options.startRelay
+      || runtime.shouldRestoreRelayOnBoot?.() === true;
+    const restored = restoreRelayIntent ? restoreRelay().then(() => true, error => {
       if (!shutdownTask) report(error);
       return false;
     }) : true;
