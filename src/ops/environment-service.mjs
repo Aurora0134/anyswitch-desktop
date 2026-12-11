@@ -576,7 +576,12 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
           // zcode 与 qoder 同型（同一端点 id 下挂 CLI 形态安装记录），但桌面是它
           // 的主形态：desktop 守 index 0 是有意为之，CLI 记录只追加在后。
           ? [inspect(id, "desktop", resolver), inspectZcodeCli()]
-          : [inspect(id, DESKTOP_CLIENTS.has(id) ? "desktop" : "cli", resolver),
+          : [inspect(id, DESKTOP_CLIENTS.has(id) ? "desktop" : "cli", resolver,
+              // mcode 没有可核验的官方版本源（release-service 与 panel.mjs 的
+              // latest 白名单都未登记，官方发布通道文件可用后补），remoteId 置
+              // null＝zcode CLI / workbuddy 同一条纪律：关于页不为它发查询，行
+              // 内呈现「自带更新」而不是「查询失败」。
+              ...(id === "mcode" ? [{ remoteId: null }] : [])),
             ...(desktopInstallations[id] ? [desktopInstallations[id]()] : []),
             // 同一形态的附加组件：dsh 的终端插件 dsh-tui 追加在两条主记录之后，
             // 前两条（harness CLI、桌面端）的顺序与语义都不动。
