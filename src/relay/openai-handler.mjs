@@ -444,11 +444,23 @@ export function createOpenAIHandler(deps) {
 
     const urls = buildUpstreamURLs(provider, "/chat/completions");
 
-    // options.overrideBody replaces the request body wholesale — the keep-alive
+    // options.overrideBody replaces the request body's CONTENT — the keep-alive
     // loop's resume path re-issues the same upstream with the partial output
     // appended (see runStreamWithKeepAlive), and must not re-run this
     // function's own input-body plumbing on the stitched body.
-    const sourceBody = options.overrideBody !== undefined ? options.overrideBody : body;
+    //
+    // The MODEL is not part of that override: the chain plan binds each node's
+    // concrete model onto `body` (the virtual id — "auto" or a virtual model
+    // name — never reaches an upstream), so a stitched body still carrying the
+    // client-visible id would ask the upstream for a model it does not have.
+    // The upstream answers 404, the chain reads that as a node-level fault
+    // (any 4xx is one), the resume dies, and the node is blamed for a fault
+    // the relay made itself — which also latches the demotion. Re-binding
+    // body.model keeps the node's model on the resume; the classic and pool
+    // paths carry the same model in both bodies, so nothing changes there.
+    const sourceBody = options.overrideBody !== undefined
+      ? { ...options.overrideBody, model: body.model }
+      : body;
     const normalizedBody = normalizeToolCallArguments(stripUnusableToolCalls(normalizeDeveloperRole(sourceBody)));
     const withUsage = normalizedBody.stream === true
       ? {
