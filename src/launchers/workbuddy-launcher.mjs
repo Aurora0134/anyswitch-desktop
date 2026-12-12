@@ -31,7 +31,7 @@ import { loadOrGenerateToken } from "./pi-relay-token.mjs";
 import { createAgentMetricsCollector, createSessionReporter, INSTANCE_ID_MAX_LEN } from "../agents/agent-metrics.mjs";
 import { createUsageJournal } from "../shared/usage-journal.mjs";
 import { writeWorkbuddyModels, workbuddyModelsPath, workbuddyConfigRoot } from "./workbuddy-merge-models.mjs";
-import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, loadNativeSyncToken } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 import { resolveWorkbuddyExecutable } from "../agents/agent-discovery.mjs";
 import { compareVersions, parseVersion } from "../ops/version-check.mjs";
 export { resolveWorkbuddyExecutable, workbuddyModelsPath, workbuddyConfigRoot };
@@ -210,20 +210,17 @@ export async function runWorkbuddyLauncher({
   try {
     // Best-effort config sync. Errors are logged but never block the launch —
     // WorkBuddy can still start with a stale or hand-written models.json.
-    try {
-      const loaded = loadStoreFn();
-      if (!loaded.ok) {
-        log("warning: Anyswitch store could not be read; workbuddy models.json not updated");
-      } else {
-        const syncToken = relay
-          ? relay.token
-          : loadNativeSyncToken({ loadToken, root: relayDataRoot(base), endpoint: "workbuddy", log });
-        if (syncToken) {
+    if (relay) {
+      try {
+        const loaded = loadStoreFn();
+        if (!loaded.ok) {
+          log("warning: Anyswitch store could not be read; workbuddy models.json not updated");
+        } else {
           const sidecarRoot = relayDataRoot(base);
           const writeResult = await writeConfig(
             loaded.store,
-            relay ? relay.port : RELAY_PORT,
-            syncToken,
+            relay.port,
+            relay.token,
             sidecarRoot,
             workbuddyModelsPath(base),
           );
@@ -233,9 +230,9 @@ export async function runWorkbuddyLauncher({
             log(`workbuddy models.json updated`);
           }
         }
+      } catch (syncErr) {
+        log(`warning: workbuddy config sync failed: ${syncErr.message}`);
       }
-    } catch (syncErr) {
-      log(`warning: workbuddy config sync failed: ${syncErr.message}`);
     }
 
     const env = relay
@@ -278,8 +275,7 @@ export function realSpawnWorkbuddy({ env, args, onPid = () => {}, node, cli, spa
 export async function main(argv = process.argv.slice(2), deps = {}) {
   return runWorkbuddyLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? ((store, port, token, sidecarRoot, modelsPath) =>
-      writeWorkbuddyModels(store, port, token, sidecarRoot, modelsPath)),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeWorkbuddyModels),
     loadStore: deps.loadStore ?? loadStore,
     loadToken: deps.loadToken ?? ((root) => loadOrGenerateToken(root)),
     createTracker: deps.createTracker ?? (({ token }) => {

@@ -77,8 +77,8 @@ export function readSidecar(root) {
   return readSidecarFile(sidecarPath(root));
 }
 
-export function writeSidecar(root, providerIds) {
-  writeSidecarFile(sidecarPath(root), providerIds);
+export function writeSidecar(root, providerIds, state) {
+  writeSidecarFile(sidecarPath(root), providerIds, state);
 }
 
 // ── 数据根解析 ──────────────────────────────────────────────────────────────
@@ -465,7 +465,7 @@ export function mergeMcodeConfigText(text, managedEntries, aggregateManagedKey =
   return mergeMcodeConfigDetailed(text, managedEntries, aggregateManagedKey).text;
 }
 
-function mergeMcodeConfigDetailed(text, managedEntries, aggregateManagedKey = null) {
+function mergeMcodeConfigDetailed(text, managedEntries, aggregateManagedKey = null, nativeModel = null) {
   const originalText = typeof text === "string" ? text : "";
   // fail-closed：unparseable 语料在这里抛 UnparseableMcodeConfigError。
   const originalParsed = parseMcodeConfigText(originalText, "<mcode config text>");
@@ -551,6 +551,10 @@ function mergeMcodeConfigDetailed(text, managedEntries, aggregateManagedKey = nu
       const decision = decideDefaultModel(parsed.scalar, { managedEntries: entries, serviceKeys, providerTreeKeys });
       if (decision === "keep") {
         defaultModelAction = "keep";
+      } else if (decision === "delete" && typeof nativeModel === "string" && nativeModel) {
+        const glued = parsed.comment !== "" && !/^[ \t]/.test(parsed.comment);
+        lines[dmIndex] = parsed.prefix + yamlScalar(nativeModel) + (glued ? " " : "") + parsed.comment;
+        defaultModelAction = { value: nativeModel };
       } else if (decision === "delete") {
         lines.splice(dmIndex, 1);
         defaultModelAction = "delete";
@@ -690,9 +694,11 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
   }
   const managedProviders = extractManagedProviders(store);
   const autoChannel = deriveAnyswitchChannel(store, MCODE_AGENT_ID);
-  const previousManaged = readSidecar(sidecarRoot).providers;
+  const previous = readSidecar(sidecarRoot);
+  const previousManaged = previous.providers;
   // 空库早退（早退不动 sidecar）。
-  if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
+  const noHistory = Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0;
+  if (noHistory && !existsSync(cfgPath)) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };
   }
   // 数据根闸门：新装未跑不建根——config.yaml 是 app 生成态，抢建会与 app 首跑
@@ -705,6 +711,7 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
   const hasManagedThisRound = Object.keys(managedProviders).length > 0 || autoChannel !== null;
   try {
     text = readFileSync(cfgPath, "utf8");
+    if (noHistory && !text.includes(MANAGED_PREFIX)) return { ok: true, unchanged: true };
   } catch (error) {
     if (error?.code === "ENOENT") {
       if (!hasManagedThisRound) {
@@ -732,7 +739,7 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
 
   let merged;
   try {
-    merged = mergeMcodeConfigDetailed(text, managedEntries, aggregateManagedKey);
+    merged = mergeMcodeConfigDetailed(text, managedEntries, aggregateManagedKey, previous.nativeModel);
   } catch (error) {
     // fail-closed：unparseable 语料绝不当作空文件覆写。
     if (error?.code === "UNPARSEABLE_MCODE_CONFIG") {
@@ -740,6 +747,10 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
     }
     throw error;
   }
+  const original = merged.originalParsed?.defaultModel;
+  const nativeModel = typeof original === "string" && /^(?:custom_provider:)?anyswitch-/.test(original)
+    ? previous.nativeModel : original;
+  const state = hasManagedThisRound && typeof nativeModel === "string" ? { nativeModel } : {};
   const spliceVerify = verifyMcodeSplice(text, merged.text, managedEntries, merged.defaultModelAction);
   if (!spliceVerify.ok) {
     return { ok: false, unchanged: true, reason: `mcode config splice verification failed: ${spliceVerify.detail}` };
@@ -747,7 +758,7 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
 
   // unchanged 短路：不写不备份，sidecar 照常续账。
   if (contentHash(merged.text) === contentHash(text)) {
-    writeSidecar(sidecarRoot, Object.keys(providers));
+    writeSidecar(sidecarRoot, Object.keys(providers), state);
     return { ok: true, unchanged: true };
   }
 
@@ -764,6 +775,6 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
     return { ok: false, reason: "post-write verification failed" };
   }
 
-  writeSidecar(sidecarRoot, Object.keys(providers));
+  writeSidecar(sidecarRoot, Object.keys(providers), state);
   return { ok: true, unchanged: false };
 }

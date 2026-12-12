@@ -16,6 +16,7 @@
 // configuration instead of exiting: nothing is injected, nothing is stripped,
 // and one stderr line says the session is not routed through Anyswitch.
 
+import { nativeModelState, restoreNativeModel } from "./native-model.mjs";
 import { spawn } from "node:child_process";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,8 @@ export async function writeKimiConfig(store, port, token, sidecarRoot, configPat
   // 最后一个渠道被删空时也要走完合并：上一轮写进 config.toml 的托管块只能
   // 靠 sidecar 记住——它记录的是上一轮托管了哪些渠道，为空才说明确实没有
   // 残留需要清理，这时早退才是安全的。
-  const previousManaged = readSidecar(sidecarRoot).providers;
+  const previous = readSidecar(sidecarRoot);
+  const previousManaged = previous.providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };
   }
@@ -79,9 +81,11 @@ export async function writeKimiConfig(store, port, token, sidecarRoot, configPat
     }
     throw error;
   }
+  const state = merged.managed.length ? nativeModelState("kimi", existing, previous, merged) : {};
+  if (!merged.managed.length) merged.text = restoreNativeModel("kimi", merged.text, previous);
   const writeResult = writeKimiConfigToml(configPath, merged.text);
   if (writeResult.ok) {
-    writeSidecar(sidecarRoot, merged.managed);
+    writeSidecar(sidecarRoot, merged.managed, state);
   }
   if (writeResult.ok && merged.thinking) {
     return { ...writeResult, thinking: merged.thinking.status };

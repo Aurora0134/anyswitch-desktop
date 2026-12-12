@@ -1,6 +1,6 @@
 // Shared sidecar read/write for the per-agent merge modules
 // (kimi/zcode/dsh/pi/qoder). The on-disk contract is one JSON object
-// { "providers": [ids…] } — ids sorted, 2-space indent, trailing newline —
+// { "providers": [ids…], ...native selections } — ids sorted, 2-space indent, trailing newline —
 // written through atomicWriteFile so a crash never leaves a half-written
 // sidecar. The sidecar is a cache of "what we injected last time", never user
 // data, so a missing or corrupt file reads back as an empty managed list
@@ -28,11 +28,11 @@ export function readSidecar(path) {
   }
 }
 
-export function writeSidecar(path, providerIds) {
+export function writeSidecar(path, providerIds, state = {}) {
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFile(
     path,
-    JSON.stringify({ providers: [...providerIds].sort() }, null, 2) + "\n",
+    JSON.stringify({ ...state, providers: [...providerIds].sort() }, null, 2) + "\n",
   );
 }
 

@@ -2920,7 +2920,8 @@ export function createPanelRouter({
             error: (message) => logger.error?.(message),
           }
         : null;
-      const result = await spawnAgentSyncFn({ port: RELAY_PORT, logger: uiLogger });
+      const withdraw = desktopMode && (await getRelayStatusFn(relayRoot))?.status === "stopped";
+      const result = await spawnAgentSyncFn({ port: RELAY_PORT, logger: uiLogger, ...(withdraw ? { withdraw } : {}) });
       // 失败上屏的落盘点（source "manual"）：结果写进 sync-status.json，面板轮询
       // 渲染「上次同步未成功」。运行日志关掉时日志行会被活闸门丢弃，这份文件是
       // 失败最后剩下的可见面。落盘失败不影响本路由的响应。

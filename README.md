@@ -23,6 +23,7 @@ Anyswitch Desktop 通过 Electron 桌面主壳与托盘托管控制面板、中�
 - **安装目录**：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
 - **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（与浏览器版 `%LOCALAPPDATA%\Anyswitch` 分开保存；可在 Desktop 中导入 Web 导出的 `anyswitch-export-*.zip` 配置包，但这不是双向或完整迁移。导入后，渠道的逐模型自定义设置会按 `discovered` 中符合 `modelFilter` 的模型重置；`clientPolicies` 会保留为配置数据，但 Desktop 不会应用；导出包中列在 `skippedCredentials` 的渠道及缺少 API Key 的渠道需在导入后重新填写密钥。）
 - **本地服务端口**：Panel `47920` / Relay `47921` / Terminal `47923`（仅监听 `127.0.0.1`）
+- **模型接管**随 Relay 开关生效。开启时同步托管渠道，关闭时撤下托管模型并恢复原生选择。Codex 关闭接管后重新使用原生模型目录。Skills 和预设继续按原设置托管。已打开的客户端可能需要重新加载配置。
 - **客户端配置与 shim**：直接管理真实用户目录下的受支持客户端配置与 `%USERPROFILE%\.config\anyswitch-bin` shim（并同步维护当前用户的 `HKCU` `Path`）。若同一台机器同时运行浏览器版与桌面版，两边会读写同一批真实客户端配置，后同步的一方会覆盖先同步的一方，需自行控制两边 Relay 的启停与同步时序
 - **开机自启与入口**：安装后可通过桌面或开始菜单快捷方式 **Anyswitch Desktop.lnk** 启动应用，或通过登录任务 **Anyswitch Desktop Panel** 登录后启动到托盘；安装根目录提供 `anyswitch.cmd` 调度入口，例如 `anyswitch.cmd src/launchers/codex-launcher.mjs`。
 

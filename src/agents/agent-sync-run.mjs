@@ -12,10 +12,10 @@
 // (for example, the store was unreadable). The parent uses the structured
 // summary to log the batch outcome separately from per-endpoint diagnostics.
 
-import { join } from "node:path";
+import { withModelSyncLock } from "./model-sync-lock.mjs";
 import { syncAllAgentConfigs, buildSyncSummary, formatSyncSummaryLine } from "./agent-sync.mjs";
 import { loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
-import { desktopClientSyncAllowed, desktopPorts, resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
+import { desktopClientSyncAllowed, desktopPorts, probeDesktopService, resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
 
 const DEFAULT_PORT = desktopPorts.relay;
 
@@ -47,8 +47,16 @@ async function main() {
   const port = parsePort(process.argv.slice(2));
   if (!desktopClientSyncAllowed(port)) throw new Error("Desktop client configuration sync is unavailable");
   const root = relayDataRoot();
-  const token = loadOrGenerateToken(root);
-  const result = await syncAllAgentConfigs({ port, token, root, logger });
+  const result = await withModelSyncLock(root, async () => {
+    const running = await probeDesktopService("relay");
+    if (process.argv.includes("--withdraw")) {
+      if (running) return { ok: true, results: {} };
+      const { withdrawAgentModels } = await import("../ops/uninstall-agent.mjs");
+      return withdrawAgentModels({ root, logger });
+    }
+    if (!running) return { ok: true, results: {} };
+    return syncAllAgentConfigs({ port, token: loadOrGenerateToken(root), root, logger });
+  });
   const summary = buildSyncSummary(result);
   // 机器可读摘要原样落 stdout（不加日志前缀，行首就是约定的标记）：面板靠它
   // 拿到每个端点的成败，而不是只看退出码。这行的形状固定为

@@ -21,7 +21,8 @@ export const AGENT_SYNC_RUN_SCRIPT = join(here, "agent-sync-run.mjs");
 // ok === true only when the runner exited 0. The parent logs the batch outcome
 // from the process result and endpoint summary, without changing the result.
 // timeout distinguishes a timed-out runner from other signal exits (code null).
-export function spawnAgentSync({ port, logger = null, timeoutMs = 120_000, spawnFn = spawn }) {
+export function spawnAgentSync({ port, logger = null, timeoutMs = 120_000, spawnFn = spawn,
+  withdraw = false, nodePath = process.execPath, env = process.env }) {
   return new Promise((resolve) => {
     let settled = false;
     function finish(result) {
@@ -47,9 +48,9 @@ export function spawnAgentSync({ port, logger = null, timeoutMs = 120_000, spawn
 
     let child;
     try {
-      child = spawnFn(process.execPath, [AGENT_SYNC_RUN_SCRIPT, "--port", String(port)], {
+      child = spawnFn(nodePath, [AGENT_SYNC_RUN_SCRIPT, "--port", String(port), ...(withdraw ? ["--withdraw"] : [])], {
         stdio: ["ignore", "pipe", "pipe"],
-        env: process.env,
+        env,
         // The resident relay/panel run windowless (silent-start.vbs); never
         // let a sync spawn flash a console on the user's desktop.
         windowsHide: true,

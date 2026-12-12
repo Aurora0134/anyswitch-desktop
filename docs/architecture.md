@@ -141,7 +141,9 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - 关于页的版本比对与链接是只读的；安装/更新只走 `src/agents/client-lifecycle.mjs` 的白名单执行面，不接受调用方传入任意包名、版本或命令。
 
 ### 客户端集成
-- `src/launchers/codex-launcher.mjs` / `opencode-launcher.mjs` / `pi-launcher.mjs` / `zcode-launcher.mjs` / `dsh-launcher.mjs` / `kimi-launcher.mjs` / `qoder-launcher.mjs` / `grok-launcher.mjs` / `workbuddy-launcher.mjs` / `zcode-cli-launcher.mjs` — 各客户端启动器：探测或拉起 relay、同步托管配置，按各客户端约定提供鉴权与实例标识，并设置 NO_PROXY 后启动客户端。`src/launchers/zcode-cli-launcher.mjs` 使用独立槽位 `%LOCALAPPDATA%\Anyswitch Desktop\zcode-cli`。
+- Relay 启动时等待首次模型同步，运行中由配置变更和手动同步刷新。桌面主进程在 Relay 退出或关闭状态下启动时执行模型撤回，手动同步也遵循当前开关。同步和启动器写入共用跨进程锁，写入前再次检查 Relay。
+- 撤回复用各客户端的托管条目识别逻辑，只恢复被接管的模型选择，保留用户后续修改、Skills、预设与启动器。Codex 撤下托管提供商和模型目录指针后，重新按原生配置加载目录。
+- `src/launchers/codex-launcher.mjs` / `opencode-launcher.mjs` / `pi-launcher.mjs` / `zcode-launcher.mjs` / `dsh-launcher.mjs` / `kimi-launcher.mjs` / `qoder-launcher.mjs` / `grok-launcher.mjs` / `workbuddy-launcher.mjs` / `zcode-cli-launcher.mjs` — 各客户端启动器：仅连接已开启的 Relay，连接失败时按原生环境启动。连接成功后同步托管配置，按各客户端约定提供鉴权与实例标识，并设置 NO_PROXY 后启动客户端。`src/launchers/zcode-cli-launcher.mjs` 使用独立槽位 `%LOCALAPPDATA%\Anyswitch Desktop\zcode-cli`。
 - `src/launchers/qoder-cdp-refresh.mjs` — Qoder 模型目录重载：带只绑 127.0.0.1 的 DevTools 端口拉起并通知渲染进程重载目录（尽力而为，不阻塞启动）。
 - opencode 启动器经 `writeOpencodeConfig` 同步 `~/.config/opencode/opencode.json`、注入 `ANYSWITCH_AGENT_INSTANCE`（`<cwd基名>-<launcher pid>`），直启无该环境变量时由 relay 走 socket→PID 兜底。
 - 消费侧（collector.startRequest 内的 `normalizeInstanceId`）按进程血缘将 `<cwd基名>-<launcher pid>` 归一为规范的 `<agentId>-<客户端pid>`。

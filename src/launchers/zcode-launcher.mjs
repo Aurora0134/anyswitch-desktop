@@ -30,7 +30,7 @@ export { ZCODE_CLI_SLOT_DIRNAME, ZCODE_CLI_SIDECAR_FILENAME, zcodeCliSlotDir, zc
 import { catalogForRoot, effortSupplementEnabled } from "../catalog/effort-catalog.mjs";
 import { syncZcodePersonalConfig, defaultCliModelSelection, PERSONAL_CONFIG_FILENAME } from "./zcode-personal-config.mjs";
 import { readSidecar as readSidecarFile, aggregateMapKey } from "./merge-common.mjs";
-import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, loadNativeSyncToken } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 import { guardedClientEnv } from "../shared/desktop-client-guardrail.mjs";
 
 export function zcodeConfigPath(base = process.env) {
@@ -305,19 +305,13 @@ export async function runZcodeLauncher({
   });
 
   try {
-    const loaded = loadStore();
-    if (!loaded.ok) {
-      log("warning: Anyswitch store could not be read; zcode config not updated");
-    } else {
-      // Native mode syncs against the well-known port too, so the managed
-      // providers revive with the resident relay; the token then comes from
-      // the shared token file, and an unreadable token only skips the sync.
-      const syncToken = relay
-        ? relay.token
-        : loadNativeSyncToken({ loadToken: loadOrGenerateToken, root: relayDataRoot(base), endpoint: "zcode", log });
-      if (syncToken) {
+    if (relay) {
+      const loaded = loadStore();
+      if (!loaded.ok) {
+        log("warning: Anyswitch store could not be read; zcode config not updated");
+      } else {
         const sidecarRoot = relayDataRoot(base);
-        const writeResult = await writeConfig(loaded.store, relay ? relay.port : RELAY_PORT, syncToken, sidecarRoot);
+        const writeResult = await writeConfig(loaded.store, relay.port, relay.token, sidecarRoot);
         if (!writeResult.ok) {
           log(`warning: zcode config.json not updated: ${writeResult.reason ?? "unknown error"}`);
         } else if (!writeResult.unchanged) {
@@ -401,7 +395,7 @@ export async function main(argv = process.argv.slice(2)) {
     // 面板 ingest（47920），重试/故障才进得了面板「运行日志」（Claude 启动器
     // 同款转发，见 shared/logger.mjs 的 createPanelForwardingLogger）。
     startRelay: connectResidentRelay,
-    writeConfig: (store, port, token, sidecarRoot) => writeZcodeConfig(store, port, token, sidecarRoot),
+    writeConfig: residentModelWriter(writeZcodeConfig),
     spawnZcode: realSpawnZcode,
     isZcodeRunning: realIsZcodeRunning,
     waitForZcodeExit: realWaitForZcodeExit,

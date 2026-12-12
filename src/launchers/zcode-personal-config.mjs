@@ -269,6 +269,11 @@ export function mergePersonalProviderConfig(existing, managedEntries, previousMa
         ? { defaultModelSelection: options.defaultModelSelection }
         : {},
   };
+  // A choice pointing to a retired managed rule cannot resolve on a native launch.
+  const selected = config.defaultModelSelection?.providerId;
+  if (!managed.has(selected) && (ownedOnDisk.has(selected) || wasManaged.has(selected))) {
+    delete config.defaultModelSelection;
+  }
   // Anything else already in the document is user or client data with no place
   // in a rule merge, but it must not be silently dropped either: pass it
   // through and let the validation gate below decide whether it is survivable.

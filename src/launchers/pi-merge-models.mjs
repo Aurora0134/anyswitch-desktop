@@ -1,6 +1,6 @@
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, withFileLock, LockTimeoutError } from "../store/atomic-write.mjs";
+import { contentHash, casWriteFile, atomicWriteFile, withFileLock, LockTimeoutError } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, ANYSWITCH_CHANNEL_NAME, isAggregatePlaceholder, isAggregatePlaceholderKey, withAggregateChannel } from "./merge-common.mjs";
 // Shared endpoint-aware derivation of the virtual auto-routing channel
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
@@ -34,8 +34,8 @@ export function readSidecar(root) {
   return readSidecarFile(sidecarPath(root));
 }
 
-export function writeSidecar(root, providerIds) {
-  writeSidecarFile(sidecarPath(root), providerIds);
+export function writeSidecar(root, providerIds, state) {
+  writeSidecarFile(sidecarPath(root), providerIds, state);
 }
 
 // The on-disk provider key of a channel. Pi's model picker renders the
@@ -116,6 +116,34 @@ export function buildPiProviderEntry(providerId, provider, port, catalog = null,
   };
 }
 
+// Pi persists its last choice separately from models.json. Keep just the
+// native pair, and use a content precondition when the client is also running.
+export function reconcilePiSelection(modelsPath, providers, remaining, previous) {
+  const path = join(dirname(modelsPath), "settings.json");
+  if (!existsSync(path)) return {};
+  const text = readFileSync(path, "utf8");
+  const settings = JSON.parse(stripBom(text));
+  const id = settings?.defaultProvider;
+  if (typeof id !== "string") return {};
+  const selected = providers?.[id];
+  const managed = selected ? isManagedEntry(id, selected) :
+    previous.providers.length > 0 && (id === ANYSWITCH_CHANNEL_NAME || id.startsWith("_"));
+  if (!managed) {
+    return { defaultProvider: id, ...(typeof settings.defaultModel === "string" ? { defaultModel: settings.defaultModel } : {}) };
+  }
+  if (isManagedEntry(id, remaining?.[id])) {
+    return { defaultProvider: previous.defaultProvider, defaultModel: previous.defaultModel };
+  }
+  delete settings.defaultProvider;
+  delete settings.defaultModel;
+  if (typeof previous.defaultProvider === "string" && previous.defaultProvider !== id) {
+    settings.defaultProvider = previous.defaultProvider;
+    if (typeof previous.defaultModel === "string") settings.defaultModel = previous.defaultModel;
+  }
+  casWriteFile(path, JSON.stringify(settings, null, 2) + "\n", { expectedHash: contentHash(text) });
+  return {};
+}
+
 export function mergeModelsJson(existing, managedProviders, port, previousManaged = [], autoChannel = null, catalog = null, token = null) {
   const merged = { ...existing, providers: { ...(existing.providers ?? {}) } };
   const currentManaged = [];
@@ -131,7 +159,10 @@ export function mergeModelsJson(existing, managedProviders, port, previousManage
     const idStillInUse = Object.hasOwn(providers, prevId);
     for (const diskKey of piManagedKeys(prevId)) {
       if (currentKeys.has(diskKey) || !Object.hasOwn(merged.providers, diskKey)) continue;
-      if (idStillInUse && !isManagedEntry(diskKey, merged.providers[diskKey])) continue;
+      const entry = merged.providers[diskKey];
+      // The client may have replaced a retired channel with a personal endpoint.
+      if (!isManagedEntry(diskKey, entry) && (idStillInUse ||
+        (entry?.baseUrl && !/^http:\/\/127\.0\.0\.1:\d+\/openai\//.test(entry.baseUrl)))) continue;
       delete merged.providers[diskKey];
     }
   }

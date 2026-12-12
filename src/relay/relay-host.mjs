@@ -919,8 +919,7 @@ export async function startResidentRelay(options = {}) {
   async function startClientSync() {
     if (clientSyncStarted || desktopRestricted || !desktopClientSyncAllowed(port)) return;
     clientSyncStarted = true;
-    if (desktopMode) void syncInitialClientConfigs();
-    else await syncInitialClientConfigs();
+    const initial = syncInitialClientConfigs();
     storeWatcher ??= createStoreWatcher({
       storeFile: paths.storeFile,
       logger,
@@ -956,6 +955,8 @@ export async function startResidentRelay(options = {}) {
         logger.error(`post-rotation agent config sync failed: ${err.message}`);
       }
     });
+    // Register watchers before awaiting so edits during initial sync are replayed.
+    await initial;
   }
 
   await startClientSync();

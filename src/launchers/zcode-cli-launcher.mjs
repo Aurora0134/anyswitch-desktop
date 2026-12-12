@@ -28,8 +28,7 @@
 //      relay;
 //   3. best-effort sync of the managed provider entries into the slot's
 //      provider_config.json (zcode-personal-config.mjs; errors are logged,
-//      never block the launch, and the sync runs in native mode too so the
-//      entries revive once the resident relay answers again);
+//      never block the launch). Native launches skip model sync.
 //   4. spawn node <bin\zcode.mjs> with argv passed through verbatim (no args
 //      enters the TUI; -p is single-shot; app-server is the stdio protocol
 //      service). The child process handle is the only liveness signal — there
@@ -54,7 +53,7 @@ import {
   zcodeCliSidecarPath,
 } from "./zcode-merge-config.mjs";
 import { syncZcodePersonalConfig, PERSONAL_CONFIG_FILENAME } from "./zcode-personal-config.mjs";
-import { acquireRelayOrNative, connectResidentRelay, loadNativeSyncToken } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 import { resolveZcodeCliExecutable } from "../agents/agent-discovery.mjs";
 export { resolveZcodeCliExecutable };
 
@@ -259,28 +258,23 @@ export async function runZcodeCliLauncher({
 
   try {
     // 启动前同步独立槽位配置：失败只记日志，从不阻断启动（CLI 拿着旧配置也
-    // 能跑）。Native mode syncs against the well-known port too, so the managed
-    // entries revive with the resident relay; the token then comes from the
-    // shared token file, and an unreadable token only skips the sync.
-    try {
-      const loaded = loadStoreFn();
-      if (!loaded.ok) {
-        log("warning: Anyswitch store could not be read; zcode CLI provider config not updated");
-      } else {
-        const syncToken = relay
-          ? relay.token
-          : loadNativeSyncToken({ loadToken, root: relayDataRoot(base), endpoint: "zcode-cli", log });
-        if (syncToken) {
-          const result = await writeConfig(loaded.store, relay ? relay.port : RELAY_PORT, syncToken, zcodeCliDataDir(base));
+    // 能跑）。
+    if (relay) {
+      try {
+        const loaded = loadStoreFn();
+        if (!loaded.ok) {
+          log("warning: Anyswitch store could not be read; zcode CLI provider config not updated");
+        } else {
+          const result = await writeConfig(loaded.store, relay.port, relay.token, zcodeCliDataDir(base));
           if (!result.ok) {
             log(`warning: zcode CLI provider config not updated: ${result.reason ?? "unknown error"}`);
           } else if (!result.unchanged) {
             log(`zcode CLI provider config updated`);
           }
         }
+      } catch (syncError) {
+        log(`warning: zcode CLI provider config sync failed: ${syncError.message}`);
       }
-    } catch (syncError) {
-      log(`warning: zcode CLI provider config sync failed: ${syncError.message}`);
     }
 
     const env = relay
@@ -317,7 +311,7 @@ export function realSpawnZcodeCli({ env, args, entry, spawnFn = spawn, nodeExe =
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runZcodeCliLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? ((store, port, token, slotRoot) => writeZcodeCliConfig(store, port, token, slotRoot)),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeZcodeCliConfig),
     loadStore: deps.loadStore ?? loadStore,
     loadToken: deps.loadToken ?? ((root) => loadOrGenerateToken(root)),
     spawnZcodeCli: deps.spawnZcodeCli ?? realSpawnZcodeCli,

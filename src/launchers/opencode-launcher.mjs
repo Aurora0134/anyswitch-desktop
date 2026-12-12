@@ -22,7 +22,7 @@ import {
   validateOpencodeConfig,
 } from "./opencode-merge-config.mjs";
 import { catalogForRoot, effortSupplementEnabled } from "../catalog/effort-catalog.mjs";
-import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 
 export const RELAY_PORT = DEFAULT_RELAY_PORT;
 
@@ -82,7 +82,8 @@ export async function writeOpencodeConfig(store, port, sidecarRoot, configPath =
   // is only recorded in the sidecar, so an empty previous managed set is what
   // makes bailing out safe — otherwise the merge has to run to drop the stale
   // entries instead of leaving them behind forever.
-  const previousManaged = readSidecar(sidecarRoot).providers;
+  const previous = readSidecar(sidecarRoot);
+  const previousManaged = previous.providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };
   }
@@ -101,6 +102,19 @@ export async function writeOpencodeConfig(store, port, sidecarRoot, configPath =
   }
   const { config, managed } = mergeOpencodeConfig(existing, managedProviders, port, relayTokenFileRef(sidecarRoot), previousManaged, autoChannel, effectiveCatalog);
 
+  const state = {};
+  for (const field of ["model", "small_model"]) {
+    const value = config[field];
+    if (typeof value !== "string") continue;
+    const id = value.split("/")[0];
+    const ours = previousManaged.includes(id) && existing.provider?.[id]?.options?.headers?.["x-agent-id"] === "opencode";
+    const native = ours ? previous[field] : value;
+    if (managed.length && typeof native === "string") state[field] = native;
+    if (ours && !managed.includes(id)) {
+      if (typeof native === "string") config[field] = native;
+      else delete config[field];
+    }
+  }
   const gate = validateOpencodeConfig(config);
   if (!gate.valid) {
     return { ok: false, unchanged: true, reason: `opencode.json would be invalid: ${gate.error}` };
@@ -108,7 +122,7 @@ export async function writeOpencodeConfig(store, port, sidecarRoot, configPath =
 
   const writeResult = writeOpencodeConfigFile(configPath, config);
   if (writeResult.ok) {
-    writeSidecar(sidecarRoot, managed);
+    writeSidecar(sidecarRoot, managed, state);
   }
   return writeResult;
 }
@@ -176,15 +190,12 @@ export async function runOpencodeLauncher({
   });
 
   try {
-    if (writeConfig) {
+    if (relay && writeConfig) {
       const loaded = loadStoreFn();
       if (!loaded.ok) {
         log("warning: Anyswitch store could not be read; opencode config not updated");
       } else {
-        // Native mode syncs against the well-known port too (the apiKey is a
-        // {file:...} reference, so no token is needed here), so the managed
-        // providers revive with the resident relay.
-        const writeResult = await writeConfig(loaded.store, relay ? relay.port : RELAY_PORT, relayDataRoot(base));
+        const writeResult = await writeConfig(loaded.store, relay.port, relayDataRoot(base));
         if (!writeResult.ok) {
           log(`warning: opencode.json not updated: ${writeResult.reason ?? "unknown error"}`);
         } else if (!writeResult.unchanged) {
@@ -222,7 +233,7 @@ export async function runOpencodeLauncher({
 export async function main(argv = process.argv.slice(2)) {
   const code = await runOpencodeLauncher({
     startRelay: connectResidentRelay,
-    writeConfig: (store, port, sidecarRoot) => writeOpencodeConfig(store, port, sidecarRoot),
+    writeConfig: residentModelWriter(writeOpencodeConfig),
     log: (line) => process.stderr.write(`${line}\n`),
     opencodeArgs: argv,
   });

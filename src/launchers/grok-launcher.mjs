@@ -40,7 +40,7 @@ import { loadOrGenerateToken } from "./pi-relay-token.mjs";
 import { createAgentMetricsCollector, createSessionReporter, INSTANCE_ID_MAX_LEN } from "../agents/agent-metrics.mjs";
 import { createUsageJournal } from "../shared/usage-journal.mjs";
 import { writeGrokConfig, grokConfigPath } from "./grok-merge-config.mjs";
-import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, loadNativeSyncToken } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 import { resolveGrokExecutable } from "../agents/agent-discovery.mjs";
 export { resolveGrokExecutable, grokConfigPath };
 
@@ -185,27 +185,23 @@ export async function runGrokLauncher({
     // Merge the managed model tables into ~/.grok/config.toml before spawning.
     // Errors are logged but never block the launch — grok can still start
     // with a stale or hand-written config.
-    try {
-      const loaded = loadStoreFn();
-      if (!loaded.ok) {
-        log("warning: Anyswitch store could not be read; grok config not updated");
-      } else {
-        // Native mode syncs against the well-known port too, so the managed
-        // tables revive with the resident relay; the token then comes from the
-        // shared token file, and an unreadable token only skips the sync.
-        const syncToken = relay ? relay.token : loadNativeSyncToken({ loadToken, root: relayDataRoot(base), endpoint: "grok", log });
-        if (syncToken) {
+    if (relay) {
+      try {
+        const loaded = loadStoreFn();
+        if (!loaded.ok) {
+          log("warning: Anyswitch store could not be read; grok config not updated");
+        } else {
           const sidecarRoot = relayDataRoot(base);
-          const writeResult = await writeConfig(loaded.store, relay ? relay.port : RELAY_PORT, syncToken, sidecarRoot, grokConfigPath(base));
+          const writeResult = await writeConfig(loaded.store, relay.port, relay.token, sidecarRoot, grokConfigPath(base));
           if (!writeResult.ok) {
             log(`warning: grok config.toml not updated: ${writeResult.reason ?? "unknown error"}`);
           } else if (!writeResult.unchanged) {
             log(`grok config.toml updated`);
           }
         }
+      } catch (syncErr) {
+        log(`warning: grok config sync failed: ${syncErr.message}`);
       }
-    } catch (syncErr) {
-      log(`warning: grok config sync failed: ${syncErr.message}`);
     }
 
     // Relay mode injects the instance tag + NO_PROXY and strips grok's own
@@ -258,8 +254,7 @@ export function realSpawnGrok({ env, args, onPid = () => {} }) {
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runGrokLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? ((store, port, token, sidecarRoot, configPath) =>
-      writeGrokConfig(store, port, token, sidecarRoot, configPath)),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeGrokConfig),
     loadStore: deps.loadStore ?? loadStore,
     loadToken: deps.loadToken ?? ((root) => loadOrGenerateToken(root)),
     // Per-launch session reporter (kimi pattern, agentId "grok"): posts the

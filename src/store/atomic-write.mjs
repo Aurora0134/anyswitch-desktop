@@ -189,7 +189,7 @@ function lockIsStale(lockPath, fs) {
 // until `waitMs` elapses, then throws LockTimeoutError. Locks left by a crashed
 // or dead owner are reclaimed. The lock file is always removed afterwards.
 // `fn` runs synchronously; it must not itself re-enter this lock.
-export function withFileLock(target, fn, { fs = realFs, waitMs = LOCK_WAIT_MS } = {}) {
+function acquireFileLock(target, { fs = realFs, waitMs = LOCK_WAIT_MS } = {}) {
   const lockPath = `${target}.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
@@ -212,15 +212,24 @@ export function withFileLock(target, fn, { fs = realFs, waitMs = LOCK_WAIT_MS } 
       sleepSync(Math.min(LOCK_RETRY_MS, deadline - Date.now()));
     }
   }
-  try {
-    return fn();
-  } finally {
+  return () => {
     try {
       fs.rmSync(lockPath, { force: true });
     } catch {
       // lock already gone; nothing to do
     }
-  }
+  };
+}
+
+export function withFileLock(target, fn, options) {
+  const release = acquireFileLock(target, options);
+  try { return fn(); } finally { release(); }
+}
+
+// Keep the lock through asynchronous writes, including a rejected promise.
+export async function withAsyncFileLock(target, fn, options) {
+  const release = acquireFileLock(target, options);
+  try { return await fn(); } finally { release(); }
 }
 
 // Compare-and-swap write. `expectedHash`:

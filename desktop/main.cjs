@@ -574,6 +574,7 @@ async function launchDesktop({
     // panel-visible stopped state — the user retries from the panel.
     const restoreRelayIntent = options.startRelay
       || runtime.shouldRestoreRelayOnBoot?.() === true;
+    if (!restoreRelayIntent) await runtime.withdrawModels?.();
     const restored = restoreRelayIntent ? restoreRelay().then(() => true, error => {
       if (!shutdownTask) report(error);
       return false;

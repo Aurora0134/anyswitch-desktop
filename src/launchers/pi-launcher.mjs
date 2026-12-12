@@ -20,13 +20,14 @@ import { fileURLToPath } from "node:url";
 import { realpathSync } from "node:fs";
 import { createOpenAIRelayServer, listenLoopback, DEFAULT_RELAY_PORT } from "../relay/openai-server.mjs";
 import { createProductionDeps } from "./launch.mjs";
-import { connectResidentRelay } from "./launcher-native-fallback.mjs";
+import { connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 import { LOOPBACK_NO_PROXY } from "./launcher.mjs";
 import { loadStore } from "../store/store-io.mjs";
 import { loadOrGenerateToken } from "./pi-relay-token.mjs";
 import { createAgentMetricsCollector, INSTANCE_ID_MAX_LEN } from "../agents/agent-metrics.mjs";
 import { createUsageJournal } from "../shared/usage-journal.mjs";
 import {
+  reconcilePiSelection,
   readModelsJson,
   mergeModelsJson,
   writeModelsJson,
@@ -94,7 +95,8 @@ export async function writePiModels(store, port, sidecarRoot, modelsPath = PI_MO
   // is only recorded in the sidecar, so an empty previous managed set is what
   // makes bailing out safe — otherwise the merge has to run to drop the stale
   // entries instead of leaving them behind forever.
-  const previousManaged = readSidecar(sidecarRoot).providers;
+  const previous = readSidecar(sidecarRoot);
+  const previousManaged = previous.providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };
   }
@@ -114,7 +116,7 @@ export async function writePiModels(store, port, sidecarRoot, modelsPath = PI_MO
   // (resident or fallback) requires: sidecarRoot IS the relay data root on
   // both call paths (this launcher and agent-sync). Derived here, after the
   // early bails, so a no-op sync never touches the token file.
-  const token = loadOrGenerateToken(sidecarRoot);
+  const token = autoChannel || Object.keys(managedProviders).length ? loadOrGenerateToken(sidecarRoot) : "";
   const { config, managed } = mergeModelsJson(existing, managedProviders, port, previousManaged, autoChannel, effectiveCatalog, token);
 
   const gate = validatePiModelsConfig(config);
@@ -124,7 +126,8 @@ export async function writePiModels(store, port, sidecarRoot, modelsPath = PI_MO
 
   const writeResult = writeModelsJson(modelsPath, config);
   if (writeResult.ok) {
-    writeSidecar(sidecarRoot, managed);
+    const state = reconcilePiSelection(modelsPath, existing.providers, config.providers, previous);
+    writeSidecar(sidecarRoot, managed, managed.length ? state : {});
   }
   return writeResult;
 }
@@ -251,7 +254,7 @@ function realSpawnPi({ env, args }) {
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runPiLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeModels: deps.writeModels ?? ((store, port, sidecarRoot) => writePiModels(store, port, sidecarRoot)),
+    writeModels: deps.writeModels ?? residentModelWriter(writePiModels),
     spawnPi: deps.spawnPi ?? realSpawnPi,
     log: deps.log ?? ((line) => process.stderr.write(`${line}\n`)),
     piArgs: argv,

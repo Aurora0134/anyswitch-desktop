@@ -38,7 +38,7 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, rmdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { relayDataRoot } from "../relay/relay-settings.mjs";
 import { DEFAULT_RELAY_PORT } from "../relay/openai-server.mjs";
 import { atomicWriteFile } from "../store/atomic-write.mjs";
@@ -48,6 +48,7 @@ import { guardedClientEnv, guardedHomeDir } from "../shared/desktop-client-guard
 import { createShimManager, SHIM_SPECS } from "../agents/shim-manager.mjs";
 
 import { writeKimiConfig, kimiConfigPath } from "../launchers/kimi-launcher.mjs";
+import { restoreNativeModel } from "../launchers/native-model.mjs";
 import * as kimiMerge from "../launchers/kimi-merge-config.mjs";
 import { ANYSWITCH_CHANNEL_NAME } from "../launchers/merge-common.mjs";
 import * as grokMerge from "../launchers/grok-merge-config.mjs";
@@ -141,22 +142,26 @@ function sweepJsonResidue({ configPath, read, selectManaged, validate, writeConf
 async function stripKimi(ctx) {
   const configPath = kimiConfigPath(ctx.env);
   const steps = [];
-  try {
-    // effort options pinned off: uninstall must not rewrite the user's own
-    // [thinking] table (the default resolution would read the panel switch).
-    steps.push(syncStep(await writeKimiConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, { catalog: null, takeOverThinking: false })));
-  } catch (error) {
-    steps.push(stepFail("config-sync", error));
+  const previous = kimiMerge.readSidecar(ctx.sidecarRoot);
+  const restore = text => restoreNativeModel("kimi", text, previous);
+  if (!ctx.modelsOnly) {
+    try {
+      // effort options pinned off: uninstall must not rewrite the user's own
+      // [thinking] table (the default resolution would read the panel switch).
+      steps.push(syncStep(await writeKimiConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, { catalog: null, takeOverThinking: false })));
+    } catch (error) {
+      steps.push(stepFail("config-sync", error));
+    }
   }
   steps.push(sweepTomlResidue({
     configPath,
-    hasResidue: (text) =>
+    hasResidue: (text) => restore(text) !== text ||
       text.includes(kimiMerge.MANAGED_BEGIN) ||
       /^\s*\[(providers|models)\."?_/m.test(text) ||
       // The Anyswitch pseudo-channel's provider id is its display name, so it
       // is the one managed table the "_" prefix cannot catch.
       /^\s*\[providers\.(?:"Anyswitch"|Anyswitch)\]/m.test(text),
-    strip: (text) => kimiMerge.stripPrefixedTables(kimiMerge.stripManagedBlock(text)),
+    strip: (text) => kimiMerge.stripPrefixedTables(kimiMerge.stripManagedBlock(restore(text))),
     writeConfigFile: kimiMerge.writeKimiConfigToml,
   }));
   return steps;
@@ -165,16 +170,20 @@ async function stripKimi(ctx) {
 async function stripGrok(ctx) {
   const configPath = grokMerge.grokConfigPath(ctx.env);
   const steps = [];
-  try {
-    steps.push(syncStep(await grokMerge.writeGrokConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, { catalog: null })));
-  } catch (error) {
-    steps.push(stepFail("config-sync", error));
+  const previous = grokMerge.readSidecar(ctx.sidecarRoot);
+  const restore = text => restoreNativeModel("grok", text, previous);
+  if (!ctx.modelsOnly) {
+    try {
+      steps.push(syncStep(await grokMerge.writeGrokConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, { catalog: null })));
+    } catch (error) {
+      steps.push(stepFail("config-sync", error));
+    }
   }
   steps.push(sweepTomlResidue({
     configPath,
-    hasResidue: (text) =>
+    hasResidue: (text) => restore(text) !== text ||
       text.includes(grokMerge.MANAGED_BEGIN) || /^\s*\[+model\."?anyswitch-/m.test(text),
-    strip: (text) => grokMerge.stripManagedTables(grokMerge.stripManagedBlock(text)),
+    strip: (text) => grokMerge.stripManagedTables(grokMerge.stripManagedBlock(restore(text))),
     writeConfigFile: grokMerge.writeGrokConfigToml,
   }));
   return steps;
@@ -186,7 +195,7 @@ async function stripGrok(ctx) {
 // the pointer line first (it sits outside the markers), then the file, and
 // only once no surviving pointer names it.
 function codexCatalogPointerMatch(line) {
-  const kv = line.match(/^\s*model_catalog_json\s*=\s*(["'])((?:[^"\\]|\\.)*)\1\s*(?:#.*)?$/);
+  const kv = line.match(/^\s*(?:"model_catalog_json"|'model_catalog_json'|model_catalog_json)\s*=\s*(["'])((?:[^"\\]|\\.)*)\1\s*(?:#.*)?$/);
   if (!kv) return false;
   return kv[2].replace(/\\(["\\])/g, "$1") === codexMerge.CATALOG_POINTER_VALUE;
 }
@@ -209,7 +218,7 @@ function stripCodexCatalogPointer(text) {
 // sync), so the sweep has to remove the line itself — a stale managed id
 // left dangling would fail codex's config load outright.
 function codexSelectorMatch(line) {
-  const kv = line.match(/^\s*model_provider\s*=\s*(["'])((?:[^"\\]|\\.)*)\1\s*(?:#.*)?$/);
+  const kv = line.match(/^\s*(?:"model_provider"|'model_provider'|model_provider)\s*=\s*(["'])((?:[^"\\]|\\.)*)\1\s*(?:#.*)?$/);
   if (!kv) return false;
   return kv[2].replace(/\\(["\\])/g, "$1").startsWith("anyswitch-");
 }
@@ -259,19 +268,32 @@ function removeOrphanedCodexCatalog(configPath) {
 async function stripCodex(ctx) {
   const configPath = codexMerge.codexConfigPath(ctx.env);
   const steps = [];
-  try {
-    steps.push(syncStep(await codexMerge.writeCodexConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, null, false)));
-  } catch (error) {
-    steps.push(stepFail("config-sync", error));
+  const previous = codexMerge.readSidecar(ctx.sidecarRoot);
+  // Older installs lack selection metadata. The generated catalog identifies
+  // virtual models whose names do not carry a channel prefix.
+  if (!Array.isArray(previous.aliases)) {
+    const catalog = join(dirname(configPath), codexMerge.CATALOG_POINTER_VALUE);
+    try {
+      previous.aliases = JSON.parse(readFileSync(catalog, "utf8")).models
+        .map(row => row.slug).filter(slug => typeof slug === "string" && !slug.includes("~"));
+    } catch { previous.aliases = []; }
+  }
+  const restore = text => codexMerge.dropLegacyKeys(restoreNativeModel("codex", text, previous));
+  if (!ctx.modelsOnly) {
+    try {
+      steps.push(syncStep(await codexMerge.writeCodexConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, null, false)));
+    } catch (error) {
+      steps.push(stepFail("config-sync", error));
+    }
   }
   steps.push(sweepTomlResidue({
     configPath,
-    hasResidue: (text) =>
+    hasResidue: (text) => restore(text) !== text ||
       text.includes(codexMerge.MANAGED_BEGIN) ||
-      /^\s*\[model_providers\."?anyswitch-/m.test(text) ||
+      /^\s*\[model_providers\.["']?anyswitch-/m.test(text) ||
       hasCodexCatalogPointer(text) ||
       hasCodexSelector(text),
-    strip: (text) => codexMerge.stripManagedTables(codexMerge.stripManagedBlock(stripCodexSelector(stripCodexCatalogPointer(text)))),
+    strip: (text) => codexMerge.stripManagedTables(codexMerge.stripManagedBlock(stripCodexSelector(stripCodexCatalogPointer(restore(text))))),
     writeConfigFile: codexMerge.writeCodexConfigToml,
   }));
   try {
@@ -345,6 +367,7 @@ async function stripQoder(ctx) {
     }));
     reclaimCreatedHusk(steps, target, existedBefore.get(target), (parsed) => isSingleEmptyMapKey(parsed, "providers"));
   }
+  if (ctx.modelsOnly) return steps;
   // 提示词托管块（双根的 rules/anyswitch-managed-prompts.md）：空集移除语义
   // 天然双根全覆盖（agent-prompts-inject 的 altHomes——移除不做「在装」过滤），
   // 文件只剩块时连文件一起删。与 stripClaude/stripWorkbuddy 的 prompt-block
@@ -403,7 +426,7 @@ async function stripZcode(ctx) {
   // provider_config.json: the empty-set merge drops both sidecar-named and
   // fingerprinted rules. Guarded by existence — the sync WRITES the file
   // when it is absent, which would create residue instead of removing it.
-  if (existsSync(personalPath)) {
+  if (existsSync(personalPath) && (!ctx.modelsOnly || /127\.0\.0\.1:\d+\/openai\//.test(readFileSync(personalPath, "utf8")))) {
     try {
       const result = zcodePersonal.syncZcodePersonalConfig({ configPath, managedEntries: {}, previousManaged: [] });
       steps.push({ step: "personal-config", ok: result.ok !== false, changed: result.unchanged !== true, ...(result.reason ? { detail: result.reason } : {}) });
@@ -428,8 +451,10 @@ async function stripZcode(ctx) {
   // 连同它的 sidecar（桌面版 sidecar 由驱动表的 sidecar 字段统一删）。
   const cliSlotDir = zcodeMerge.zcodeCliSlotDir(ctx.sidecarRoot);
   try {
-    const existed = existsSync(cliSlotDir);
-    rmSync(cliSlotDir, { recursive: true, force: true });
+    const cliConfig = join(cliSlotDir, "provider_config.json");
+    const existed = existsSync(ctx.modelsOnly ? cliConfig : cliSlotDir);
+    if (ctx.modelsOnly) rmSync(cliConfig, { force: true });
+    else rmSync(cliSlotDir, { recursive: true, force: true });
     steps.push({ step: "cli-slot", ok: true, changed: existed });
   } catch (error) {
     steps.push(stepFail("cli-slot", error));
@@ -468,6 +493,9 @@ async function stripOpencode(ctx) {
       const providers = config?.provider;
       if (!providers || typeof providers !== "object" || Array.isArray(providers)) return [];
       const removed = Object.keys(providers).filter((id) => isManagedEntry(providers[id]));
+      for (const field of ["model", "small_model"]) {
+        if (typeof config[field] === "string" && removed.includes(config[field].split("/")[0])) delete config[field];
+      }
       for (const id of removed) delete providers[id];
       return removed;
     },
@@ -477,7 +505,7 @@ async function stripOpencode(ctx) {
   // opencode.json is a wholesale-managed file (opencode-merge-config.mjs:4-8):
   // whenever nothing but an empty provider map remains — no matter which step
   // emptied it — native state is no file at all.
-  if (existsSync(configPath)) {
+  if (existsSync(configPath) && (!ctx.modelsOnly || steps.some(step => step.changed))) {
     try {
       const parsed = opencodeMerge.readOpencodeConfig(configPath);
       if (isSingleEmptyMapKey(parsed, "provider")) {
@@ -507,6 +535,7 @@ async function stripPi(ctx) {
       const removed = Object.keys(providers).filter((id) =>
         (id === ANYSWITCH_CHANNEL_NAME || id.startsWith("_")) &&
         RELAY_OPENAI_BASE_URL.test(providers[id]?.baseUrl ?? ""));
+      if (removed.length) piMerge.reconcilePiSelection(modelsPath, providers, {}, piMerge.readSidecar(ctx.sidecarRoot));
       for (const id of removed) delete providers[id];
       return removed;
     },
@@ -584,6 +613,7 @@ async function isEmptyLlmOnlyPatch(patchPath) {
 
 async function stripDsh(ctx) {
   const dshHome = dshHomePath(ctx.env);
+  if (!isAbsolute(dshHome)) throw new Error("relative DSH config path");
   const steps = [];
   // The strip syncs an empty store, so no provider profile is built and the
   // token never reaches the file; null keeps the (unused) credential honest.
@@ -724,6 +754,7 @@ function isWorkbuddyModelsHusk(parsed) {
 // 两者不一致是既有公共设计，不是遗漏——卸载必须清理注入侧真正写入的位置。
 async function stripWorkbuddy(ctx) {
   const modelsPath = workbuddyMerge.workbuddyModelsPath(ctx.env, ctx.homeDir);
+  if (!isAbsolute(modelsPath)) throw new Error("relative WorkBuddy config path");
   const promptRoot = join(ctx.homeDir, ".workbuddy");
   const steps = [];
   const existedBefore = existsSync(modelsPath);
@@ -740,6 +771,7 @@ async function stripWorkbuddy(ctx) {
     writeConfigFile: workbuddyMerge.writeWorkbuddyModelsFile,
   }));
   reclaimCreatedHusk(steps, modelsPath, existedBefore, isWorkbuddyModelsHusk);
+  if (ctx.modelsOnly) return steps;
   try {
     steps.push(stripWorkbuddyPromptBlock(promptRoot));
   } catch (error) {
@@ -913,4 +945,35 @@ export function createUninstallDriver({
   }
 
   return { uninstallEndpoint, uninstallAll };
+}
+
+// Relay lifecycle cleanup. No store, relay token, application discovery,
+// prompt injection, skill junctions, shim retirement or PATH changes. Sweep
+// even an uninstalled client if a previous sync left our entries behind.
+export async function withdrawAgentModels({ root, base = process.env, logger = null }) {
+  const env = guardedClientEnv(base);
+  if (!isAbsolute(env.USERPROFILE ?? "") || !isAbsolute(root ?? "")) {
+    return { ok: false, reason: "unresolved model configuration root" };
+  }
+  const ctx = { env, homeDir: env.USERPROFILE, sidecarRoot: root, modelsOnly: true };
+  const results = {};
+  for (const def of ENDPOINT_DEFS) {
+    // Claude CLI only receives an environment delta. Claude Desktop's gateway
+    // profile is user-provisioned; token refresh does not own its model list.
+    if (def.id === "claude") {
+      results.claude = { ok: true, unchanged: true };
+      continue;
+    }
+    try {
+      const steps = await def.strip(ctx);
+      const errors = steps.filter(step => !step.ok);
+      if (errors.length) throw new Error(errors.map(step => step.error ?? step.step).join(", "));
+      if (def.sidecar) rmSync(def.sidecar(root), { force: true });
+      results[def.id] = { ok: true, unchanged: !steps.some(step => step.changed) };
+    } catch (error) {
+      results[def.id] = { ok: false, reason: error.message };
+      logger?.warn?.(def.id + " model withdrawal failed: " + error.message);
+    }
+  }
+  return { ok: true, results };
 }

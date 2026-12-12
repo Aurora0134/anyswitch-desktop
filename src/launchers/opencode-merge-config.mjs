@@ -47,8 +47,8 @@ export function readSidecar(root) {
   return readSidecarFile(sidecarPath(root));
 }
 
-export function writeSidecar(root, providerIds) {
-  writeSidecarFile(sidecarPath(root), providerIds);
+export function writeSidecar(root, providerIds, state) {
+  writeSidecarFile(sidecarPath(root), providerIds, state);
 }
 
 // The `{file:...}` operand for options.apiKey. Forward slashes only: opencode

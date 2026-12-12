@@ -75,6 +75,7 @@
 // and catalog in full on the next sync. The legacy "openai" +
 // openai_base_url manual pairing is NOT official mode and still migrates.
 
+import { nativeModelState, restoreNativeModel } from "./native-model.mjs";
 import { readFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,8 +122,8 @@ export function readSidecar(root) {
   return readSidecarFile(sidecarPath(root));
 }
 
-export function writeSidecar(root, providerIds) {
-  writeSidecarFile(sidecarPath(root), providerIds);
+export function writeSidecar(root, providerIds, state) {
+  writeSidecarFile(sidecarPath(root), providerIds, state);
 }
 
 function tomlString(value) {
@@ -403,6 +404,8 @@ const BARE_SELECTOR_LINE_RE = /^(\s*model_provider\s*=\s*)(["'])([^"']*)\2(\s*(?
 // in official mode keeps judging official (the traces persist); switching
 // back is pointing the selector at a managed id again — no automatic
 // switch-back probing, by design.
+const LEGACY_RELAY_URL = /^\s*openai_base_url\s*=\s*(["'])https?:\/\/(?:127\.0\.0\.1|localhost):47[89]21\/?\1\s*(?:#.*)?$/i;
+
 export function detectCodexOfficialMode(existingText) {
   const text = existingText ?? "";
   let bareSelector = null;
@@ -415,7 +418,7 @@ export function detectCodexOfficialMode(existingText) {
       const kv = line.match(BARE_SELECTOR_LINE_RE);
       if (kv) bareSelector = kv[3];
     }
-    if (/^\s*openai_base_url\s*=/.test(line)) hasOpenAIBaseUrl = true;
+    if (LEGACY_RELAY_URL.test(line)) hasOpenAIBaseUrl = true;
   }
   if (bareSelector !== null && OFFICIAL_PROVIDER_IDS.has(bareSelector)) {
     return !(bareSelector === "openai" && hasOpenAIBaseUrl);
@@ -524,7 +527,7 @@ export function stripManagedTables(text) {
     const header = line.match(/^\s*\[([^\]]*)\]/);
     if (header) {
       const name = header[1];
-      inManagedTable = /^model_providers\."?anyswitch-/.test(name);
+      inManagedTable = /^model_providers\.["']?anyswitch-/.test(name);
       if (inManagedTable) continue;
     }
     if (!inManagedTable) out.push(line);
@@ -553,16 +556,16 @@ export function stripManagedBlock(text) {
 // `openai_base_url` pointing at the relay root (where /responses 404s) with
 // `model_provider = "openai"`. The stray key is dropped wholesale; the
 // selector is re-anchored onto a managed entry by protectModelProvider below.
-function dropLegacyKeys(text) {
+export function dropLegacyKeys(text) {
   const lines = text.split(/\r?\n/);
   const out = [];
   let inTopLevel = true;
   for (const line of lines) {
     if (/^\s*\[/.test(line)) inTopLevel = false;
-    if (inTopLevel && /^\s*openai_base_url\s*=/.test(line)) continue;
+    if (inTopLevel && LEGACY_RELAY_URL.test(line)) continue;
     out.push(line);
   }
-  return out.join("\n");
+  return out.length === lines.length ? text : out.join(text.includes("\r\n") ? "\r\n" : "\n");
 }
 
 // Selector protection, run on the fully merged text (so current managed tables
@@ -810,7 +813,8 @@ function removeCatalogFile(codexDir) {
 export function writeCodexConfig(store, port, token, sidecarRoot, configPath = codexConfigPath(), catalog = null, effortsEnabled = null, catalogTemplateOverride = undefined) {
   const managedProviders = extractManagedProviders(store);
   const autoChannel = deriveCodexAggregateChannel(store);
-  const previousManaged = readSidecar(sidecarRoot).providers;
+  const previous = readSidecar(sidecarRoot);
+  const previousManaged = previous.providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models", catalog: untouchedCatalog() };
   }
@@ -874,9 +878,11 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
     // regenerate the file, so it is cleaned up.
     catalogStatus = { state: "removed", entries: 0, reason: CATALOG_REASON_REMOVED };
   }
+  const state = merged.managed.length ? nativeModelState("codex", existing, previous, merged) : {};
+  if (!merged.managed.length) merged.text = restoreNativeModel("codex", merged.text, previous);
   const writeResult = writeCodexConfigToml(configPath, merged.text);
   if (writeResult.ok) {
-    writeSidecar(sidecarRoot, merged.managed);
+    writeSidecar(sidecarRoot, merged.managed, state);
     // Only the empty model set still removes the file, and it runs after the
     // config write: an outdated-but-present catalog still loads, a missing one
     // fails config load outright. The two downgrades above keep it — a stale

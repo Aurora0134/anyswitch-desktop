@@ -10,6 +10,8 @@ const webPorts = { panel: 47820, relay: 47821, terminal: 47823 };
 const standalonePorts = { panel: 47920, relay: 47921, terminal: 47923 };
 const isolatedPorts = { panel: 48920, relay: 48921, terminal: 48923 };
 const START_TIMEOUT_MS = 15_000;
+// Relay readiness includes the initial agent sync and must fit the IPC deadline.
+const RELAY_START_TIMEOUT_MS = 40_000;
 const PANEL_STOP_TIMEOUT_MS = 5000;
 const RELAY_STOP_TIMEOUT_MS = 22_000;
 
@@ -234,9 +236,30 @@ function createDesktopRuntime({
     return children.relay === record ? relayState("unknown", record.child.pid) : relayState("stopped");
   }
 
+  // A stopped Relay cannot own cleanup: it may already have crashed. Run the
+  // same isolated sync child from the desktop supervisor and wait before a
+  // subsequent start. Boot intent is deliberately independent of live state.
+  let withdrawal = null;
+  function withdrawModels() {
+    if (isolated || !clientSyncAuthorized || children.relay) return Promise.resolve();
+    withdrawal ??= (async () => {
+      const { spawnAgentSync } = await importService("src/agents/agent-sync-spawn.mjs");
+      const { syncStatusFromResult, writeSyncStatus } = await importService("src/shared/sync-status.mjs");
+      const result = await spawnAgentSync({
+        port: ports.relay, withdraw: true, nodePath, env: serviceEnv, timeoutMs: 30_000,
+      });
+      const status = syncStatusFromResult(result, "relay-stop");
+      writeSyncStatus(dataRoot, status);
+      if (!status.ok) console.error("Model withdrawal incomplete", status.failed, status.error);
+    })().catch(error => console.error("Model withdrawal failed", error))
+      .finally(() => { withdrawal = null; });
+    return withdrawal;
+  }
+
   function authorizeClientSync() {
     if (isolated || clientSyncAuthorized) return;
     clientSyncAuthorized = true;
+    if (!children.relay) void withdrawModels();
     for (const record of Object.values(children)) {
       if (record.ready && !record.exited) send(record.child, { type: "client-sync-authorized" });
     }
@@ -259,7 +282,9 @@ function createDesktopRuntime({
         // lingers after stop() below (same running:false value), and is
         // overwritten by a later start.
         if (action === "stop") writeRelayIntention(false);
-        await stopChild(children.relay);
+        const relay = children.relay;
+        await stopChild(relay);
+        await (relay?.withdrawal ?? withdrawModels());
         result = action === "restart" && generation === stopGeneration
           ? await startRelay() : { ok: true, relay: relayState("stopped") };
       }
@@ -338,7 +363,10 @@ function createDesktopRuntime({
     record.exit = new Promise((done) => { resolveExit = done; });
     function onExit(code, signal) {
       record.exited = true;
-      if (children[kind] === record) delete children[kind];
+      if (children[kind] === record) {
+        delete children[kind];
+        if (kind === "relay") record.withdrawal = withdrawModels();
+      }
       for (const completion of record.completions.values()) clearTimeout(completion.timer);
       record.completions.clear();
       const unsafeExit = record.ready && code !== 0 && !record.forcedPanelStop;
@@ -353,7 +381,8 @@ function createDesktopRuntime({
     });
     child.on("error", () => { if (!child.pid) onExit(); });
     const started = new Promise((done, reject) => {
-      const timeout = setTimeout(() => reject(new Error(kind + " startup timed out")), START_TIMEOUT_MS);
+      const timeout = setTimeout(() => reject(new Error(kind + " startup timed out")),
+        kind === "relay" ? RELAY_START_TIMEOUT_MS : START_TIMEOUT_MS);
       child.once("error", reject);
       record.exit.then(() => {
         clearTimeout(timeout);
@@ -420,6 +449,7 @@ function createDesktopRuntime({
   }
 
   async function startRelay() {
+    if (withdrawal) await withdrawal;
     const reused = children.relay?.ready === true;
     try {
       await launch("relay");
@@ -453,7 +483,9 @@ function createDesktopRuntime({
       // (panel's manual stop already recorded it) stays stopped. The update
       // path may re-write this after the new process takes over.
       writeRelayIntention(children.relay?.ready === true);
-      const results = await Promise.allSettled([stopChild(children.panel), stopChild(children.relay)]);
+      const relay = children.relay;
+      const results = await Promise.allSettled([stopChild(children.panel), stopChild(relay)]);
+      await (relay?.withdrawal ?? withdrawal);
       const failed = results.find((result) => result.status === "rejected");
       if (failed) throw failed.reason;
       if (isAutomaticSandbox) await rm(sandbox.sandbox, { recursive: true, force: true });
@@ -467,7 +499,7 @@ function createDesktopRuntime({
     return { autoDownloadUpdate: autoDownloadUpdates, updateChannel };
   }
 
-  return { start, stop, restart, startRelay, isRelayRunning: async () => (await getRelayStatus()).status === "running",
+  return { start, stop, restart, startRelay, withdrawModels, isRelayRunning: async () => (await getRelayStatus()).status === "running",
     panelUrl, isolated, nodePath, dataRoot, readUpdateSettings, authorizeClientSync,
     shouldRestoreRelayOnBoot: () => readRelayIntention(),
     getUpdateReleaseService, loadUpdateNetwork };

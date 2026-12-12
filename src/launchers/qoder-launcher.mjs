@@ -36,7 +36,7 @@ import { createUsageJournal } from "../shared/usage-journal.mjs";
 import { loadStore } from "../store/store-io.mjs";
 import { writeQoderConfig } from "./qoder-merge-config.mjs";
 import { refreshQoderModelCatalog, QODER_CDP_PORT } from "./qoder-cdp-refresh.mjs";
-import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, loadNativeSyncToken } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 
 export const RELAY_PORT = DEFAULT_RELAY_PORT;
 
@@ -156,16 +156,12 @@ export async function runQoderLauncher({
     // Sync BYOK config into Qoder's settings.json before spawning so the
     // customModels array reflects the current store. Errors are logged but
     // never block the launch — Qoder can still start with stale or no BYOK.
-    try {
-      const loaded = loadStoreFn();
-      if (!loaded.ok) {
-        log("warning: Anyswitch store could not be read; qoder settings not updated");
-      } else {
-        // Native mode syncs against the well-known port too, so the managed
-        // providers revive with the resident relay; the token then comes from
-        // the shared token file, and an unreadable token only skips the sync.
-        const syncToken = relay ? relay.token : loadNativeSyncToken({ loadToken, root: relayDataRoot(base), endpoint: "qoder", log });
-        if (syncToken) {
+    if (relay) {
+      try {
+        const loaded = loadStoreFn();
+        if (!loaded.ok) {
+          log("warning: Anyswitch store could not be read; qoder settings not updated");
+        } else {
           const sidecarRoot = relayDataRoot(base);
           // BYOK 写入的 settings.json 跟随要拉起的区域版：CN 在装时写
           // ~/.qoder-cn/settings.json，否则 ~/.qoder/settings.json。数据根目录
@@ -173,16 +169,16 @@ export async function runQoderLauncher({
           // qoderSettingsPath 只管国际版那一份）。
           const edition = resolveQoderLaunchEdition(base);
           const settingsPath = join(qoderDataRoot(base, edition), "settings.json");
-          const writeResult = await writeConfig(loaded.store, relay ? relay.port : RELAY_PORT, syncToken, sidecarRoot, settingsPath);
+          const writeResult = await writeConfig(loaded.store, relay.port, relay.token, sidecarRoot, settingsPath);
           if (!writeResult.ok) {
             log(`warning: qoder settings.json not updated: ${writeResult.reason ?? "unknown error"}`);
           } else if (!writeResult.unchanged) {
             log(`qoder settings.json updated`);
           }
         }
+      } catch (syncErr) {
+        log(`warning: qoder BYOK config sync failed: ${syncErr.message}`);
       }
-    } catch (syncErr) {
-      log(`warning: qoder BYOK config sync failed: ${syncErr.message}`);
     }
 
     // Relay mode injects ANYSWITCH_RELAY_TOKEN + NO_PROXY; native mode passes
@@ -252,8 +248,7 @@ export function realSpawnQoder({ env, args, onSpawned }) {
 export async function main(argv = process.argv.slice(2), overrides = {}) {
   const code = await runQoderLauncher({
     startRelay: connectResidentRelay,
-    writeConfig: (store, port, token, sidecarRoot, settingsPath) =>
-      writeQoderConfig(store, port, token, sidecarRoot, settingsPath),
+    writeConfig: residentModelWriter(writeQoderConfig, overrides),
     loadStore,
     loadToken: (root) => loadOrGenerateToken(root),
     refreshCatalog: (options) => refreshQoderModelCatalog(options),

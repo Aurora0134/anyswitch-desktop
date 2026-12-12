@@ -1,3 +1,4 @@
+import { withModelSyncLock } from "../agents/model-sync-lock.mjs";
 import { readFileSync } from "node:fs";
 import { DEFAULT_RELAY_PORT, probeRelay as probeResidentRelay } from "../relay/openai-server.mjs";
 import { relayDataRoot } from "../relay/relay-settings.mjs";
@@ -34,9 +35,7 @@ export async function connectResidentRelay({
 //     stripping, e.g. grok's XAI_API_KEY removal, does not happen);
 //   - one clear stderr line says the relay is unavailable and the tool is
 //     starting on its native configuration.
-// The managed-config sync still runs in native mode (best-effort, log-only on
-// failure as before): the managed entries point at the well-known port and
-// revive on their own once the watchdog-held resident relay answers again.
+// A native launch must leave the client configuration alone.
 
 // probeRelay / residentRelay are optional as a pair (codex/opencode have no
 // resident-probe level — their resident reuse happens inside listenLoopback).
@@ -83,14 +82,11 @@ export function buildNativeLauncherEnv({ base = {} } = {}) {
   return { ...base };
 }
 
-// Native-mode token for the managed-config sync: read the shared relay token
-// file (the same file a started relay would use). A failure only downgrades
-// the sync — it is logged and skipped, never blocks the launch.
-export function loadNativeSyncToken({ loadToken, root, endpoint, log }) {
-  try {
-    return loadToken(root);
-  } catch (error) {
-    log(`warning: relay token unavailable (${error.message}); ${endpoint} config not updated`);
-    return null;
-  }
+// Recheck after waiting for a simultaneous stop or store sync. Never hold the
+// lock while the client itself runs.
+export function residentModelWriter(write, { probeRelay = probeResidentRelay, base = process.env } = {}) {
+  return (...args) => withModelSyncLock(relayDataRoot(base), async () => {
+    if (!await probeRelay(DEFAULT_RELAY_PORT)) return { ok: true, unchanged: true };
+    return write(...args);
+  });
 }

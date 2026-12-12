@@ -38,6 +38,7 @@
 // declares a [models] table — TOML rejects duplicate table declarations, and
 // the user's own [models] (web_search, global defaults, …) is sacred.
 
+import { nativeModelState, restoreNativeModel } from "./native-model.mjs";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
@@ -95,8 +96,8 @@ export function readSidecar(root) {
   return readSidecarFile(sidecarPath(root));
 }
 
-export function writeSidecar(root, providerIds) {
-  writeSidecarFile(sidecarPath(root), providerIds);
+export function writeSidecar(root, providerIds, state) {
+  writeSidecarFile(sidecarPath(root), providerIds, state);
 }
 
 function tomlString(value) {
@@ -351,7 +352,8 @@ export function writeGrokConfigToml(filePath, text) {
 export function writeGrokConfig(store, port, token, sidecarRoot, configPath = grokConfigPath(), effort = null) {
   const managedProviders = extractManagedProviders(store);
   const autoChannel = deriveAnyswitchChannel(store, "grok");
-  const previousManaged = readSidecar(sidecarRoot).providers;
+  const previous = readSidecar(sidecarRoot);
+  const previousManaged = previous.providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };
   }
@@ -373,9 +375,11 @@ export function writeGrokConfig(store, port, token, sidecarRoot, configPath = gr
     }
     throw error;
   }
+  const state = merged.managed.length ? nativeModelState("grok", existing, previous, merged) : {};
+  if (!merged.managed.length) merged.text = restoreNativeModel("grok", merged.text, previous);
   const writeResult = writeGrokConfigToml(configPath, merged.text);
   if (writeResult.ok) {
-    writeSidecar(sidecarRoot, merged.managed);
+    writeSidecar(sidecarRoot, merged.managed, state);
   }
   // skipped travels with the result so the caller can surface why a catalog
   // entry is missing (see agent-sync's warning path).

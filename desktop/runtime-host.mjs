@@ -31,8 +31,9 @@ function requestFromDesktop(request) {
 }
 
 process.on("message", (message) => {
-  if (message?.type === "client-sync-authorized" && kind === "relay" && !shuttingDown) {
-    host?.authorizeClientSync?.();
+  if (message?.type === "client-sync-authorized" && !shuttingDown) {
+    process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC = "1";
+    if (kind === "relay") host?.authorizeClientSync?.();
   }
   if (message?.type !== "response") return;
   const waiter = pending.get(message.id);

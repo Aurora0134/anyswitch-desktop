@@ -15,7 +15,7 @@ import { createUsageJournal } from "../shared/usage-journal.mjs";
 import { writeDshProfilePatches, writeDshCredentialsRef } from "./dsh-merge-config.mjs";
 import { catalogForRoot, effortSupplementEnabled } from "../catalog/effort-catalog.mjs";
 import { loadPiAiReasoningIndex } from "../catalog/reasoning-fallback.mjs";
-import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, loadNativeSyncToken } from "./launcher-native-fallback.mjs";
+import { acquireRelayOrNative, buildNativeLauncherEnv, connectResidentRelay, residentModelWriter } from "./launcher-native-fallback.mjs";
 import { guardedClientEnv } from "../shared/desktop-client-guardrail.mjs";
 
 export function dshHomePath(base = process.env) {
@@ -137,27 +137,19 @@ export async function runDshLauncher({
   });
 
   try {
-    const loaded = loadStore();
-    if (!loaded.ok) {
-      log("warning: Anyswitch store could not be read; dsh settings not updated");
-    } else {
-      const sidecarRoot = relayDataRoot(base);
-      // Native mode syncs against the well-known port too, so the managed
-      // profiles revive with the resident relay. The credential must live in
-      // the profile itself — a surface that never ran this launcher (the
-      // official desktop app) reads it from there, never from an
-      // ANYSWITCH_RELAY_TOKEN this process may not even export. Native mode
-      // takes the shared token file (the same one a resident relay reads, so
-      // the profiles revive with it); a token that cannot be read only
-      // downgrades the sync, exactly as for the sibling launchers.
-      const token = relay
-        ? relay.token
-        : loadNativeSyncToken({ loadToken: loadOrGenerateToken, root: sidecarRoot, endpoint: "dsh", log });
-      const writeResult = await writeConfig(loaded.store, relay ? relay.port : RELAY_PORT, token, sidecarRoot);
-      if (!writeResult.ok) {
-        log(`warning: dsh profile patch not updated: ${writeResult.reason ?? "unknown error"}`);
-      } else if (!writeResult.unchanged) {
-        log("dsh profile patches updated");
+    if (relay) {
+      const loaded = loadStore();
+      if (!loaded.ok) {
+        log("warning: Anyswitch store could not be read; dsh settings not updated");
+      } else {
+        const sidecarRoot = relayDataRoot(base);
+        const token = relay.token;
+        const writeResult = await writeConfig(loaded.store, relay.port, token, sidecarRoot);
+        if (!writeResult.ok) {
+          log(`warning: dsh profile patch not updated: ${writeResult.reason ?? "unknown error"}`);
+        } else if (!writeResult.unchanged) {
+          log("dsh profile patches updated");
+        }
       }
     }
 
@@ -206,7 +198,7 @@ export async function main(argv = process.argv.slice(2)) {
     // 面板 ingest（47920），重试/故障才进得了面板「运行日志」（Claude 启动器
     // 同款转发，见 shared/logger.mjs 的 createPanelForwardingLogger）。
     startRelay: connectResidentRelay,
-    writeConfig: (store, port, token, sidecarRoot) => writeDshConfig(store, port, token, sidecarRoot),
+    writeConfig: residentModelWriter(writeDshConfig),
     spawnDsh: realSpawnDsh,
     log: (line) => process.stderr.write(`${line}\n`),
     dshArgs: argv,
