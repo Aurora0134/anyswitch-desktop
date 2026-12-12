@@ -6,8 +6,9 @@
 //     launcher 路径、其目录置顶用户 PATH。置顶是必要条件：追加条目永远排在
 //     Agent 自己的安装目录之后，命令查找轮不到门牌（见下方 PATH 批量手术）。
 //   - 掉线或 Agent 已不在的端点 → 门牌撤下；PATH 条目等目录清空后一并撤，
-//     命令落回 Agent 原生入口。三件套逐文件比对当前渲染结果，只有匹配的
-//     文件才归本管理器维护，用户自定义启动器保持原样。
+//     命令落回 Agent 原生入口。三件套逐文件比对认领面＝当前渲染或 Web 时代
+//     旧渲染（两者都是我们自己的产物，旧形态过认领即刷新成当前形态），只有
+//     匹配的文件才归本管理器维护，用户自定义启动器保持原样。
 //   - store 读不出来 → 整体不动（装与撤都停）：绝不基于半截状态动用户的盘
 //     与注册表。调用方（面板宿主启动、面板同步完成）全部非致命包裹，对账
 //     失败不拖倒任何主线。
@@ -33,6 +34,7 @@ import {
   SHIM_SPECS,
   createShimManager,
   renderShimScripts,
+  renderLegacyWebShimScripts,
   shimFileNames,
   shimInstallRoot,
   splitPathValue,
@@ -132,14 +134,18 @@ export function isEndpointWired(store, endpointId) {
 }
 
 /**
- * 三件套是否全是当前管理器的产物；缺文件按部分残留仍算我们的。任何一个在盘
- * 文件读出来对不上渲染即判异形：宁可不动，不可误写误删。
- * shimFileNames 的顺序（sh/.cmd/.ps1）与 renderShimScripts 的键（sh/cmd/ps1）
- * 按位一一对应——按文件名去索引渲染结果会恒 undefined，这里是两套命名的桥。
+ * 三件套是否全是本产品自己的产物；缺文件按部分残留仍算我们的。每个在盘文件
+ * 必须与当前渲染（renderShimScripts，需要 installRoot）或 Web 时代旧渲染
+ * （renderLegacyWebShimScripts，不依赖 installRoot——源码安装语境也能认领）
+ * 之一逐字节相等；任一文件两者都对不上即判异形：宁可不动，不可误写误删。
+ * 旧形态过认领后由 installShim 按幂等写整组刷新成当前分发器形态（掉线分支
+ * 则照常 removeShim），真正手写的门牌永远碰不到。
+ * shimFileNames 的顺序（sh/.cmd/.ps1）与两种渲染的键（sh/cmd/ps1）按位一一
+ * 对应——按文件名去索引渲染结果会恒 undefined，这里是两套命名的桥。
  */
 export function shimSetIsOurs(spec, dir, fs, { installRoot = null } = {}) {
-  if (!installRoot) return false;
-  const current = renderShimScripts(spec, { installRoot });
+  const current = installRoot ? renderShimScripts(spec, { installRoot }) : null;
+  const legacy = renderLegacyWebShimScripts(spec);
   const names = shimFileNames(spec);
   const kinds = ["sh", "cmd", "ps1"];
   for (let i = 0; i < names.length; i++) {
@@ -151,7 +157,9 @@ export function shimSetIsOurs(spec, dir, fs, { installRoot = null } = {}) {
     } catch {
       return false;
     }
-    if (current[kinds[i]] !== text) return false;
+    if (current !== null && current[kinds[i]] === text) continue;
+    if (legacy[kinds[i]] === text) continue;
+    return false;
   }
   return true;
 }

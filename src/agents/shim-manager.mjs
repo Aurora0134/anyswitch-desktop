@@ -122,6 +122,45 @@ export function renderShimScripts(spec, { installRoot } = {}) {
   };
 }
 
+// Web 时代（v0.7.6 冻结仓，anyswitch-web）源码安装面留下的门牌形态：node 直调
+// %LOCALAPPDATA%\Anyswitch\app 下的 launcher，ps1 无 BOM。桌面仓自有渲染器
+// （renderShimScripts）要求 installRoot、从不出此形态——所以盘上对得上的文件只
+// 能是我们自己的历史渲染，不是手写异形。对账（shim-reconcile 的 shimSetIsOurs）
+// 把它纳入认领面；字节按 Web 仓源码安装分支逐字复刻，勿按桌面惯例改写（无 BOM
+// 的 ps1、cygpath 探测行都是 Web 形态本来的样子）。
+export function renderLegacyWebShimScripts(spec) {
+  const args = spec.launcherArgs ?? [];
+  const shArgs = args.length > 0 ? ` ${args.join(" ")}` : "";
+  const launcherWinRel = spec.launcher.replace(/\//g, "\\");
+  const launcherWin = `%LOCALAPPDATA%\\Anyswitch\\app\\${launcherWinRel}`;
+  return {
+    sh: [
+      "#!/bin/sh",
+      'localappdata=$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || echo "$LOCALAPPDATA")',
+      `exec node "$localappdata/Anyswitch/app/${spec.launcher}"${shArgs} "$@"`,
+      "",
+    ].join("\n"),
+    cmd: [
+      "@ECHO off",
+      "SETLOCAL",
+      `node "${launcherWin}"${shArgs} %*`,
+      "EXIT /b %ERRORLEVEL%",
+      "",
+    ].join("\n"),
+    ps1: [
+      "#!/usr/bin/env pwsh",
+      `$launcher = Join-Path $env:LOCALAPPDATA 'Anyswitch\\app\\${launcherWinRel}'`,
+      "if ($MyInvocation.ExpectingInput) {",
+      `  $input | & node $launcher${shArgs} @args`,
+      "} else {",
+      `  & node $launcher${shArgs} @args`,
+      "}",
+      "exit $LASTEXITCODE",
+      "",
+    ].join("\n"),
+  };
+}
+
 // 本进程的打包安装根：分发器注入的 ANYSWITCH_* 环境推导；源码安装返回 null。
 // 门牌渲染与对账（shim-reconcile）共用这一个口径。
 export function shimInstallRoot(env = process.env) {
