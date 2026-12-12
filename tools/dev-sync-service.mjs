@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -34,17 +34,12 @@ const sourceRoot = root.replace(/[\\/]$/, '');
 // 不进 asar，只随 service 同步（见 stage-desktop.mjs 的 serviceFiles）。
 const isAsarDesktopFile = name => /^[\w-]+[.]cjs$/.test(name) || name === 'update-recovery.mjs' || name === 'splash.html';
 
+// 参数合法性在 main 内校验，使非法参数也经统一的「dev-sync：…」出口报告。
 const argv = process.argv.slice(2);
-for (const arg of argv) {
-  assert(['--dry-run', '--no-launch', '--restore', '--status'].includes(arg), 'Unknown dev-sync argument: ' + arg);
-}
-assert(new Set(argv).size === argv.length, 'Repeated dev-sync argument');
 const dryRun = argv.includes('--dry-run');
 const restore = argv.includes('--restore');
 const status = argv.includes('--status');
 const noLaunch = argv.includes('--no-launch');
-assert(!status || argv.length === 1, '--status 不与其他参数组合');
-assert(!restore || !dryRun, '--restore 不支持 --dry-run');
 
 function refuse(message) { throw new Error(message); }
 
@@ -105,6 +100,12 @@ async function digestFile(path, algorithm = 'sha512') {
 }
 
 async function main() {
+  for (const arg of argv) {
+    assert(['--dry-run', '--no-launch', '--restore', '--status'].includes(arg), 'Unknown dev-sync argument: ' + arg);
+  }
+  assert(new Set(argv).size === argv.length, 'Repeated dev-sync argument');
+  assert(!status || argv.length === 1, '--status 不与其他参数组合');
+  assert(!restore || !dryRun, '--restore 不支持 --dry-run');
   assert.equal(process.platform, 'win32', 'Desktop dev-sync runs on Windows');
   const localAppData = process.env.LOCALAPPDATA
     ?? (process.env.USERPROFILE ? join(process.env.USERPROFILE, 'AppData', 'Local') : '');
@@ -172,12 +173,23 @@ async function main() {
     if (stat.size !== record.size) refuse('保留安装器大小校验失败（期望 ' + record.size + ' 字节，实际 ' + stat.size + '）。');
     if (await digestFile(setupExe) !== record.sha512) refuse('保留安装器 SHA-512 校验失败。');
     console.log('还原：静默重装保留的官方安装器（v' + record.version + '）…');
-    // 整条命令行自建引号（与 update-recovery 的 C# 调用同构）：安装目录含空格，
-    // 而 node 的 verbatim 参数模式不会给 exe 路径加引号，故经 shell 传递；
-    // NSIS 对 /D= 取其后整行，路径不加引号。
-    const command = '"' + setupExe + '" /S /currentuser /D=' + installRoot;
-    const child = spawnSync(command, { shell: true, stdio: 'ignore', timeout: 600_000 });
-    assert(child.status === 0, '官方安装器静默重装失败（退出码 ' + child.status + '）');
+    // 保留安装器不能在安装目录内就地运行：就地运行时更新在旧卸载器一步失败，
+    // 安装器以退出码 2 结束，而安装末尾还要用新字节替换这个正在运行的映像。与
+    // 内置更新器一致，先复制到安装目录之外，从那里运行，用后删除。
+    const staging = await mkdtemp(join(tmpdir(), 'anyswitch-dev-restore-'));
+    try {
+      const setupCopy = join(staging, 'anyswitch-desktop-v' + record.version + '-win-x64-setup.exe');
+      await copyFile(setupExe, setupCopy);
+      // 整条命令行自建引号（与 update-recovery 的 C# 调用同构）：路径含空格，
+      // 而 node 的 verbatim 参数模式不会给 exe 路径加引号，故经 shell 传递；
+      // NSIS 对 /D= 取其后整行，路径不加引号。
+      const child = spawnSync('"' + setupCopy + '" /S /currentuser /D=' + installRoot,
+        { shell: true, stdio: 'ignore', timeout: 600_000 });
+      assert(child.status === 0, '官方安装器静默重装失败（退出码 ' + child.status
+        + '）：安装目录可能处于更新中断状态，退出应用后重新执行 --restore 即可恢复。');
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
     const restored = JSON.parse(await readFile(buildPath, 'utf8'));
     assert.equal(restored.version, record.version, 'Restored version mismatch');
     assert.equal(restored.buildId, record.buildId, 'Restored build ID mismatch');
