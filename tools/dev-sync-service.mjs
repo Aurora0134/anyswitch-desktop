@@ -1,45 +1,62 @@
 #!/usr/bin/env node
-// 开发实测开关（快照语义）：把当前检出的 service 侧内容按安装器同口径写入
-// 已安装的桌面版。开启后所有启动路径（含登录自启计划任务）都运行 dev 内容，
-// 直到 --restore 用安装目录保留的官方安装器静默重装还原。
-// 用法：node tools/dev-sync-service.mjs [--dry-run] [--no-launch] [--restore] [--status]
-//   默认（无参数）：前置检查 → 同步 → 写 dev 标记 → 启动（幂等，即「开启或刷新」）
+// 开发实测开关（快照语义）：把当前检出的代码面按安装器同口径写入已安装的
+// 桌面版——service 目录、app.asar 内的壳文件与随装脚本。开启后所有启动路径
+// （含登录自启计划任务）都运行 dev 内容，直到 --restore 用安装目录保留的官方
+// 安装器静默重装还原。
+// 用法：node tools/dev-sync-service.mjs [--dry-run] [--no-launch] [--restore] [--status] [--yes]
+//   默认（无参数）：前置检查 → 同步 → 启动 → 核对运行中的检查点（幂等）
 //   --dry-run   只报告将写入的内容，不改动安装目录，不启动
-//   --no-launch 同步后不自动启动
-//   --restore   校验并静默重装保留的官方安装器，关闭 dev，然后重新启动
+//   --no-launch 同步后不启动
+//   --restore   静默重装保留的官方安装器，关闭 dev，然后重新启动
 //   --status    只读报告 dev 状态（与其他参数互斥）
+//   --yes       应用在运行时不再确认，直接请求它自行退出后继续
+// 应用在运行时：交互执行先确认一次，再经 --desktop-dev-exit 请应用走自身的退出
+// 流程（停止 Relay 并结束内置终端）；应用没有退出就停下报告，不强制结束进程。
+// 非交互调用（管道、agent）不确认也不打扰，照旧拒绝。
 // 环境变量：ANYSWITCH_DESKTOP_INSTALL_ROOT 覆盖安装目录，默认
 //   %LOCALAPPDATA%\Programs\Anyswitch Desktop。
-// 前置：检出内已 npm install；桌面版已通过安装器安装；除 --status/--dry-run
-//   外要求应用未在运行（运行中的实例持有文件锁，且不会加载新代码）。
-// 边界：壳侧（asar 内 desktop 文件）、版本号或安装器脚本与安装版不一致时
-//   拒绝执行，提示改走完整构建加静默重装。
+// 边界：版本号或运行时（Electron、内置 Node）与安装版不一致时拒绝执行，提示改走
+//   完整构建加静默重装。electron-builder.yml 的打包结构与 NSIS 安装脚本的变更
+//   不在检测范围内，同样需要完整构建。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, realpathSync } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
-import { root, stageService } from './stage-desktop.mjs';
+import { createInterface } from 'node:readline';
+import { finished } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import { modulesRoot, nodeRelease, root, stageService, stageShell } from './stage-desktop.mjs';
 
 const EXE = 'AnyswitchDesktop.exe';
+const EXIT_FLAG = '--desktop-dev-exit';
+const DEV_PREFIX = 'dev-';
 const BUILD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const EXIT_WAIT_MS = 60_000;
+const READY_WAIT_MS = 30_000;
+const POLL_MS = 300;
 const BACKSLASH = '\\';
 const sourceRoot = root.replace(/[\\/]$/, '');
+const electronConfig = join(root, 'electron-builder.yml');
+// 随安装目录落盘、不进 asar 的两个脚本：更新恢复脚本与命令行入口。
+const looseScripts = [
+  ['installer/desktop/restore.ps1', ['resources', 'installer', 'restore.ps1']],
+  ['installer/desktop/anyswitch.cmd', ['anyswitch.cmd']],
+];
 
-// electron-builder 的 files 清单决定 asar 侧 desktop 文件集：desktop/*.cjs、
-// update-recovery.mjs 与 splash.html。desktop-dispatch.mjs 与 runtime-host.mjs
-// 不进 asar，只随 service 同步（见 stage-desktop.mjs 的 serviceFiles）。
-const isAsarDesktopFile = name => /^[\w-]+[.]cjs$/.test(name) || name === 'update-recovery.mjs' || name === 'splash.html';
-
-// 参数合法性在 main 内校验，使非法参数也经统一的「dev-sync：…」出口报告。
-const argv = process.argv.slice(2);
-const dryRun = argv.includes('--dry-run');
-const restore = argv.includes('--restore');
-const status = argv.includes('--status');
-const noLaunch = argv.includes('--no-launch');
+export function parseArgs(argv) {
+  const flags = ['--status', '--dry-run', '--no-launch', '--restore', '--yes'];
+  for (const arg of argv) assert(flags.includes(arg), 'Unknown dev-sync argument: ' + arg);
+  assert.equal(new Set(argv).size, argv.length, 'Repeated dev-sync argument');
+  const [status, dryRun, noLaunch, restore, yes] = flags.map(flag => argv.includes(flag));
+  assert(!status || argv.length === 1, '--status 不与其他参数组合');
+  assert(!restore || !dryRun, '--restore 不支持 --dry-run');
+  assert(!yes || !dryRun, '--yes 只用于真实同步或还原');
+  return { status, dryRun, noLaunch, restore, yes };
+}
 
 function refuse(message) { throw new Error(message); }
 
@@ -67,20 +84,93 @@ function git(args) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
-function appRunning() {
-  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? 'C:\\Windows';
-  const result = spawnSync(join(systemRoot, 'System32', 'tasklist.exe'),
-    ['/FI', 'IMAGENAME eq ' + EXE, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
-  // 个别 tasklist 变体在过滤无匹配时以非零退出码结束，因此以输出内容为准，
-  // 只把进程启动失败当作查询错误；误判为未运行时，后续文件占用报错兜底。
-  if (result.error) throw new Error('Cannot query running processes: ' + result.error.message);
-  return (result.stdout ?? '').includes(EXE);
+// 暂存树与安装目录的逐字节差异；安装目录里暂存树没有的文件删除。
+async function diffTree(staged, installed) {
+  const stagedFiles = (await collectFiles(staged)).sort();
+  const installedFiles = (await collectFiles(installed)).sort();
+  const stagedSet = new Set(stagedFiles);
+  const toCopy = [];
+  for (const file of stagedFiles) {
+    const current = await readFile(join(staged, file));
+    const present = await readFile(join(installed, file)).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (present === null || !present.equals(current)) toCopy.push({ file, current });
+  }
+  return { toCopy, toDelete: installedFiles.filter(file => !stagedSet.has(file)) };
 }
 
-function launchApp(installRoot) {
-  const child = spawn(join(installRoot, EXE), [], { detached: true, stdio: 'ignore', cwd: installRoot });
-  child.unref();
-  console.log('已启动 ' + EXE + '。');
+// 进程侧的唯一出口：应用是否在运行、请应用自行退出、启动、重装保留安装器。
+// 测试注入替身，真实实现只按可执行文件路径识别本安装目录的进程。
+export function windowsProcesses(env = process.env) {
+  const system32 = join(env.SystemRoot ?? env.WINDIR ?? 'C:\\Windows', 'System32');
+  return {
+    running(installRoot) {
+      const result = spawnSync(join(system32, 'tasklist.exe'),
+        ['/FI', 'IMAGENAME eq ' + EXE, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+      // 个别 tasklist 变体在过滤无匹配时以非零退出码结束，因此以输出内容为准，
+      // 只把进程启动失败当作查询错误。
+      if (result.error) throw new Error('Cannot query running processes: ' + result.error.message);
+      const named = (result.stdout ?? '').split(/\r?\n/).filter(line => line.includes(EXE));
+      if (!named.length) return [];
+      // tasklist 只给镜像名。再按可执行文件路径收窄到本安装目录：同名的其他
+      // 安装与测试副本互不干扰，随应用启动的内置 node 进程也一并计入。
+      const script = "Get-Process -Name AnyswitchDesktop,node -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"
+        + " | Where-Object { $_ -and $_.StartsWith('" + installRoot.replaceAll("'", "''")
+        + "', [StringComparison]::OrdinalIgnoreCase) }";
+      const narrow = spawnSync(join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true });
+      // PowerShell 不可用时退回按镜像名判断：宁可多等一次退出，也不在实例仍在时写文件。
+      return narrow.status === 0
+        ? narrow.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : named;
+    },
+    requestExit(exePath) {
+      spawn(exePath, [EXIT_FLAG], { detached: true, stdio: 'ignore' }).unref();
+    },
+    launch(exePath, installRoot) {
+      spawn(exePath, [], { detached: true, stdio: 'ignore', cwd: installRoot }).unref();
+    },
+    nodeVersion(nodeExe) {
+      const result = spawnSync(nodeExe, ['-p', 'process.version'], { encoding: 'utf8', windowsHide: true });
+      return result.status === 0 ? result.stdout.trim() : null;
+    },
+    async reinstall(setupExe, installRoot, version) {
+      // 保留安装器不能在安装目录内就地运行：就地运行时更新在旧卸载器一步失败，
+      // 安装器以退出码 2 结束，而安装末尾还要用新字节替换这个正在运行的映像。与
+      // 内置更新器一致，先复制到安装目录之外，从那里运行，用后删除。
+      const staging = await mkdtemp(join(tmpdir(), 'anyswitch-dev-restore-'));
+      try {
+        const setupCopy = join(staging, 'anyswitch-desktop-v' + version + '-win-x64-setup.exe');
+        await copyFile(setupExe, setupCopy);
+        // 整条命令行自建引号（与 update-recovery 的 C# 调用同构）：路径含空格，
+        // 而 node 的 verbatim 参数模式不会给 exe 路径加引号，故经 shell 传递；
+        // NSIS 对 /D= 取其后整行，路径不加引号。
+        const child = spawnSync('"' + setupCopy + '" /S /currentuser /D=' + installRoot,
+          { shell: true, stdio: 'ignore', timeout: 600_000 });
+        assert(child.status === 0, '官方安装器静默重装失败（退出码 ' + child.status
+          + '）：安装目录可能处于更新中断状态，退出应用后重新执行 --restore 即可恢复。');
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+function consoleIo(input = process.stdin, output = process.stdout) {
+  return {
+    interactive: Boolean(input.isTTY && output.isTTY),
+    log: line => output.write(line + '\n'),
+    async prompt(question) {
+      const lines = createInterface({ input, output, terminal: false });
+      try { return await new Promise(resolve => lines.question(question, resolve)); } finally { lines.close(); }
+    },
+  };
+}
+
+function loadAsar(env) {
+  try { return createRequire(join(modulesRoot(env), 'package.json'))('@electron/asar'); }
+  catch { return refuse('检出依赖不可用（@electron/asar）：先在检出内执行 npm install。'); }
 }
 
 async function writeJsonAtomic(path, value) {
@@ -99,63 +189,130 @@ async function digestFile(path, algorithm = 'sha512') {
   return digest.digest('base64');
 }
 
-async function main() {
-  for (const arg of argv) {
-    assert(['--dry-run', '--no-launch', '--restore', '--status'].includes(arg), 'Unknown dev-sync argument: ' + arg);
+// 启动后等面板以预期检查点应答：应用起来了而检查点不对，同样算失败。
+async function waitPanelReady(fetchImpl, port, expected, timeoutMs, wait) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const response = await fetchImpl('http://127.0.0.1:' + port + '/panel/api/app-info',
+        { redirect: 'error', signal: AbortSignal.timeout(1500) });
+      if (response.ok) {
+        const info = await response.json();
+        if (info?.edition === 'desktop' && info.buildId === expected) return info;
+      }
+    } catch { /* 还没监听：下一轮再探 */ }
+    if (Date.now() >= deadline) return null;
+    await wait(POLL_MS);
   }
-  assert(new Set(argv).size === argv.length, 'Repeated dev-sync argument');
-  assert(!status || argv.length === 1, '--status 不与其他参数组合');
-  assert(!restore || !dryRun, '--restore 不支持 --dry-run');
+}
+
+export async function runDevSync({
+  argv = [], env = process.env, io, processes = windowsProcesses(env), fetchImpl = fetch,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)), exitWaitMs = EXIT_WAIT_MS, readyWaitMs = READY_WAIT_MS,
+} = {}) {
+  io ??= consoleIo();
+  const { status, dryRun, noLaunch, restore, yes } = parseArgs(argv);
   assert.equal(process.platform, 'win32', 'Desktop dev-sync runs on Windows');
-  const localAppData = process.env.LOCALAPPDATA
-    ?? (process.env.USERPROFILE ? join(process.env.USERPROFILE, 'AppData', 'Local') : '');
+  const localAppData = env.LOCALAPPDATA
+    ?? (env.USERPROFILE ? join(env.USERPROFILE, 'AppData', 'Local') : '');
   assert(localAppData, 'LOCALAPPDATA is not set; cannot locate the desktop install');
-  const installRoot = (process.env.ANYSWITCH_DESKTOP_INSTALL_ROOT ?? join(localAppData, 'Programs', 'Anyswitch Desktop'))
+  const installRoot = (env.ANYSWITCH_DESKTOP_INSTALL_ROOT ?? join(localAppData, 'Programs', 'Anyswitch Desktop'))
     .replace(/[\\/]$/, '');
   const exePath = join(installRoot, EXE);
-  const asarPath = join(installRoot, 'resources', 'app.asar');
-  const buildPath = join(installRoot, 'resources', 'desktop-build.json');
-  const markerPath = join(installRoot, 'resources', 'dev-sync.json');
-  const serviceRoot = join(installRoot, 'resources', 'service');
-  if (!await exists(exePath) || !await exists(asarPath) || !await exists(buildPath) || !await exists(serviceRoot)) {
-    refuse('桌面版安装不完整（缺少 ' + installRoot + ' 下的关键文件）：先用安装器完成安装。');
+  const resources = join(installRoot, 'resources');
+  const asarPath = join(resources, 'app.asar');
+  const buildPath = join(resources, 'desktop-build.json');
+  const markerPath = join(resources, 'dev-sync.json');
+  const serviceRoot = join(resources, 'service');
+  const panelPort = Number(env.ANYSWITCH_DESKTOP_PANEL_PORT ?? 47920);
+  for (const required of [exePath, asarPath, join(installRoot, 'version'), buildPath, serviceRoot]) {
+    if (!await exists(required)) {
+      refuse('桌面版安装不完整（缺少 ' + required + '）：先用安装器完成安装。');
+    }
   }
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const installedBuild = JSON.parse(await readFile(buildPath, 'utf8'));
-  const running = appRunning();
+  const running = processes.running(installRoot);
   const marker = await readJsonIfExists(markerPath);
+  const head = git(['rev-parse', 'HEAD']);
+  const dirty = Boolean(git(['status', '--porcelain']));
+  let asar = null;
+  const shellFile = file => {
+    asar ??= loadAsar(env);
+    try { return asar.extractFile(asarPath, file.replaceAll('/', BACKSLASH)); } catch { return null; }
+  };
 
-  if (status) {
-    console.log('安装：' + installRoot + '（v' + installedBuild.version + '，buildId ' + installedBuild.buildId + '）');
-    console.log('应用：' + (running ? '运行中' : '未运行'));
-    const head = git(['rev-parse', 'HEAD']);
-    const dirty = Boolean(git(['status', '--porcelain']));
-    if (head) console.log('检出：' + sourceRoot + '（HEAD ' + head.slice(0, 8) + (dirty ? '，有未提交改动' : '') + '）');
-    const devOn = typeof installedBuild.buildId === 'string' && installedBuild.buildId.startsWith('dev-');
-    if (!devOn && !marker) {
-      console.log('dev：关闭。');
-    } else if (devOn && marker) {
-      console.log('dev：开启（' + installedBuild.buildId + '）。');
-      console.log('来源：检出 ' + marker.checkout + '，commit ' + String(marker.commit ?? '').slice(0, 8)
-        + (marker.dirty ? '（含未提交改动）' : '') + '，同步于 ' + marker.syncedAt);
-      if (head && marker.commit && head !== marker.commit) {
-        console.log('检出已前移：' + String(marker.commit).slice(0, 8) + ' → ' + head.slice(0, 8)
-          + '；再次同步即可刷新到当前检查点。');
-      }
-    } else if (devOn) {
-      console.log('dev：开启（' + installedBuild.buildId + '），但标记文件缺失；再次同步可修复。');
-    } else {
-      console.log('dev：关闭，但标记残留（官方安装已覆盖 dev 状态）；--restore 可清理，或直接再次同步重新开启。');
+  async function launchAndConfirm(expected, label) {
+    processes.launch(exePath, installRoot);
+    io.log('已启动 ' + EXE + '，等待面板就绪…');
+    const ready = await waitPanelReady(fetchImpl, panelPort, expected, readyWaitMs, wait);
+    if (!ready) {
+      refuse('应用已启动，但面板没有在 ' + Math.round(readyWaitMs / 1000) + ' 秒内以预期检查点就绪：'
+        + '请查看应用窗口，--status 可查看当前状态。');
     }
-    return;
+    io.log('实机运行中：' + label + '（面板 http://127.0.0.1:' + panelPort + '/panel）。');
   }
 
-  if (running) {
-    if (restore || !dryRun) {
-      refuse('Anyswitch Desktop 正在运行：请先从托盘完全退出（右键 → 退出）后'
-        + (restore ? '再还原。' : '再同步；运行中的实例持有文件锁，且不会加载新代码。'));
+  // 应用在运行时先让它自行退出；返回 false 表示用户取消了本次操作。
+  async function ensureStopped(action) {
+    if (!running.length) return true;
+    // 只有 dev 构建响应退出参数，正式构建忽略它；旧基线的 dev 壳也不认识该参数，
+    // 请求只会把窗口打开。这两种情形都要从托盘手动退出，发出请求只会白等。
+    const devBuild = typeof installedBuild.buildId === 'string' && installedBuild.buildId.startsWith(DEV_PREFIX);
+    if (!devBuild) {
+      refuse('Anyswitch Desktop 正在运行正式构建，它不响应自动退出：请从托盘退出应用后再次' + action
+        + '；dev 开启后即可自动退出。');
     }
-    console.log('注意：应用正在运行；干跑不受影响，真实同步会被拒绝。');
+    if (!shellFile('desktop/main.cjs')?.includes(EXIT_FLAG)) {
+      refuse('当前安装的 dev 壳来自旧基线，不支持自动退出：请从托盘退出应用后再次' + action + '，此后即可自动退出。');
+    }
+    if (!yes) {
+      if (!io.interactive) {
+        refuse('Anyswitch Desktop 正在运行：从托盘完全退出（右键 → 退出）后再' + action
+          + '；运行中的实例持有文件锁，且不会加载新代码。');
+      }
+      io.log('Anyswitch Desktop 正在运行。继续将退出应用：停止 Relay，并结束正在运行的内置终端。');
+      if (!/^y(es)?$/i.test((await io.prompt('退出并继续？[Y/N] ')).trim())) {
+        io.log('已取消，未改动安装目录。');
+        return false;
+      }
+    }
+    io.log('等待应用退出…');
+    processes.requestExit(exePath);
+    const deadline = Date.now() + exitWaitMs;
+    while (processes.running(installRoot).length) {
+      if (Date.now() >= deadline) {
+        refuse('应用没有在 ' + Math.round(exitWaitMs / 1000) + ' 秒内退出，已停止且未改动安装目录：'
+          + '请从托盘退出后重试（不会强制结束进程）。');
+      }
+      await wait(POLL_MS);
+    }
+    running.length = 0;
+    return true;
+  }
+
+  if (status) {
+    io.log('安装：' + installRoot + '（v' + installedBuild.version + '，buildId ' + installedBuild.buildId + '）');
+    io.log('应用：' + (running.length ? '运行中' : '未运行'));
+    if (head) io.log('检出：' + sourceRoot + '（HEAD ' + head.slice(0, 8) + (dirty ? '，有未提交改动' : '') + '）');
+    const devOn = typeof installedBuild.buildId === 'string' && installedBuild.buildId.startsWith(DEV_PREFIX);
+    if (!devOn && !marker) {
+      io.log('dev：关闭。');
+    } else if (devOn && marker) {
+      io.log('dev：开启（' + installedBuild.buildId + '）。');
+      io.log('来源：检出 ' + marker.checkout + '，commit ' + String(marker.commit ?? '').slice(0, 8)
+        + (marker.dirty ? '（含未提交改动）' : '') + '，同步于 ' + marker.syncedAt);
+      if (head && marker.commit && head !== marker.commit) {
+        const ahead = git(['rev-list', '--count', marker.commit + '..HEAD']);
+        io.log('检出已前移：' + String(marker.commit).slice(0, 8) + ' → ' + head.slice(0, 8)
+          + (ahead === '0' ? '' : '（领先 ' + ahead + ' 个提交）') + '；再次同步即可切换到当前检查点。');
+      }
+    } else if (devOn) {
+      io.log('dev：开启（' + installedBuild.buildId + '），但标记文件缺失；再次同步可修复。');
+    } else {
+      io.log('dev：关闭，但标记残留（官方安装已覆盖 dev 状态）；--restore 可清理，或直接再次同步重新开启。');
+    }
+    return;
   }
 
   if (restore) {
@@ -172,117 +329,85 @@ async function main() {
     assert(stat.isFile(), 'Unexpected retained installer path');
     if (stat.size !== record.size) refuse('保留安装器大小校验失败（期望 ' + record.size + ' 字节，实际 ' + stat.size + '）。');
     if (await digestFile(setupExe) !== record.sha512) refuse('保留安装器 SHA-512 校验失败。');
-    console.log('还原：静默重装保留的官方安装器（v' + record.version + '）…');
-    // 保留安装器不能在安装目录内就地运行：就地运行时更新在旧卸载器一步失败，
-    // 安装器以退出码 2 结束，而安装末尾还要用新字节替换这个正在运行的映像。与
-    // 内置更新器一致，先复制到安装目录之外，从那里运行，用后删除。
-    const staging = await mkdtemp(join(tmpdir(), 'anyswitch-dev-restore-'));
-    try {
-      const setupCopy = join(staging, 'anyswitch-desktop-v' + record.version + '-win-x64-setup.exe');
-      await copyFile(setupExe, setupCopy);
-      // 整条命令行自建引号（与 update-recovery 的 C# 调用同构）：路径含空格，
-      // 而 node 的 verbatim 参数模式不会给 exe 路径加引号，故经 shell 传递；
-      // NSIS 对 /D= 取其后整行，路径不加引号。
-      const child = spawnSync('"' + setupCopy + '" /S /currentuser /D=' + installRoot,
-        { shell: true, stdio: 'ignore', timeout: 600_000 });
-      assert(child.status === 0, '官方安装器静默重装失败（退出码 ' + child.status
-        + '）：安装目录可能处于更新中断状态，退出应用后重新执行 --restore 即可恢复。');
-    } finally {
-      await rm(staging, { recursive: true, force: true });
-    }
+    io.log('还原：静默重装保留的官方安装器（v' + record.version + '）…');
+    if (!await ensureStopped('还原')) return;
+    await processes.reinstall(setupExe, installRoot, record.version);
     const restored = JSON.parse(await readFile(buildPath, 'utf8'));
     assert.equal(restored.version, record.version, 'Restored version mismatch');
     assert.equal(restored.buildId, record.buildId, 'Restored build ID mismatch');
     await rm(markerPath, { force: true });
-    console.log('已还原官方版本（v' + record.version + '，buildId ' + record.buildId + '），dev 已关闭。');
-    if (!noLaunch) launchApp(installRoot);
+    io.log('已还原官方版本（v' + record.version + '，buildId ' + record.buildId + '），dev 已关闭。');
+    if (!noLaunch) await launchAndConfirm(record.buildId, '官方构建 ' + record.buildId);
     return;
   }
 
-  // ── 同步模式：版本与壳侧门禁 ─────────────────────────────────────────────
-  let asar;
-  try { asar = createRequire(import.meta.url)('@electron/asar'); }
-  catch { refuse('本检出缺少依赖（@electron/asar）：先在检出内执行 npm install。'); }
-  const asarManifest = JSON.parse(asar.extractFile(asarPath, 'package.json').toString('utf8'));
-  if (manifest.version !== installedBuild.version || manifest.version !== asarManifest.version) {
-    refuse('版本不一致（源码 ' + manifest.version + ' / 安装 ' + installedBuild.version + ' / 安装包 '
-      + asarManifest.version + '）：版本变更需完整构建并重装。');
+  // ── 同步：版本与运行时门禁 ─────────────────────────────────────────────
+  if (manifest.version !== installedBuild.version) {
+    refuse('版本不一致（源码 ' + manifest.version + ' / 安装 ' + installedBuild.version
+      + '）：版本变更需完整构建并重装。');
   }
-  if (dryRun) console.log('检出：' + sourceRoot);
-  console.log('安装：' + installRoot + '（v' + installedBuild.version + '，buildId ' + installedBuild.buildId + '）');
-
-  const desktopEntries = (await readdir(join(root, 'desktop'), { withFileTypes: true }))
-    .filter(entry => entry.isFile() && isAsarDesktopFile(entry.name))
-    .map(entry => 'desktop/' + entry.name);
-  const shellFiles = [...desktopEntries, 'LICENSE', 'NOTICE', 'anyswitch.ico', 'docs/assets/logo.png'];
-  const entries = asar.listPackage(asarPath)
-    .map(file => file.replaceAll(BACKSLASH, '/').replace(/^\//, ''));
-  // listPackage 同时列出目录条目：把是其他条目前缀的视为目录剔除；node_modules
-  // 是 electron-builder 依赖打包产物，不属于壳门禁范围。
-  const directories = new Set(entries.filter(a => entries.some(b => b !== a && b.startsWith(a + '/'))));
-  const asarFiles = entries.filter(file => !directories.has(file) && file !== 'package.json'
-    && !file.startsWith('node_modules/'));
-  const asarSet = new Set(asarFiles);
-  const shellChanged = [];
-  for (const file of shellFiles) {
-    if (!asarSet.has(file)) { shellChanged.push(file + '（安装包缺失）'); continue; }
-    const installed = asar.extractFile(asarPath, file.replaceAll('/', BACKSLASH));
-    const current = await readFile(join(root, file));
-    if (!installed.equals(current)) shellChanged.push(file);
+  const asarVersion = JSON.parse(shellFile('package.json') ?? '{}').version;
+  if (asarVersion !== installedBuild.version) {
+    refuse('安装目录的壳版本（' + asarVersion + '）与构建编号（' + installedBuild.version
+      + '）不一致：安装可能处于更新中断状态，请用安装包修复。');
   }
-  for (const file of asarFiles) {
-    if (!shellFiles.includes(file)) shellChanged.push(file + '（源码缺失）');
-  }
-  const installerPairs = [
-    ['installer/desktop/restore.ps1', join(installRoot, 'resources', 'installer', 'restore.ps1')],
-    ['installer/desktop/anyswitch.cmd', join(installRoot, 'anyswitch.cmd')],
-  ];
-  for (const [sourceFile, installedFile] of installerPairs) {
-    const current = await readFile(join(root, sourceFile)).catch(error => null);
-    const installed = await readFile(installedFile).catch(error => null);
-    if (current === null || installed === null || !current.equals(installed)) shellChanged.push(sourceFile);
-  }
-  if (shellChanged.length) {
-    refuse('壳侧与安装版不一致，service 同步无法交付：\n  ' + preview(shellChanged).join('\n  ')
-      + '\n请完整构建并重装：npm run build:desktop，然后静默安装：\n  '
-      + join(root, 'dist', 'desktop', 'anyswitch-desktop-v' + manifest.version + '-win-x64-setup.exe')
-      + ' /S /currentuser /D=' + installRoot);
-  }
-  console.log('壳侧一致（' + shellFiles.length + ' 个文件，v' + manifest.version + '）。');
-
-  if (marker && !(typeof installedBuild.buildId === 'string' && installedBuild.buildId.startsWith('dev-'))) {
-    console.log('提示：dev 状态已被官方安装覆盖，本次重新建立。');
+  const installedElectron = (await readFile(join(installRoot, 'version'), 'utf8')).trim();
+  const sourceElectron = (await readFile(electronConfig, 'utf8')).match(/^electronVersion:[ \t]*(\S+)[ \t]*$/m)?.[1];
+  assert(sourceElectron, 'electron-builder.yml has no electronVersion');
+  const sourceNode = nodeRelease.replace(/^node-(v[^-]+)-.*$/, '$1');
+  const installedNode = processes.nodeVersion(join(resources, 'node', 'node.exe'));
+  const runtimeDrift = [];
+  if (installedElectron !== sourceElectron) runtimeDrift.push('Electron 安装 ' + installedElectron + ' / 源码 ' + sourceElectron);
+  if (installedNode !== sourceNode) runtimeDrift.push('内置 Node 安装 ' + installedNode + ' / 源码 ' + sourceNode);
+  if (runtimeDrift.length) {
+    refuse('运行时与源码不一致（' + runtimeDrift.join('；') + '）：运行时变更需完整构建并重装。');
   }
 
-  const head = git(['rev-parse', 'HEAD']);
-  const dirty = Boolean(git(['status', '--porcelain']));
-  let buildId = head ? 'dev-' + head.slice(0, 8) + (dirty ? '-dirty' : '') : null;
-  if (!buildId || !BUILD_ID_PATTERN.test(buildId)) buildId = 'dev-' + randomUUID().slice(0, 8);
+  let buildId = head ? DEV_PREFIX + head.slice(0, 8) + (dirty ? '-dirty' : '') : null;
+  if (!buildId || !BUILD_ID_PATTERN.test(buildId)) buildId = DEV_PREFIX + randomUUID().slice(0, 8);
+  const markerCommit = marker?.commit;
+  const ahead = head && markerCommit && head !== markerCommit ? git(['rev-list', '--count', markerCommit + '..HEAD']) : null;
 
   const staging = await mkdtemp(join(tmpdir(), 'anyswitch-dev-sync-'));
   try {
+    const stagedApp = join(staging, 'app');
     const stagedService = join(staging, 'service');
-    await stageService(stagedService, manifest.version);
-    const stagedFiles = (await collectFiles(stagedService)).sort();
-    const installedFiles = (await collectFiles(serviceRoot)).sort();
-    const stagedSet = new Set(stagedFiles);
-    const toDelete = installedFiles.filter(file => !stagedSet.has(file));
-    const toCopy = [];
-    for (const file of stagedFiles) {
-      const current = await readFile(join(stagedService, file));
-      const installed = await readFile(join(serviceRoot, file)).catch(error => {
+    const shellFiles = await stageShell(stagedApp, manifest);
+    await stageService(stagedService, manifest.version, modulesRoot(env));
+    const { toCopy, toDelete } = await diffTree(stagedService, serviceRoot);
+    const shellChanged = [];
+    for (const file of shellFiles) {
+      const present = shellFile(file);
+      if (present === null || !present.equals(await readFile(join(stagedApp, file)))) shellChanged.push(file);
+    }
+    const scriptChanges = [];
+    for (const [source, target] of looseScripts) {
+      const current = await readFile(join(root, source));
+      const targetPath = join(installRoot, ...target);
+      const present = await readFile(targetPath).catch(error => {
         if (error.code !== 'ENOENT') throw error;
         return null;
       });
-      if (installed === null || !installed.equals(current)) toCopy.push({ file, current });
+      if (present === null || !present.equals(current)) scriptChanges.push({ source, targetPath, current });
     }
-    console.log('service 同步：更新 ' + toCopy.length + ' 个文件，删除 ' + toDelete.length + ' 个文件。');
-    if (toCopy.length) console.log('  ' + preview(toCopy.map(entry => entry.file)).join('\n  '));
-    if (toDelete.length) console.log('  删除：' + preview(toDelete).join('\n  '));
+
+    io.log('检出：' + sourceRoot + (head ? '（HEAD ' + head.slice(0, 8) + (dirty ? '，有未提交改动' : '') + '）' : ''));
+    io.log('安装：' + installRoot + '（v' + installedBuild.version + '，buildId ' + installedBuild.buildId + '）');
+    io.log('检查点：' + installedBuild.buildId + ' → ' + buildId
+      + (installedBuild.buildId === buildId ? '（已是当前检出）' : ahead === null ? '' : '（领先 ' + ahead + ' 个提交）'));
+    io.log('service 同步：更新 ' + toCopy.length + ' 个文件，删除 ' + toDelete.length + ' 个文件。');
+    if (toCopy.length) io.log('  更新：' + preview(toCopy.map(entry => entry.file)).join('\n  '));
+    if (toDelete.length) io.log('  删除：' + preview(toDelete).join('\n  '));
+    if (shellChanged.length) io.log('壳侧同步（app.asar）：' + preview(shellChanged).join(', '));
+    else io.log('壳侧一致（' + shellFiles.length + ' 个文件）。');
+    if (scriptChanges.length) io.log('随装脚本：' + preview(scriptChanges.map(entry => entry.source)).join(', '));
     if (dryRun) {
-      console.log('干跑完成：未写入任何文件，buildId 将改为 ' + buildId + '。');
+      if (running.length) io.log('注意：应用正在运行，干跑不受影响。');
+      io.log('干跑完成：未写入任何文件。');
       return;
     }
+    if (!await ensureStopped('同步')) return;
+
     // 只清理因删除而腾空的目录：取被删文件的各级祖先，自深向浅；非空与已不存在
     // 都无需处理。原本就空的目录不在此列。（rm 不带 recursive 在目录上恒报
     // EISDIR，不能用来试探目录是否为空。）
@@ -318,21 +443,44 @@ async function main() {
         if (error.code !== 'ENOTEMPTY' && error.code !== 'ENOENT') throw error;
       });
     }
+    if (shellChanged.length) {
+      // asar 写在安装目录内再改名顶替：跨卷改名会失败，改名则要么整份换新要么不动。
+      const stagedAsar = join(resources, 'app.asar.dev-sync-tmp');
+      await rm(stagedAsar, { force: true });
+      try {
+        // createPackage 在流写完之前就返回：必须等流结束再改名顶替。
+        await finished(await asar.createPackage(stagedApp, stagedAsar));
+        await rename(stagedAsar, asarPath);
+        // asar 库按归档路径缓存文件头：顶替之后旧头的偏移全部失效。
+        asar.uncache(asarPath);
+      } finally {
+        await rm(stagedAsar, { force: true });
+      }
+    }
+    for (const { targetPath, current } of scriptChanges) await writeFile(targetPath, current);
     if (installedBuild.buildId !== buildId) {
       await writeJsonAtomic(buildPath, { version: installedBuild.version, buildId });
-      console.log('buildId：' + installedBuild.buildId + ' → ' + buildId);
+      io.log('buildId：' + installedBuild.buildId + ' → ' + buildId);
     }
     await writeJsonAtomic(markerPath, {
       schema: 1, checkout: sourceRoot, commit: head, dirty, syncedAt: new Date().toISOString(),
     });
-    console.log('同步完成（dev ' + buildId + '）。');
-    if (!noLaunch) launchApp(installRoot);
+    io.log('同步完成（dev ' + buildId + '）。');
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
+  if (!noLaunch) await launchAndConfirm(buildId, 'dev ' + buildId);
 }
 
-await main().catch(error => {
-  console.error('dev-sync：' + (error instanceof Error ? error.message : error));
-  process.exitCode = 1;
-});
+function isEntryModule(argv1, metaUrl) {
+  if (typeof argv1 !== 'string' || argv1.length === 0) return false;
+  const norm = path => { try { return realpathSync(path); } catch { return path; } };
+  try { return norm(fileURLToPath(metaUrl)) === norm(argv1); } catch { return false; }
+}
+
+if (isEntryModule(process.argv[1], import.meta.url)) {
+  runDevSync({ argv: process.argv.slice(2) }).catch(error => {
+    console.error('dev-sync：' + (error instanceof Error ? error.message : error));
+    process.exitCode = 1;
+  });
+}

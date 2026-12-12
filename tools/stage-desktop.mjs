@@ -2,16 +2,20 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { copyFile, cp, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { copyFile, cp, lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 export const stage = join(root, '.stage-desktop');
-const nodeRelease = 'node-v22.23.5-win-x64';
+export const nodeRelease = 'node-v22.23.5-win-x64';
 const nodeSha256 = '4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3';
+// electron-builder.yml 的 files 清单决定 app.asar 的内容：壳代码、随装文本与
+// 图标资源。dev-sync 按同一份清单暂存并重打 asar，壳侧改动因此也能同步。
+const shellDesktopFiles = /^[\w-]+[.]cjs$|^update-recovery[.]mjs$|^splash[.]html$/;
+const shellRootFiles = ['LICENSE', 'NOTICE', 'anyswitch.ico', 'docs/assets/logo.png'];
 const serviceFiles = [
   'LICENSE', 'NOTICE', 'anyswitch.ico', 'dpapi.ps1', 'codex-model-catalog-template.json',
   'thinking-efforts-baseline.json', 'docs/assets/logo.png', 'skills/anyswitch-preset/SKILL.md',
@@ -81,9 +85,18 @@ async function stageNode(env, nodeDir) {
   if (!env.ANYSWITCH_DESKTOP_NODE_ZIP) await rm(zip);
 }
 
+// 依赖目录：默认取本检出。dev-sync 可把它指向另一份锁文件相同的检出，
+// 让尚未安装依赖的 worktree 也能暂存。
+export function modulesRoot(env = process.env) {
+  const override = env.ANYSWITCH_DESKTOP_NODE_MODULES;
+  if (override === undefined) return join(root, 'node_modules');
+  assert(override && isAbsolute(override), 'ANYSWITCH_DESKTOP_NODE_MODULES must be an absolute path');
+  return override;
+}
+
 // Keep the separate Node service's native dependencies out of
 // electron-builder's dependency/rebuild scan.
-export async function stageService(service, version) {
+export async function stageService(service, version, modules = modulesRoot()) {
   for (const path of serviceFiles) await copy(join(root, path), join(service, path));
   await cp(join(root, 'src'), join(service, 'src'), { recursive: true, filter: async (src) => {
     const name = basename(src);
@@ -94,10 +107,10 @@ export async function stageService(service, version) {
   await writeJson(join(service, 'package.json'), { name: 'anyswitch', version, license: 'Apache-2.0' });
   for (const [name, assets] of Object.entries(xterm)) {
     for (const path of ['package.json', 'LICENSE', ...assets]) {
-      await copy(join(root, 'node_modules', name, path), join(service, 'node_modules', name, path));
+      await copy(join(modules, name, path), join(service, 'node_modules', name, path));
     }
   }
-  const ptySrc = join(root, 'node_modules', 'node-pty');
+  const ptySrc = join(modules, 'node-pty');
   const ptyDst = join(service, 'node_modules', 'node-pty');
   for (const path of ['package.json', 'LICENSE', ...ptyFiles.map(path => join(ptyArch, path))]) {
     await copy(join(ptySrc, path), join(ptyDst, path));
@@ -106,6 +119,27 @@ export async function stageService(service, version) {
     const stat = await lstat(path);
     return stat.isDirectory() || (stat.isFile() && path.endsWith('.js'));
   } });
+}
+
+// 暂存进入 app.asar 的文件集，返回暂存文件的相对路径（正斜杠）。
+export async function stageShell(app, manifest) {
+  const staged = [];
+  await mkdir(join(app, 'desktop'), { recursive: true });
+  for (const name of (await readdir(join(root, 'desktop'))).sort()) {
+    if (shellDesktopFiles.test(name) && (await lstat(join(root, 'desktop', name))).isFile()) {
+      await copy(join(root, 'desktop', name), join(app, 'desktop', name));
+      staged.push('desktop/' + name);
+    }
+  }
+  for (const path of shellRootFiles) {
+    await copy(join(root, path), join(app, path));
+    staged.push(path);
+  }
+  await writeJson(join(app, 'package.json'), {
+    name: manifest.name, version: manifest.version, description: manifest.description, license: manifest.license,
+    main: manifest.main,
+  });
+  return [...staged, 'package.json'].sort();
 }
 
 export async function stageDesktop(env = process.env) {
@@ -125,16 +159,10 @@ export async function stageDesktop(env = process.env) {
   if (oldStage) assert(oldStage.isDirectory() && !oldStage.isSymbolicLink(), 'Unexpected Desktop staging path');
   await rm(stage, { recursive: true, force: true });
   await mkdir(app, { recursive: true });
-  for (const dir of ['desktop', 'docs/assets']) await mkdir(join(app, dir), { recursive: true });
-  await cp(join(root, 'desktop'), join(app, 'desktop'), { recursive: true, filter: async source => {
-    if (source === join(root, 'desktop')) return true;
-    return /^(?:[\w-]+[.]cjs|(?:update-recovery|desktop-dispatch)[.]mjs|splash[.]html)$/.test(basename(source)) && (await lstat(source)).isFile();
-  } });
-  for (const path of ['LICENSE', 'NOTICE', 'anyswitch.ico', 'docs/assets/logo.png']) await copy(join(root, path), join(app, path));
-  await writeJson(join(app, 'package.json'), {
-    name: manifest.name, version: manifest.version, description: manifest.description, license: manifest.license,
-    main: manifest.main,
-  });
+  await stageShell(app, manifest);
+  // The dispatcher is staged beside the shell, but electron-builder's files list
+  // keeps it out of app.asar; the service copy is the one that runs.
+  await copy(join(root, 'desktop', 'desktop-dispatch.mjs'), join(app, 'desktop', 'desktop-dispatch.mjs'));
   await stageService(service, manifest.version);
   for (const file of ['restore.ps1']) {
     await copy(join(root, 'installer/desktop', file), join(resources, 'installer', file));

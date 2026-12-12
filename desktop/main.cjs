@@ -13,6 +13,8 @@ const ICON_PATH = path.join(__dirname, "..", "anyswitch.ico");
 const TRAY_OPEN = "打开 Anyswitch";
 const TRAY_BROWSER = "在浏览器中打开";
 const TRAY_EXIT = "退出 Anyswitch";
+const DEV_EXIT_FLAG = "--desktop-dev-exit";
+const DEV_BUILD_PREFIX = "dev-";
 const IPC = {
   minimize: "anyswitch:window:minimize",
   toggleMaximize: "anyswitch:window:toggle-maximize",
@@ -28,6 +30,15 @@ function absolutePath(value) {
 }
 
 function parseStartupArgs(argv) {
+  // A dev-sync exit request carries no other option: it only asks the running
+  // instance to leave through its own shutdown path.
+  const devExitArgs = argv.filter(arg => arg === DEV_EXIT_FLAG);
+  const devExit = devExitArgs.length > 0;
+  if (devExit && (devExitArgs.length !== 1 || argv.some(arg => arg !== DEV_EXIT_FLAG
+      && (arg === "--tray" || arg === "--start-relay" || arg === "--desktop-verify-installed"
+        || arg.startsWith("--desktop-health-file") || arg.startsWith("--desktop-health-token"))))) {
+    throw new Error("Invalid " + DEV_EXIT_FLAG);
+  }
   function option(name) {
     const matches = argv.filter(arg => arg === name || arg.startsWith(name + "="));
     if (matches.length === 0) return null;
@@ -50,6 +61,7 @@ function parseStartupArgs(argv) {
     startRelay: argv.includes("--start-relay"),
     health: file === null ? null : { file: path.normalize(file), token },
     verifyInstalled,
+    devExit,
   };
 }
 
@@ -116,7 +128,12 @@ async function launchDesktop({
     app.setPath("userData", profile);
     app.setPath("sessionData", profile);
   }
-  if (!app.requestSingleInstanceLock({ healthRequest: Boolean(options.health) })) {
+  if (!app.requestSingleInstanceLock({ healthRequest: Boolean(options.health), devExitRequest: options.devExit })) {
+    app.quit();
+    return;
+  }
+  // No other instance holds the lock, so there is nothing for the request to exit.
+  if (options.devExit) {
     app.quit();
     return;
   }
@@ -488,7 +505,18 @@ async function launchDesktop({
     ]));
   }
 
-  app.on("second-instance", (_event, _argv, _cwd, data) => { if (!data?.healthRequest) openWindow(); });
+  // Dev-sync asks a running development build to leave through the same shutdown
+  // path as the tray exit. Official builds ignore the request, and a request never
+  // interrupts the user's own exit confirmation.
+  app.on("second-instance", (_event, _argv, _cwd, data) => {
+    if (data?.devExitRequest) {
+      if (build.buildId.startsWith(DEV_BUILD_PREFIX) && !shutdownTask && !confirmingExit) {
+        void shutdown().catch(report);
+      }
+      return;
+    }
+    if (!data?.healthRequest) openWindow();
+  });
   app.on("activate", openWindow);
   app.on("window-all-closed", () => {});
   app.on("before-quit", event => {

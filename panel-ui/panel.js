@@ -334,6 +334,7 @@ async function api(method, path, body, signal) {
   // 页面里不写死版本号（写死就得每次发版记得手改，漏改即显示过期版本）。
   // 取不到就保持隐藏：宁可没有徽标，也不显示占位符或可能过期的数字。
   // 左栏和页脚共用版本号。页脚在取到版本后才添加分隔点。
+  // dev-sync 写入的开发构建在版本号后加 -dev，实测时一眼分得清正式版。
   async function initBrandVersion() {
     const tag = $("railBrandVersion");
     const footer = $("footerBrandVersion");
@@ -344,11 +345,12 @@ async function api(method, path, body, signal) {
       rememberDesktopEdition(info);
       const version = info && typeof info.version === "string" ? info.version.trim() : "";
       if (!version) return;
+      const suffix = typeof info.buildId === "string" && info.buildId.startsWith("dev-") ? "-dev" : "";
       if (tag) {
-        tag.textContent = "v" + version;
+        tag.textContent = "v" + version + suffix;
         tag.hidden = false;
       }
-      if (footer) footer.textContent = " · v" + version;
+      if (footer) footer.textContent = " · v" + version + suffix;
     } catch { /* 接口不可达（面板服务换新中）：不显示版本，不进控制台噪音 */ }
   }
 
