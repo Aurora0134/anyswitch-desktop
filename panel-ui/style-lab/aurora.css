@@ -586,6 +586,9 @@
 :scope:scope .stats-heat-cell.lv4 { filter: drop-shadow(0 0 1.5px color-mix(in srgb, var(--accent) 45%, transparent)); }
 :scope:scope .stats-heat-cell.lv4:hover { filter: drop-shadow(0 0 2px color-mix(in srgb, var(--accent) 55%, transparent)) brightness(1.06); }
 
+/* 读数：轻字距 + 发丝灰 */
+:scope:scope .ctx-readout { letter-spacing: 0.01em; }
+
 /* ---- 终端画布上的浮层：「+」新建终端菜单。
    终端画布是满屏高对比字形，而 aurora 的 --surface 是半透玻璃（亮 0.72 / 暗 0.62），
    本菜单又不带 backdrop-filter——底下的字会整片透上来，菜单像没底。

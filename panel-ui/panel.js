@@ -19949,7 +19949,7 @@ async function api(method, path, body, signal) {
     return presets.filter((p) => hit(p.title) || hit(p.tag) || hit(p.content));
   }
 
-  // ── 预设文本长度可视化：行内单预设徽标 ──
+  // ── 预设文本长度可视化：卡片头字数读数 + 行内单预设徽标 ──
   const PRESET_GREEN_MAX = 200;      // 单预设：≤200 绿
   const PRESET_YELLOW_MAX = 500;     // 201–500 黄，>500 红
   // 注入量口径＝正文＋标题＋标题行开销。开销恰为 6（与下方常量同源）：标题行
@@ -19961,6 +19961,12 @@ async function api(method, path, body, signal) {
     const title = ((p && p.title) || "").length;
     return content + title + 6;
   }
+  // 卡片头读数用带空格的写法（「1.2k 字」），行内徽标另有紧凑写法（「1.2k字」）
+  function formatChars(n) {
+    if (n < 1000) return n + " 字";
+    if (n < 1e6) return (n / 1000).toFixed(1) + "k 字";
+    return (n / 1e6).toFixed(1) + "M 字";
+  }
   function formatCharsCompact(n) {
     if (n < 1000) return n + "字";
     if (n < 1e6) return (n / 1000).toFixed(1) + "k字";
@@ -19971,10 +19977,33 @@ async function api(method, path, body, signal) {
     if (n <= PRESET_YELLOW_MAX) return "badge-warn";
     return "badge-danger";
   }
+  // 卡片头字数读数：口径按视图差分——按预设管理＝「至少在 1 个端点注入中」的预设正文总长；
+  // 按 Agent 管理＝只计注入当前端点的（同一 presetCountedOn 口径）。停用、或被解除注入的
+  // 不计入，也不随过滤框收窄（读数是全量合计，与列表可见行无关）。
+  function paintPresetCharTotal(presets) {
+    const totalEl = $("ctxTotal");
+    if (!totalEl) return;
+    const agents = presetsAgentsMode();
+    const endpoints = (presetsState && presetsState.endpoints) || [];
+    const curEp = agents ? presetsCurrentEndpoint() : null;
+    const total = (presets || [])
+      .filter((p) => agents
+        ? !!(curEp && presetCountedOn(p, curEp.id))
+        : endpoints.some((ep) => presetCountedOn(p, ep.id)))
+      .reduce((s, p) => s + presetCharCount(p), 0);
+    totalEl.textContent = formatChars(total);
+    const readout = $("ctxReadout");
+    if (readout) {
+      readout.title =
+        `${agents ? "注入当前 Agent 的文本合计" : "注入文本合计"} ${total.toLocaleString()} 字（含标题）`;
+    }
+  }
 
   function renderPresetsList() {
     const listEl = $("presetsList");
     const presets = (presetsState && presetsState.presets) || [];
+    // 卡头字数读数先落：空列表的早退路径也要把它带回「0 字」
+    paintPresetCharTotal(presets);
     // 消费 cascade 标记（与 skills 同源）：仅刷新那次渲染重播，提前 return 的空列表也消费，
     // 否则标记滞留到下一次无关渲染（过滤输入逐键会白播）。cascade 时先抓 scrollTop，重渲后
     // 还原——翻到非最上刷新不丢位置（sessions 的 keepScroll 同思路）。

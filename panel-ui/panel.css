@@ -3035,16 +3035,18 @@
   .skills-ep-count { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); }
   .skills-ep-count.some { color: var(--accent); opacity: 0.65; }
   .skills-ep-count.full { color: var(--accent); font-weight: 600; }
-  /* 预设列表卡片头的「当前 Agent」紧凑控件：margin-left:auto 靠右；
+  /* 预设列表卡片头的「当前 Agent」紧凑控件：margin-left:auto 与字数读数成组归右；
      下拉收窄压低，与卡片头 14px 内边距相容（双层类提权：.sessions-sel 的 width:100%
      等定义在后排，单层类平权会被它盖掉）。[hidden] 兜底：inline-flex 会盖掉 UA 的 hidden 隐藏 */
-  .presets-agent-ctl { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; min-width: 0; }
+  .presets-agent-ctl { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; margin-right: 12px; min-width: 0; }
   .presets-agent-ctl[hidden] { display: none; }
   .presets-agent-ctl-label { font-family: var(--font-mono); font-size: 11px; color: var(--text-4); white-space: nowrap; }
   .presets-agent-ctl .presets-agent-sel { width: auto; max-width: 180px; padding: 3px 6px; font-size: 12px; }
   /* 卡片 A：说明小字向所属开关行收紧（行底 7px 内边距 + 小字 2px 上距合计偏松） */
   #presetsView .card-body > .skills-detail-relpath { margin-top: -4px; }
-  /* 预设行内单预设长度徽标 (ctx-preset-badge) */
+  /* 预设文本长度可视化：卡片头注入字数读数 (ctx-readout) + 行内单预设长度徽标 (ctx-preset-badge) */
+  .ctx-readout { display: inline-flex; align-items: baseline; line-height: 1; white-space: nowrap; }
+  .ctx-total { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; color: var(--text); }
   .ctx-preset-badge { justify-content: center; padding: 2px 6px; font-size: 10.5px; white-space: nowrap; }
   .skills-list-desc {
     font-size: 11.5px; color: var(--text-3); margin-top: 2px;
@@ -5061,6 +5063,9 @@
 /* 使用统计热力图：圆角加大半档，与 teal 柔和质感一致；hover 提亮 */
 :scope:scope .stats-heat-cell { rx: 4px; }
 :scope:scope .stats-heat-cell:hover { filter: brightness(1.1); }
+
+/* 读数：收紧字距贴近该主题遥测数字的排法 */
+:scope:scope .ctx-readout { letter-spacing: -0.02em; }
 }
 /* ===== style-lab: aurora ===== */
 /* ==========================================================================
@@ -5651,6 +5656,9 @@
 :scope:scope .stats-heat-cell.lv4 { filter: drop-shadow(0 0 1.5px color-mix(in srgb, var(--accent) 45%, transparent)); }
 :scope:scope .stats-heat-cell.lv4:hover { filter: drop-shadow(0 0 2px color-mix(in srgb, var(--accent) 55%, transparent)) brightness(1.06); }
 
+/* 读数：轻字距 + 发丝灰 */
+:scope:scope .ctx-readout { letter-spacing: 0.01em; }
+
 /* ---- 终端画布上的浮层：「+」新建终端菜单。
    终端画布是满屏高对比字形，而 aurora 的 --surface 是半透玻璃（亮 0.72 / 暗 0.62），
    本菜单又不带 backdrop-filter——底下的字会整片透上来，菜单像没底。
@@ -6129,8 +6137,10 @@
 :scope:scope .store-refresh-status { font-style: italic; letter-spacing: 0.02em; }
 :scope:scope .store-refresh-status .srs-ch { animation-name: srs-pulse-sepia; }
 
-/* ---- 单预设长度徽标：圆角收敛 + 只留 1px 细线。
+/* ---- 卡片头字数读数与单预设长度徽标：字重/圆角各自收敛，只留 1px 细线。
    纯皮肤：不碰几何。 ---- */
+/* 读数：字重从 700 收到 600，暖纸靠细线不靠重墨 */
+:scope:scope .ctx-total { font-weight: 600; }
 /* 徽标：2px 方角 + 细线 */
 :scope:scope .ctx-preset-badge { border-radius: var(--radius-sm); }
 }

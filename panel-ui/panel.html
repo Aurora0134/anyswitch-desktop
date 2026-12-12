@@ -1652,19 +1652,25 @@ if (window.panelStartupController) panelStartupPlay();
 
         <!-- 卡片 B：预设列表（Ctrl+点击多选照 skills，焦点驱动右侧详情卡；右键菜单单选编辑/启停/删除、多选批量删除）。
              按 Agent 管理视图下：只列与当前 Agent 关联的预设（行内不再显示注入数徽标、停用行压暗、
-             拖拽排序禁用），卡片头多出「当前 Agent」紧凑选择器，按钮行多「导入已有」 -->
+             拖拽排序禁用），卡片头常驻注入字数读数、并多出「当前 Agent」紧凑选择器，按钮行多「导入已有」 -->
         <div class="panel-card">
           <div class="card-header">
             <h2 class="card-title">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
               预设列表
             </h2>
-            <!-- 按 Agent 管理视图的专属控件：当前 Agent 选择（紧凑收进卡片头、靠右；按预设管理视图隐藏） -->
+            <!-- 按 Agent 管理视图的专属控件：当前 Agent 选择（紧凑收进卡片头、贴在字数读数左侧；
+                 按预设管理视图隐藏） -->
             <div class="presets-agent-ctl" id="presetsAgentCtl" hidden>
               <span class="presets-agent-ctl-label">当前 Agent</span>
               <select class="sessions-sel presets-agent-sel" id="presetsAgentSelect"></select>
               <span id="presetsAgentSync"></span>
             </div>
+            <!-- 卡片头字数读数：注入文本合计（含标题与标题行开销）。口径随视图差分——按预设管理
+                 ＝注入任一 Agent 的预设合计，按 Agent 管理＝只计当前 Agent；与列表同一次渲染刷新 -->
+            <span class="ctx-readout" id="ctxReadout" title="">
+              <span class="ctx-total" id="ctxTotal">0 字</span>
+            </span>
           </div>
           <div class="card-body">
             <div class="skills-btn-row">

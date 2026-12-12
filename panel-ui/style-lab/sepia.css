@@ -465,8 +465,10 @@
 :scope:scope .store-refresh-status { font-style: italic; letter-spacing: 0.02em; }
 :scope:scope .store-refresh-status .srs-ch { animation-name: srs-pulse-sepia; }
 
-/* ---- 单预设长度徽标：圆角收敛 + 只留 1px 细线。
+/* ---- 卡片头字数读数与单预设长度徽标：字重/圆角各自收敛，只留 1px 细线。
    纯皮肤：不碰几何。 ---- */
+/* 读数：字重从 700 收到 600，暖纸靠细线不靠重墨 */
+:scope:scope .ctx-total { font-weight: 600; }
 /* 徽标：2px 方角 + 细线 */
 :scope:scope .ctx-preset-badge { border-radius: var(--radius-sm); }
 }

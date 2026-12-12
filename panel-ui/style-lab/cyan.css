@@ -480,4 +480,7 @@
 /* 使用统计热力图：圆角加大半档，与 teal 柔和质感一致；hover 提亮 */
 :scope:scope .stats-heat-cell { rx: 4px; }
 :scope:scope .stats-heat-cell:hover { filter: brightness(1.1); }
+
+/* 读数：收紧字距贴近该主题遥测数字的排法 */
+:scope:scope .ctx-readout { letter-spacing: -0.02em; }
 }
