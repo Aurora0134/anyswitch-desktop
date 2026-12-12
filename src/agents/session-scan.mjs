@@ -137,6 +137,8 @@ export const RESUME_COMMAND = Object.freeze({
   // 丢掉命令名，那里 meta.file 是占位符，归不到任何根 → 默认 qodercli，无害。
   qoder: (meta) => `${qoderEditionForPath(meta.file) === "cn" ? "qoderclicn" : "qodercli"} --resume ${meta.id}`,
   workbuddy: (meta) => `workbuddy --resume ${meta.id}`,
+  // mcode 无条目：本接入面仅桌面形态（官方 mcode CLI 未纳入本车道），没有可复制
+  // 的续接命令——resumeCommandFor 对它返回空串，续接入口在面板上自然不出现。
 });
 
 function resumeCommandFor(endpoint, meta) {
@@ -2316,6 +2318,191 @@ function createWorkbuddyAdapter(roots) {
 }
 
 // ---------------------------------------------------------------------------
+// mcode adapter (MiniMax Code, desktop form).
+// Layout: <data root>/v2/sessions/<YYYY>/<MM>/<DD>/<HH-MM-SS-mmm>-<dirKey>/ —
+// one directory per session holding manifest.json (sessionId / createdAtMs /
+// updatedAtMs / paths, layout declared as "v2-final-dated-session") and
+// messages.jsonl (one { message_id, turn_id, message:{ role, content,
+// timestamp } } per line; tool results live in reports/ beside it).
+// The data root is ~/.minimax (MINIMAX_DATA_DIR / MAVIS_DATA_DIR may move it;
+// this module has no env channel for roots, same as every other adapter here —
+// the writer's own root resolution stays the single source, see
+// mcode-merge-config.mjs).
+//
+// Two facts no other adapter has to deal with:
+//   - the archive carries no cwd at all (neither the manifest nor any message
+//     row does), so project/cwd stay empty rather than guessed;
+//   - every human prompt arrives glued to the client's own context envelope in
+//     ONE user row: the "PTC is enabled…" preamble, the whole
+//     <system-reminder> block, and only then what the person typed. Titles and
+//     summaries therefore read the text after the LAST closing
+//     </system-reminder>, never the head of the row.
+// ---------------------------------------------------------------------------
+
+const MCODE_MANIFEST = "manifest.json";
+const MCODE_MESSAGES = "messages.jsonl";
+const MCODE_ENVELOPE_END = "</system-reminder>";
+// 会话目录之下（reports/ 等）不再下探；年/月/日/会话目录正好 4 层。
+const MCODE_MAX_DEPTH = 4;
+
+// 信封切分：真人输入恒在最后一个 </system-reminder> 之后。没有信封时按原文
+// 处理（用户直接起的会话、或客户端换了写法），绝不丢字。
+function mcodeHumanText(content) {
+  const text = extractText(content);
+  const at = text.lastIndexOf(MCODE_ENVELOPE_END);
+  return (at === -1 ? text : text.slice(at + MCODE_ENVELOPE_END.length)).trim();
+}
+
+// 一行 JSONL → { role, content, ts }。toolResult 行不是对话正文（工具结果另有
+// reports/ 副本），与别家 adapter 的 role 白名单同口径。
+function mcodeMessage(value) {
+  const message = value && typeof value === "object" ? value.message : null;
+  if (!message || typeof message !== "object") return null;
+  const role = typeof message.role === "string" ? message.role : "";
+  if (role !== "user" && role !== "assistant") return null;
+  const text = extractText(message.content).trim();
+  if (text === "") return null;
+  return { role, content: text, ts: parseTimestampMs(message.timestamp) };
+}
+
+// 真人提问行：剥掉信封后仍非空、且不是客户端注入的机器文本。
+function mcodeUserPrompt(value) {
+  const message = value && typeof value === "object" ? value.message : null;
+  if (!message || typeof message !== "object" || message.role !== "user") return null;
+  const text = mcodeHumanText(message.content);
+  if (text === "" || isInjectedUserTurn(text)) return null;
+  return { text, ts: parseTimestampMs(message.timestamp) };
+}
+
+// 行级用户判据的预筛字面量：user 行的 role 值必带 "user"。
+const MCODE_USER_LINE_HINTS = ['"user"'];
+function mcodeUserLineTime(value) {
+  const prompt = mcodeUserPrompt(value);
+  return prompt === null ? null : prompt.ts;
+}
+
+function createMcodeAdapter(roots) {
+  // 会话目录 = 含 manifest.json 的那一层。按 manifest 自己声明的 layout 定位，
+  // 不认目录名里的时间前缀（那是展示用排序键，不是 id）。
+  function findSessionDirs(root) {
+    const found = [];
+    const walk = (dir, depth) => {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      if (depth > 0 && entries.some((entry) => entry.isFile() && entry.name === MCODE_MANIFEST)) {
+        found.push(dir);
+        return;
+      }
+      if (depth >= MCODE_MAX_DEPTH) return;
+      for (const entry of entries) {
+        if (entry.isDirectory()) walk(join(dir, entry.name), depth + 1);
+      }
+    };
+    walk(root, 0);
+    return found;
+  }
+
+  function parseSession(sessionDir) {
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(join(sessionDir, MCODE_MANIFEST), "utf8"));
+    } catch {
+      return null; // 没有索引就没有 id 与起止时间：不猜，整目录跳过
+    }
+    const id = typeof manifest?.sessionId === "string" ? manifest.sessionId.trim() : "";
+    if (id === "") return null;
+    const messagesPath = join(sessionDir, MCODE_MESSAGES);
+    if (!existsSync(messagesPath)) return null;
+
+    const { head } = readHeadTailLines(messagesPath, 60, 0);
+    let firstPrompt = null;
+    for (const line of head) {
+      let value;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const prompt = mcodeUserPrompt(value);
+      if (prompt !== null) {
+        firstPrompt = prompt;
+        break;
+      }
+    }
+
+    const createdAt = parseTimestampMs(manifest?.createdAtMs);
+    const updatedAt = parseTimestampMs(manifest?.updatedAtMs);
+    // 标题与摘要同源（首条真人提问）；没有就落 null，不拿目录名或会话 id 造标题。
+    return makeMeta({
+      endpoint: "mcode",
+      id,
+      title: firstPrompt !== null ? truncateText(firstPrompt.text, TITLE_MAX_CHARS) : null,
+      summary: firstPrompt !== null ? truncateText(firstPrompt.text, SUMMARY_MAX_CHARS) : null,
+      file: messagesPath,
+      createdAt,
+      lastActive: updatedAt ?? createdAt,
+      lastPromptAt: lastUserPromptAt(messagesPath, mcodeUserLineTime, MCODE_USER_LINE_HINTS),
+    });
+  }
+
+  return {
+    id: "mcode",
+    roots: () => roots,
+    async scan() {
+      const sessions = [];
+      for (const root of roots) {
+        for (const sessionDir of findSessionDirs(root)) {
+          try {
+            const meta = parseSession(sessionDir);
+            if (meta) sessions.push(meta);
+          } catch {
+            // unreadable/corrupt archive — skip, never fail the whole scan
+          }
+        }
+      }
+      return sessions;
+    },
+    async loadMessages(file) {
+      const target = assertUnderRoots(file, roots);
+      const messages = [];
+      for (const value of parseJsonl(readFileSync(target, "utf8"))) {
+        const message = mcodeMessage(value);
+        if (message === null) continue;
+        // 信封与真人输入同处一行：展示面只留人打的那段。别家 adapter 里信封本
+        // 就是独立一行、由 buildTurns 过滤，这里剥掉是同一口径的等价写法。
+        if (message.role === "user") {
+          const human = mcodeHumanText(value?.message?.content);
+          if (human !== "") message.content = human;
+        }
+        messages.push(message);
+      }
+      return messages;
+    },
+    async delete(file) {
+      const target = assertUnderRoots(file, roots);
+      const sessionDir = dirname(target);
+      // 一个会话 = 一个目录（manifest + messages + reports/），整目录删才不留孤儿。
+      // 但递归删除不能只靠路径前缀放行：只认「严格在某个 root 之下、且带
+      // manifest.json」的会话目录——root 本身与年/月/日中间层没有索引，一律拒绝。
+      const underRoot = roots.some((root) => {
+        if (!existsSync(root)) return false;
+        const canonicalRoot = canonicalizeExisting(root, "session root");
+        return sessionDir !== canonicalRoot && isPathUnder(sessionDir, canonicalRoot);
+      });
+      if (!underRoot || !existsSync(join(sessionDir, MCODE_MANIFEST))) {
+        throw new Error(`not a session directory: ${sessionDir}`);
+      }
+      rmSync(sessionDir, { recursive: true, force: true });
+      return true;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // SQLite adapters (zcode / opencode). All open read-only via a
 // file:...?mode=ro URI so active WAL stores are safe to read concurrently.
 // Open/query failure degrades the adapter to an empty list — it must never
@@ -2811,6 +2998,10 @@ function defaultRoots(home = homedir()) {
     codex: [join(home, ".codex", "sessions")],
     grok: [join(home, ".grok", "sessions")],
     workbuddy: [join(home, ".workbuddy", "projects")],
+    // MiniMax Code：v2 归档按 年/月/日/会话目录 分层（见 mcode adapter 段）。
+    // 数据根被 MINIMAX_DATA_DIR / MAVIS_DATA_DIR 改写时本模块读不到，与别家
+    // adapter 同一口径：root 覆盖只走 createSessionScanner 的注入面。
+    mcode: [join(home, ".minimax", "v2", "sessions")],
   };
 }
 
@@ -2825,6 +3016,7 @@ const ADAPTER_FACTORIES = {
   codex: createCodexAdapter,
   grok: createGrokAdapter,
   workbuddy: createWorkbuddyAdapter,
+  mcode: createMcodeAdapter,
 };
 
 // 同一会话可写入多份存档（例如 Codex 回退）。按端点和会话 ID 保留最近活跃的一份。

@@ -4,7 +4,7 @@
 // body) — the agent reads the preset's subject and its rules together.
 //
 // Target facts this module depends on:
-//   - kimi/opencode re-read their file at runtime (hot); the other eight read
+//   - kimi/opencode re-read their file at runtime (hot); the other nine read
 //     it once at session start — surfaced to the UI as `hotReload`.
 //   - qoder: `~/.qoder/rules/**/*.md` 是用户级注入面，无 frontmatter 的规则
 //     文件默认 always_on、全文进模型上下文。CN 侧实证（agent 运行体＝桌面
@@ -30,6 +30,15 @@
 //     (alwaysApply defaults true, single-file cap 40k chars). Read once at
 //     session start → hotReload false. A dedicated file under rules/, never
 //     the user's own AGENTS.md.
+//   - mcode: MiniMax Code 是 Electron 桌面形态（官方另有 mcode CLI，未纳入本
+//     车道）。运行体 @mavis/harness 属 pi 谱系，把系统提示拆成 globalInstructions
+//     与 projectInstructions 两段：前者取 loadContextFileFromDir(agentDir)——候选
+//     依序 AGENTS.md / AGENTS.MD / CLAUDE.md / CLAUDE.MD，命中即全文进上下文；
+//     后者从 cwd 逐级上溯取同名文件。agentDir 与数据根同值（同一张路径表里
+//     sessionsDir / skillsDir / builtinSkillsDir 都直接挂在 dataDir 下），故全局
+//     落点为 <data root>/AGENTS.md（默认 ~/.minimax/AGENTS.md）。上下文文件于
+//     会话启动一次性加载，无文件监听 → hotReload false。CLAUDE.md 只是备选名，
+//     托管块恒写 AGENTS.md（它排在候选首位，用户自有 CLAUDE.md 不会被我们改）。
 //
 // Managed-block semantics:
 //   - empty effective set removes the block; when the file holds only the
@@ -70,6 +79,9 @@ export const PROMPT_ENDPOINTS = Object.freeze([
   // ~/.workbuddy/rules 是唯一会被会话读取的全局面（AGENTS.md 无人读）；会话
   // 启动时扫描一次，故 hotReload:false。
   { id: "workbuddy", label: "WorkBuddy", hotReload: false, targetRel: "~/.workbuddy/rules/anyswitch-managed-prompts.md", home: [".workbuddy", "rules", "anyswitch-managed-prompts.md"] },
+  // MiniMax Code：数据根下的 AGENTS.md 是运行体的用户级全局指令文件（见文件头
+  // mcode 段）。会话启动时一次性加载 → hotReload:false。
+  { id: "mcode", label: "MiniMax Code", hotReload: false, targetRel: "~/.minimax/AGENTS.md", home: [".minimax", "AGENTS.md"] },
 ]);
 
 /**

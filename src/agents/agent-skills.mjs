@@ -52,6 +52,13 @@ export const ENDPOINT_DEFS = Object.freeze([
   { id: "grok", label: "Grok Build", relSkillsDir: [".grok", "skills"] },
   // WorkBuddy：桌面壳与内置 CLI 共用同一份 skills 目录（与 models.json 同根）。
   { id: "workbuddy", label: "WorkBuddy", relSkillsDir: [".workbuddy", "skills"] },
+  // MiniMax Code（桌面形态；官方另有 mcode CLI，未纳入本车道）：用户级技能目录
+  // 是数据根下的 skills。运行体的路径表把 skillsDir 定为 join(dataDir, 'skills')，
+  // 与 builtinSkillsDir（dataDir/.builtin-skills，app 自管的随包技能）同级；技能
+  // 发现候选根为 [dataDir, ~/.minimax]，各自取 skills / .builtin-skills / ptc，
+  // 另有 agents/<name>/skills 的子代理面。托管只碰用户级 skills/，不碰 .builtin-skills
+  // （那是 app 每次启动按指纹重播的目录）。
+  { id: "mcode", label: "MiniMax Code", relSkillsDir: [".minimax", "skills"] },
   // 全局端点：跨 Agent 约定俗成的通用技能目录（ZCode 等客户端直接读取
   // ~/.agents/skills）。它不是任何 Agent，不参与环境检测的「装没装」——
   // 可见性与部署资格对它恒放行（见 createSkillsService 的 endpointUsable）。
