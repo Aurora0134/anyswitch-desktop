@@ -1220,6 +1220,7 @@ async function api(method, path, body, signal) {
         const codex = res.agents.find(a => a.id === "codex");
         const grok = res.agents.find(a => a.id === "grok");
         const workbuddy = res.agents.find(a => a.id === "workbuddy");
+        const mcode = res.agents.find(a => a.id === "mcode");
         if (zc) renderIfChanged("zcode", zc, () => renderZcode(zc));
         if (cc) renderIfChanged("claude", cc, () => renderClaude(cc));
         if (dsh) renderIfChanged("dsh", dsh, () => renderDsh(dsh));
@@ -1230,6 +1231,7 @@ async function api(method, path, body, signal) {
         if (codex) renderIfChanged("codex", codex, () => renderCodex(codex));
         if (grok) renderIfChanged("grok", grok, () => renderGrok(grok));
         if (workbuddy) renderIfChanged("workbuddy", workbuddy, () => renderWorkbuddy(workbuddy));
+        if (mcode) renderIfChanged("mcode", mcode, () => renderMcode(mcode));
         // 左栏路由链卡：随 1s 轮询刷退避倒计时，结构指纹闸控 DOM 重建
         renderRouteChainBoard();
         // 看板内容已真实：通知设置页主题镜像补拍恢复路径下那张空壳快照（一次性）

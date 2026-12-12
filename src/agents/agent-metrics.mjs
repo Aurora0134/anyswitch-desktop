@@ -1130,6 +1130,10 @@ const WORKBUDDY_RUNTIME_RE = /cli[\\/]bin[\\/]codebuddy/;
 // 退出后短暂残留，当在场处理会挂出一张没有窗口的幽灵卡。
 const WORKBUDDY_FAMILY_MEMBER_RE = /--type=|--daemon-app-server-entry\.js|--sidecar-entry\.js|cli[\\/]bin[\\/]codebuddy/;
 
+// MiniMax Code 桌面端镜像（imageByPid 的值已小写化）。家族集里只有主进程算「应用
+// 开着」：--type= 辅助子进程在 GUI 退出后会短暂残留，按家族在场判定会挂出幽灵卡。
+const MCODE_IMAGE = "minimax code.exe";
+
 // 本实例的 GUI 主进程：同镜像、读得到命令行、无 `--type=`、且不是 CLI 入口。
 // 它拥有会话进程，但本身不是会话（kimi 的主进程是会话属主，这里不是）。
 function isWorkbuddyGuiMain(pid, counts) {
@@ -3957,7 +3961,8 @@ export function createAgentMetricsCollector(options = {}) {
   const codexState = createAggregateState(sparkWindowPoints);
   const grokState = createAggregateState(sparkWindowPoints);
   const workbuddyState = createAggregateState(sparkWindowPoints);
-  const bucketAggregateState = { dsh: dshState, kimi: kimiState, opencode: opencodeState, pi: piState, codex: codexState, grok: grokState, qoder: qoderState, claude: claudeState, workbuddy: workbuddyState };
+  const mcodeState = createAggregateState(sparkWindowPoints);
+  const bucketAggregateState = { dsh: dshState, kimi: kimiState, opencode: opencodeState, pi: piState, codex: codexState, grok: grokState, qoder: qoderState, claude: claudeState, workbuddy: workbuddyState, mcode: mcodeState };
 
   // 桌面稳定行的账目代际与生死结算（折叠路径与读取家务共用，所以挂工厂层，
   // 能同时够到 cachedProcessCounts / nowFn / 聚合桶）。语义细节见各函数注释。
@@ -4232,6 +4237,7 @@ export function createAgentMetricsCollector(options = {}) {
     opencode: opencodeState,
     grok: grokState,
     workbuddy: workbuddyState,
+    mcode: mcodeState,
   };
   let metricsSnapshotDirty = false;
   let lastMetricsSnapshotAt = 0;
@@ -4578,7 +4584,7 @@ export function createAgentMetricsCollector(options = {}) {
   function applySparkWindow(n) {
     sparkWindowPoints = parseSparkWindowPoints(n);
     const keep = Math.max(recentSampleWindow, sparkWindowPoints);
-    for (const state of [zcodeState, dshState, piState, kimiState, qoderState, opencodeState, claudeState, codexState, grokState, workbuddyState, unattributedState]) {
+    for (const state of [zcodeState, dshState, piState, kimiState, qoderState, opencodeState, claudeState, codexState, grokState, workbuddyState, mcodeState, unattributedState]) {
       applySparkWindowToState(state, keep);
     }
     // 实例行（dsh / kimi / opencode / pi / codex / grok，以及 claude 卡会话行
@@ -4689,6 +4695,13 @@ export function createAgentMetricsCollector(options = {}) {
     return false;
   }
 
+  // mcode 只有 agentId 一条通道：relay 的 /openai/mcode~<渠道>/… 已由
+  // buildAgentPrefixedSegment 把端点身份写进 agentId，与 isZcodeRequest 同一纪律
+  // ——不猜 UA（认不出的 UA 必须落无归属，不能被猜进真实端点桶）。
+  function isMcodeRequest(meta = {}) {
+    return typeof meta.agentId === "string" && meta.agentId.toLowerCase().trim() === "mcode";
+  }
+
   // ZCode aggregate bucket. agentId-only: real ZCode traffic arrives with the
   // x-agent-id header its merge config injects; there is deliberately no UA
   // branch — an unrecognized UA must become unattributed (null upstream), never
@@ -4745,6 +4758,9 @@ export function createAgentMetricsCollector(options = {}) {
     } else if (isWorkbuddyRequest(meta)) {
       targetState = workbuddyState;
       bucketAgentId = "workbuddy";
+    } else if (isMcodeRequest(meta)) {
+      targetState = mcodeState;
+      bucketAgentId = "mcode";
     } else if (isClaudeRequest(meta)) {
       targetState = claudeState;
       bucketAgentId = "claude";
@@ -5578,7 +5594,7 @@ export function createAgentMetricsCollector(options = {}) {
 
     // Expire abandoned-model faults (idle > faultIdleTtlMs) before building
     // status so the panel banner reflects only still-live faults.
-    for (const state of [zcodeState, dshState, piState, kimiState, qoderState, opencodeState, claudeState, codexState, grokState, workbuddyState]) {
+    for (const state of [zcodeState, dshState, piState, kimiState, qoderState, opencodeState, claudeState, codexState, grokState, workbuddyState, mcodeState]) {
       pruneStaleAggregateFaults(state, nowFn, faultIdleTtlMs);
     }
 
@@ -5730,6 +5746,7 @@ export function createAgentMetricsCollector(options = {}) {
       settleAndResetRunAccount("opencode", procCounts.opencode || 0);
       settleAndResetRunAccount("grok", procCounts.grok || 0);
       settleAndResetRunAccount("workbuddy", procCounts.workbuddy || 0);
+      settleAndResetRunAccount("mcode", procCounts.mcode || 0);
       settleAndResetRunAccount("claude", procCounts.claude || 0);
     }
 
@@ -6051,6 +6068,9 @@ export function createAgentMetricsCollector(options = {}) {
       // terminal panel (which reads its row by id) would show the empty one.
       if (bucket !== "codex" && bucket !== "opencode" && bucket !== "workbuddy" && bucket !== "zcode") {
         for (const pid of placeholderPids) {
+          // mcode 的家族集里还收着 --type= 辅助子进程：它们永不发请求（会话宿主
+          // 是主进程），给它们起占位行只会在卡上留一排永久 0 请求的幽灵行。
+          if (bucket === "mcode" && String(procCounts.cmdByPid?.get(pid) ?? "").includes("--type=")) continue;
           // 桌面宿主（dsh 宿主引擎 / kimi 桌面主进程）的占位行挂稳定 id：起进
           // 程即可见的那一行，就是请求将要落的那一行——换代换 pid 不换行。其
           // 余引擎照旧逐 pid 占位。
@@ -6378,7 +6398,7 @@ export function createAgentMetricsCollector(options = {}) {
         .filter((entry) => entry.count > 0);
     }
 
-    // 桌面端在场判定（两种端点各一条判据，都不看 procCounts 的计数，只看家族里
+    // 桌面端在场判定（每种端点一条判据，都不看 procCounts 的计数，只看家族里
     // 谁在）：
     //   zcode：zcodePids 里有镜像为 zcode.exe 的行。CLI 是 node 跑 bin\zcode.mjs，
     //     镜像 node.exe，进不了这个集合；桌面主进程（ZCode.exe）在 = 应用开着。
@@ -6408,6 +6428,26 @@ export function createAgentMetricsCollector(options = {}) {
         // node 形态的 CLI 也进家族集：读得出来就证明本轮有分辨能力，但它不是主进程。
         if (imageByPid instanceof Map && imageByPid.get(pid) !== WORKBUDDY_IMAGE) continue;
         if (!WORKBUDDY_FAMILY_MEMBER_RE.test(commandLine)) return true;
+      }
+      return !sawReadable;
+    })();
+    // mcode：与 workbuddy 同一判据同一理由。家族集 mcodePids 两种行都收（桶分支
+    // 按命令行分流），--type= 辅助在 GUI 退出后会残留，当在场处理会挂出一张没有
+    // 窗口的幽灵卡；主进程形状只能靠命令行分辨——镜像对、命令行读得出、且不含
+    // --type=（mcode 本接入面仅桌面形态，家族里没有别的合法主进程形状）。整轮
+    // 命令行读不出（tasklist 兜底）时没有分辨能力，按家族在场处理。
+    const mcodeDesktopPresent = (() => {
+      const pids = procCounts.mcodePids;
+      if (!(pids instanceof Set) || pids.size === 0) return false;
+      const cmdByPid = procCounts.cmdByPid;
+      const imageByPid = procCounts.imageByPid;
+      let sawReadable = false;
+      for (const pid of pids) {
+        const commandLine = cmdByPid instanceof Map ? (cmdByPid.get(pid) ?? null) : null;
+        if (isCommandLineUnreadable(commandLine)) continue;
+        sawReadable = true;
+        if (imageByPid instanceof Map && imageByPid.get(pid) !== MCODE_IMAGE) continue;
+        if (!commandLine.includes("--type=")) return true;
       }
       return !sawReadable;
     })();
@@ -6870,7 +6910,21 @@ export function createAgentMetricsCollector(options = {}) {
       surfaces: workbuddySurfaces,
     };
 
-    return [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent];
+    // MiniMax Code：只有桌面形态（无 CLI 入口），卡片与 grok 同型——无分面副行、
+    // 无预留行，实例桶里有什么就下发什么。appAlive 走主进程在场判定，不拿家族集
+    // 计数（--type= 辅助残留会让卡片停在「运行中」却没有窗口）。
+    const mcodeAgent = buildAggregateAgentStatus({
+      id: "mcode",
+      name: "MiniMax Code",
+      state: mcodeState,
+      processCount: procCounts.mcode || 0,
+      tpsWindow: recentSampleWindow,
+      nowFn,
+      appAlive: mcodeDesktopPresent,
+      instances: instanceSnapshots("mcode"),
+    });
+
+    return [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent, mcodeAgent];
   }
 
   return {
