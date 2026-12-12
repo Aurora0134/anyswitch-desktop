@@ -84,7 +84,7 @@
     --ep-codex: #16a34a;
     --ep-grok: #52525b;
     --ep-workbuddy: #0d9488;
-    --ep-mcode: #ca8a04;
+    --ep-mcode: #0071ff;
     /* 圆点内描边：亮底用深环托住白点，暗底用浅环托住黑点 */
     --ep-ring: rgba(15, 23, 42, 0.28);
 
@@ -179,7 +179,7 @@
     --ep-codex: #4ade80;
     --ep-grok: #a1a1aa;
     --ep-workbuddy: #2dd4bf;
-    --ep-mcode: #facc15;
+    --ep-mcode: #59a3ff;
     --ep-ring: rgba(248, 250, 252, 0.55);
 
     /* Claude Code 头像方砖：暗底保持原有深棕砖（亮色的淡橙底在暗底会晃眼） */
