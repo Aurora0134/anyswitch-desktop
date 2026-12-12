@@ -47,6 +47,33 @@
 // because the provider is a single global selector — pinned every call to
 // whichever channel the selector happened to point at. The relay strips the
 // prefix at its entry and routes by it, so picking a model picks the channel.
+//
+// Credential channel & login flag: every managed table carries the relay token
+// twice — the http_headers.Authorization literal older codex builds read, and
+// the experimental_bearer_token field newer builds prefer; both carry the same
+// relay credential, so neither is ever "deduplicated" away. requires_openai_auth
+// is recomputed on every write from the SHAPE of auth.json next to config.toml
+// (hasOfficialLoginShape): codex 0.149+ treats the flag as its login-state
+// switch (false + a ChatGPT login on disk = logged out: account hidden, tokens
+// never refreshed) while it never decides request credentials — env_key /
+// experimental_bearer_token beat the auth.json fallback either way. The shape
+// probe is fail-open and strictly boolean: no token value is ever read out,
+// cached, compared or logged, and an unreadable file simply means the key is
+// not written.
+//
+// Official (direct) mode: when the live model_provider points at a codex
+// built-in provider id (openai/ollama/lmstudio/bedrock) or is absent while
+// Anyswitch traces remain on disk (detectCodexOfficialMode), the user has
+// moved codex onto the official side and the writer respects that choice: the
+// selector stays byte-untouched, our model_catalog_json pointer and
+// channel-slug model names are withdrawn, and the managed tables go dormant —
+// the table, its name/base_url/wire_api and the attribution headers stay,
+// every credential field goes — because codex buckets sessions by provider id
+// and deleting the tables would break old sessions' resume. The generated
+// catalog file stays on disk as inert state (reported unchanged, no reason) so
+// switching the selector back to a managed id restores credentials, pointer
+// and catalog in full on the next sync. The legacy "openai" +
+// openai_base_url manual pairing is NOT official mode and still migrates.
 
 import { readFileSync, existsSync, copyFileSync, mkdirSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -78,6 +105,11 @@ export const AUTO_PROVIDER_ID = `${MANAGED_ID_PREFIX}${AUTO_CHANNEL_KEY}`;
 // codex-rs reserved built-in provider ids (config load errors out when a custom
 // table reuses one). "openai" is handled by the legacy migration instead.
 const BUILTIN_PROVIDER_IDS = new Set(["amazon-bedrock", "amazon-bedrock-runtime", "ollama", "lmstudio"]);
+// Official (direct) mode's provider id vocabulary: the reserved built-ins
+// above plus "openai" — a live model_provider naming one of these (with the
+// legacy "openai" + openai_base_url pairing excluded, see
+// detectCodexOfficialMode) means the user runs codex on the official side.
+const OFFICIAL_PROVIDER_IDS = new Set([...BUILTIN_PROVIDER_IDS, "openai"]);
 
 export function sidecarPath(root) {
   return join(root, SIDECAR_FILENAME);
@@ -105,6 +137,44 @@ function tomlString(value) {
 export function codexConfigPath(base = process.env) {
   base = guardedClientEnv(base);
   return join(base.USERPROFILE ?? "", ".codex", "config.toml");
+}
+
+// auth.json — codex's official-login credential file — always sits next to
+// config.toml in codex's own layout. Derived from the caller-injected
+// configPath (tests point it at temp dirs); the writer never resolves a home
+// of its own for this.
+export function codexAuthJsonPath(configPath) {
+  return join(dirname(configPath), "auth.json");
+}
+
+// Shape-only probe of the official login, recomputed on every write.
+// Fail-open by design: anything unreadable, unparseable or unshaped reads as
+// "no official login on disk", so a broken probe can never lock a real login
+// out of the login-state flag. Rules run in order and stop at the first hit:
+// missing file, read or parse error, or a null/array/non-object root → false;
+// auth_mode "chatgpt" → true; a non-empty OPENAI_API_KEY string → true; a
+// non-null tokens object carrying non-empty id_token, access_token and
+// refresh_token strings → true; everything else (tokens three-shy-of-a-set,
+// empty strings, non-object tokens, other auth_mode values) → false. Only the
+// boolean ever leaves this function: field values are never returned, cached,
+// compared or logged, and no JWT structure or expiry is inspected.
+export function hasOfficialLoginShape(authPath) {
+  let parsed;
+  try {
+    if (!existsSync(authPath)) return false;
+    parsed = JSON.parse(readFileSync(authPath, "utf8"));
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (parsed.auth_mode === "chatgpt") return true;
+  if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0) return true;
+  const tokens = parsed.tokens;
+  if (tokens !== null && typeof tokens === "object") {
+    const loginKeys = ["id_token", "access_token", "refresh_token"];
+    if (loginKeys.every((key) => typeof tokens[key] === "string" && tokens[key].length > 0)) return true;
+  }
+  return false;
 }
 
 // Codex 聚合供应商的地址段固定为保留名 "auto"（relay 在 openai-path.mjs 认领
@@ -318,6 +388,47 @@ function insertTopLevelKey(text, keyLine) {
 // outright).
 const SELECTOR_KEY_LINE_RE = /^\s*(?:"model_provider"|'model_provider'|model_provider)\s*=/;
 
+// The bare-form selector line (protectModelProvider's family): bare key,
+// quoted value, optional trailing comment. Quoted KEY forms are deliberately
+// invisible to this regex — only protectModelProvider re-points what it can
+// parse, and only the parseable form decides official mode.
+const BARE_SELECTOR_LINE_RE = /^(\s*model_provider\s*=\s*)(["'])([^"']*)\2(\s*(?:#.*)?)$/;
+
+// Pure detection of official (direct) mode, run on the raw text BEFORE any
+// strip so the legacy openai_base_url residue stays visible. Official when
+// (A) the top-level bare selector names a built-in provider id — except the
+// legacy manual pairing (selector "openai" plus a top-level openai_base_url
+// line), which still migrates onto the managed set — or (B) no selector line
+// in any key form exists while Anyswitch traces remain on disk (our managed
+// markers or any anyswitch-* provider table): the selector was deleted under
+// our management, i.e. the user moved to the official side. Everything else —
+// user ids, dangling ids, stale managed ids, quoted key forms, pristine
+// files — keeps the managed semantics. Deleting only the selector line while
+// in official mode keeps judging official (the traces persist); switching
+// back is pointing the selector at a managed id again — no automatic
+// switch-back probing, by design.
+export function detectCodexOfficialMode(existingText) {
+  const text = existingText ?? "";
+  let bareSelector = null;
+  let hasSelectorLine = false;
+  let hasOpenAIBaseUrl = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) break; // top-level keys end at the first table
+    if (SELECTOR_KEY_LINE_RE.test(line)) hasSelectorLine = true;
+    if (bareSelector === null) {
+      const kv = line.match(BARE_SELECTOR_LINE_RE);
+      if (kv) bareSelector = kv[3];
+    }
+    if (/^\s*openai_base_url\s*=/.test(line)) hasOpenAIBaseUrl = true;
+  }
+  if (bareSelector !== null && OFFICIAL_PROVIDER_IDS.has(bareSelector)) {
+    return !(bareSelector === "openai" && hasOpenAIBaseUrl);
+  }
+  if (hasSelectorLine) return false;
+  return text.includes(MANAGED_BEGIN) || text.includes(MANAGED_END)
+    || /^\s*\[model_providers\."?anyswitch-/m.test(text);
+}
+
 // Fresh installs never carried a manual config, so codex resolves its
 // built-in "openai" provider and sends every catalog model to
 // api.openai.com — persistent "request timed out" (2026-11-20). Anchor the
@@ -356,7 +467,20 @@ function anchorDefaultModelProvider(head, managed, aggregateKey) {
 // auto "/v1" suffix, so the full prefix is written out. Pseudo-channels (auto
 // routing) name a different relay URL segment than their own id; real channels
 // never set baseUrlSegment.
-export function buildCodexManagedToml(managedProviders, port, token) {
+//
+// options ({ requiresOpenAIAuth = false, dormant = false }):
+//   - requiresOpenAIAuth adds `requires_openai_auth = true`, computed per
+//     write from the official login shape on disk (hasOfficialLoginShape);
+//     otherwise the key is not written at all, and a stale true from a
+//     previous block disappears with the wholesale regeneration.
+//   - dormant renders the credential-free form for official (direct) mode:
+//     no Authorization header, no experimental_bearer_token, no
+//     requires_openai_auth. The table itself stays — codex buckets sessions
+//     by provider id, so deleting it would break old sessions' resume.
+// An empty managedProviders set degenerates to the marker-only block in both
+// forms (the uninstall/clean-out shape).
+export function buildCodexManagedToml(managedProviders, port, token, options = {}) {
+  const { requiresOpenAIAuth = false, dormant = false } = options;
   const lines = [MANAGED_BEGIN, "# OpenAI Responses API channels routed through the local Anyswitch relay.", ""];
   const managed = [];
 
@@ -368,7 +492,17 @@ export function buildCodexManagedToml(managedProviders, port, token) {
     lines.push(`name = ${tomlString(displayName)}`);
     lines.push(`base_url = ${tomlString(baseUrl)}`);
     lines.push(`wire_api = "responses"`);
-    lines.push(`http_headers = { "Authorization" = ${tomlString(`Bearer ${token}`)}, "x-agent-id" = ${tomlString(CODEX_AGENT_ID)} }`);
+    if (!dormant) {
+      // Bearer channel: the same relay token as http_headers.Authorization —
+      // old codex builds read the header, newer builds read the field, and
+      // whichever wins, the credential points at the relay. Never
+      // "deduplicate" one of the two away.
+      lines.push(`experimental_bearer_token = ${tomlString(token)}`);
+      if (requiresOpenAIAuth) lines.push(`requires_openai_auth = true`);
+    }
+    lines.push(dormant
+      ? `http_headers = { "x-agent-id" = ${tomlString(CODEX_AGENT_ID)} }`
+      : `http_headers = { "Authorization" = ${tomlString(`Bearer ${token}`)}, "x-agent-id" = ${tomlString(CODEX_AGENT_ID)} }`);
     // env var NAME, not a value: the launcher exports ANYSWITCH_INSTANCE_ID per
     // CLI launch; the GUI has no env and codex then just skips the header.
     lines.push(`env_http_headers = { "x-agent-instance" = "ANYSWITCH_INSTANCE_ID" }`);
@@ -511,6 +645,26 @@ export function protectModelKey(text, catalogModels, catalogPointer) {
   return text;
 }
 
+// Official mode's model-name withdrawal: a top-level bare `model = "<value>"`
+// whose value carries the channel separator is our channel-qualified slug
+// vocabulary (the catalog's picker rows) — with the catalog pointer withdrawn
+// the slug can no longer resolve, so the whole line goes. Bare model ids (no
+// separator) may be the user's own hand-written choice and stay; quoted key
+// forms and lines inside tables are not ours to touch. Same boundary and
+// regex family as protectModelKey, run on the final merged text.
+function dropChannelSlugModelKey(text) {
+  const lines = text.split("\n");
+  const firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
+  const headEnd = firstTable === -1 ? lines.length : firstTable;
+  const out = [];
+  for (let index = 0; index < headEnd; index += 1) {
+    const kv = lines[index].match(/^(\s*model\s*=\s*)(["'])([^"']*)\2(\s*(?:#.*)?)$/);
+    if (kv && kv[3].includes(CHANNEL_MODEL_SEPARATOR)) continue;
+    out.push(lines[index]);
+  }
+  return firstTable === -1 ? out.join("\n") : [...out, ...lines.slice(firstTable)].join("\n");
+}
+
 // 收敛本模块自己制造的残留：顶层键区与首表之间紧贴表头的那个空行连续段折叠
 // 至至多一个空行（旧 insertTopLevelKey 把「首个表头」匹配点落在空行带上，每
 // 轮同步净增一空行，生产 config.toml 积了 ~900 个空行）。范围严格限于此区域：
@@ -525,7 +679,10 @@ function collapseTopLevelBlankRun(text) {
   return [...lines.slice(0, runStart), "", ...lines.slice(firstTable)].join("\n");
 }
 
-export function mergeCodexConfigToml(existingText, managedProviders, port, token, autoChannel = null, catalogTemplate = null, effortCatalog = null) {
+export function mergeCodexConfigToml(existingText, managedProviders, port, token, autoChannel = null, catalogTemplate = null, effortCatalog = null, officialLoginPresent = false) {
+  // Official (direct) mode is judged on the raw text, before any strip — the
+  // legacy openai_base_url residue must stay visible to the detector.
+  const official = detectCodexOfficialMode(existingText ?? "");
   const preserved = dropLegacyKeys(stripManagedTables(stripManagedBlock(existingText ?? "")));
   // The managed block is regenerated wholesale on every merge, so appending
   // the virtual auto-routing channel here is also its whole cleanup story:
@@ -536,25 +693,46 @@ export function mergeCodexConfigToml(existingText, managedProviders, port, token
   // it does not sit on "auto", and the anchor/protect passes below locate its
   // table by this key instead of assuming AUTO_CHANNEL_KEY.
   const aggregateKey = Object.keys(providers).find((key) => isAggregatePlaceholder(providers[key])) ?? null;
-  const { text: managedText, managed } = buildCodexManagedToml(providers, port, token);
+  // Dormant tables in official mode; otherwise the bearer channel plus the
+  // per-write login-shape flag.
+  const { text: managedText, managed } = official
+    ? buildCodexManagedToml(providers, port, token, { dormant: true })
+    : buildCodexManagedToml(providers, port, token, { requiresOpenAIAuth: officialLoginPresent });
   // The catalog pointer is regenerated from the same channel view as the
   // provider tables. A null catalogTemplate (asset unreadable) keeps the
   // feature off: our stale pointer is stripped and no fresh one is written.
   const catalogModels = catalogTemplate ? collectCodexCatalogModels(providers) : new Map();
   const pointer = extractCatalogPointer(preserved);
   let head = collapseTopLevelBlankRun(pointer.text);
-  head = anchorDefaultModelProvider(head, managed, aggregateKey);
   let catalogPointer = "none";
-  if (pointer.userPointer !== null) {
-    catalogPointer = "user";
-  } else if (catalogModels.size > 0) {
-    head = insertTopLevelKey(head, `model_catalog_json = ${tomlString(CATALOG_POINTER_VALUE)}`);
-    catalogPointer = "ours";
+  if (!official) {
+    head = anchorDefaultModelProvider(head, managed, aggregateKey);
+    if (pointer.userPointer !== null) {
+      catalogPointer = "user";
+    } else if (catalogModels.size > 0) {
+      head = insertTopLevelKey(head, `model_catalog_json = ${tomlString(CATALOG_POINTER_VALUE)}`);
+      catalogPointer = "ours";
+    }
   }
+  // Official mode skips the default anchor and the pointer re-insertion: the
+  // live selector is a built-in id (or absent by the user's own hand) and
+  // stays byte-untouched, while our stripped pointer stays gone so the
+  // on-disk catalog turns inert. The user's own pointer line survives
+  // verbatim but is deliberately not reported as "user" — no selector of ours
+  // is active, so there is no catalog downgrade story to tell; catalogPointer
+  // stays "none".
   const trimmedHead = head.replace(/\s+$/, "");
   const merged = trimmedHead ? `${trimmedHead}\n\n${managedText}` : managedText;
+  if (official) {
+    // Withdraw the channel-slug model name from the top-level region and
+    // leave every other key byte-untouched. The protect passes are skipped:
+    // their re-point/removal business only exists for a selector of ours, and
+    // the mode's entry condition guarantees the selector is a built-in id or
+    // absent.
+    return { text: dropChannelSlugModelKey(merged), managed, catalogModels, catalogPointer, effortCatalog, official };
+  }
   const protectedText = protectModelKey(protectModelProvider(merged, managed, aggregateKey), catalogModels, catalogPointer);
-  return { text: protectedText, managed, catalogModels, catalogPointer, effortCatalog };
+  return { text: protectedText, managed, catalogModels, catalogPointer, effortCatalog, official };
 }
 
 export function readCodexConfigToml(filePath) {
@@ -661,9 +839,16 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
   const effectiveCatalog = (effortsEnabled ?? effortSupplementEnabled(sidecarRoot))
     ? (catalog ?? catalogForRoot(sidecarRoot))
     : null;
+  // The login-state flag is recomputed from auth.json's shape on every write,
+  // and only when there is a managed channel to render: the no-op path above
+  // and the uninstall path (empty managed set, no auto channel) never touch
+  // auth.json. Shape-only and fail-open — see hasOfficialLoginShape.
+  const officialLoginPresent = (Object.keys(managedProviders).length > 0 || autoChannel)
+    ? hasOfficialLoginShape(codexAuthJsonPath(configPath))
+    : false;
   let merged;
   try {
-    merged = mergeCodexConfigToml(existing, managedProviders, port, token, autoChannel, catalogTemplate, effectiveCatalog);
+    merged = mergeCodexConfigToml(existing, managedProviders, port, token, autoChannel, catalogTemplate, effectiveCatalog, officialLoginPresent);
   } catch (error) {
     if (error?.code === "UNPARSEABLE_CODEX_CONFIG") {
       return { ok: false, unchanged: true, reason: error.message, catalog: untouchedCatalog() };
@@ -674,7 +859,14 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
   // launch racing the sync can never meet a dangling model_catalog_json
   // pointer.
   let catalogStatus;
-  if (merged.catalogPointer === "user") {
+  if (merged.official) {
+    // Official (direct) mode: our pointer is withdrawn, so the catalog file on
+    // disk is inert state — kept (never deleted or rewritten) so the
+    // switch-back adopts it as-is; the uninstall sweep owns the file's final
+    // removal. No reason: this is not a downgrade, and no user-facing copy
+    // exists for it.
+    catalogStatus = { state: "unchanged", entries: 0 };
+  } else if (merged.catalogPointer === "user") {
     // The user's own source wins: we write no catalog of ours and never touch
     // theirs. Our previously generated file is kept (see the removal below) —
     // deleting it was the silent half of this downgrade.
