@@ -2365,12 +2365,21 @@ function mcodeMessage(value) {
   return { role, content: text, ts: parseTimestampMs(message.timestamp) };
 }
 
+// 运行体除了 <system-reminder> 信封，还会把机器提醒写成 user 行（实测：
+// "[runaway guard] …" 是同一工具动作重复 3 次时的临时劝阻）。它不是人打的字，
+// 既不进标题/摘要，也不进「最近提问」时间——否则一条会话的标题可能是一句劝阻。
+const MCODE_INJECTED_USER_PREFIXES = ["[runaway guard]"];
+
+function mcodeIsInjectedUserText(text) {
+  return MCODE_INJECTED_USER_PREFIXES.some((prefix) => text.startsWith(prefix));
+}
+
 // 真人提问行：剥掉信封后仍非空、且不是客户端注入的机器文本。
 function mcodeUserPrompt(value) {
   const message = value && typeof value === "object" ? value.message : null;
   if (!message || typeof message !== "object" || message.role !== "user") return null;
   const text = mcodeHumanText(message.content);
-  if (text === "" || isInjectedUserTurn(text)) return null;
+  if (text === "" || mcodeIsInjectedUserText(text) || isInjectedUserTurn(text)) return null;
   return { text, ts: parseTimestampMs(message.timestamp) };
 }
 
