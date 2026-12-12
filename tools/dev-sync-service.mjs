@@ -12,6 +12,7 @@
 //   --yes       应用在运行时不再确认，直接请求它自行退出后继续
 // 应用在运行时：交互执行先确认一次，再经 --desktop-dev-exit 请应用走自身的退出
 // 流程（停止 Relay 并结束内置终端）；应用没有退出就停下报告，不强制结束进程。
+// 安装内容与检查点都已是当前检出时，运行中的应用原地不动。
 // 非交互调用（管道、agent）不确认也不打扰，照旧拒绝。
 // 环境变量：ANYSWITCH_DESKTOP_INSTALL_ROOT 覆盖安装目录，默认
 //   %LOCALAPPDATA%\Programs\Anyswitch Desktop。
@@ -401,9 +402,26 @@ export async function runDevSync({
     if (shellChanged.length) io.log('壳侧同步（app.asar）：' + preview(shellChanged).join(', '));
     else io.log('壳侧一致（' + shellFiles.length + ' 个文件）。');
     if (scriptChanges.length) io.log('随装脚本：' + preview(scriptChanges.map(entry => entry.source)).join(', '));
+    // 安装内容与检查点都已是当前检出时，运行中的实例加载的正是这份内容：让它
+    // 退出再启动不会带来任何变化，只会结束正在运行的内置终端。
+    const current = !toCopy.length && !toDelete.length && !shellChanged.length && !scriptChanges.length
+      && installedBuild.buildId === buildId;
+    const markerState = { schema: 1, checkout: sourceRoot, commit: head, dirty };
+    const markerFresh = () => ({ ...markerState, syncedAt: new Date().toISOString() });
     if (dryRun) {
-      if (running.length) io.log('注意：应用正在运行，干跑不受影响。');
+      if (running.length) {
+        io.log(current ? '安装内容已是当前检出：同步不会退出或重启应用。' : '注意：应用正在运行，干跑不受影响。');
+      }
       io.log('干跑完成：未写入任何文件。');
+      return;
+    }
+    // 运行实例报告的正是预期检查点才原地不动；面板不可达或报着别的检查点时照常退出重启。
+    if (current && running.length && await waitPanelReady(fetchImpl, panelPort, buildId, readyWaitMs, wait)) {
+      // 标记只供本工具读取，应用不持有它：来源检出变了或标记缺失时就地补写。
+      if (!marker || marker.checkout !== sourceRoot || marker.commit !== head || Boolean(marker.dirty) !== dirty) {
+        await writeJsonAtomic(markerPath, markerFresh());
+      }
+      io.log('已是当前检出，应用保持运行：dev ' + buildId + '（面板 http://127.0.0.1:' + panelPort + '/panel）。');
       return;
     }
     if (!await ensureStopped('同步')) return;
@@ -462,9 +480,7 @@ export async function runDevSync({
       await writeJsonAtomic(buildPath, { version: installedBuild.version, buildId });
       io.log('buildId：' + installedBuild.buildId + ' → ' + buildId);
     }
-    await writeJsonAtomic(markerPath, {
-      schema: 1, checkout: sourceRoot, commit: head, dirty, syncedAt: new Date().toISOString(),
-    });
+    await writeJsonAtomic(markerPath, markerFresh());
     io.log('同步完成（dev ' + buildId + '）。');
   } finally {
     await rm(staging, { recursive: true, force: true });
