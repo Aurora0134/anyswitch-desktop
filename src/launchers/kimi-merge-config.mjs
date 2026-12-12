@@ -1,6 +1,6 @@
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, AUTO_CHANNEL_KEY, ANYSWITCH_CHANNEL_NAME, isAggregatePlaceholder, withAggregateChannel } from "./merge-common.mjs";
 // Shared endpoint-aware derivation of the virtual auto-routing channel
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
@@ -27,10 +27,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 function tomlString(value) {
@@ -261,7 +257,7 @@ export function readKimiConfigToml(filePath) {
   return readFileSync(filePath, "utf8");
 }
 
-export function writeKimiConfigTomlWithBackup(filePath, text) {
+export function writeKimiConfigToml(filePath, text) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const hash = contentHash(text);
@@ -269,14 +265,6 @@ export function writeKimiConfigTomlWithBackup(filePath, text) {
     const existing = readFileSync(filePath, "utf8");
     if (contentHash(existing) === hash) return { ok: true, unchanged: true };
   }
-  let backupPath;
-  if (existsSync(filePath)) {
-    backupPath = join(dir, `config.backup.${timestamp()}.toml`);
-    copyFileSync(filePath, backupPath);
-  }
   atomicWriteFile(filePath, text);
-  // Trim to the newest 5 backups: unbounded retention accumulates
-  // token-bearing config copies on disk (233 already in ~/.zcode/v2).
-  pruneBackups(dir, "config.backup.");
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }

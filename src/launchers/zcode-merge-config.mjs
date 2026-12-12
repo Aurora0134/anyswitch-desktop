@@ -1,6 +1,6 @@
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, pruneBackups, withDirectoryLock, LockTimeoutError } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile, withDirectoryLock, LockTimeoutError } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, withAggregateChannel } from "./merge-common.mjs";
 // Shared endpoint-aware derivation of the virtual auto-routing channel
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
@@ -40,10 +40,6 @@ export function zcodeCliSlotDir(root) {
 
 export function zcodeCliSidecarPath(root) {
   return join(root, ZCODE_CLI_SIDECAR_FILENAME);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 export function buildZcodeProviderEntry(providerId, provider, port, token, catalog = null) {
@@ -148,14 +144,14 @@ export function readZcodeConfig(filePath) {
   }
 }
 
-// The unchanged-check → backup → write sequence runs inside the
+// The unchanged-check → write sequence runs inside the
 // ZCode-compatible directory lock (atomic-write.mjs withDirectoryLock): the
 // resident relay's store watcher and a per-launch launcher can both sync at
 // once, so the check-and-write must not interleave. The ZCode-shaped lock (not
 // withFileLock) keeps this file on the same exclusion discipline as the
 // provider_config.json written next to it. A lock timeout fails the round
 // closed ({ok:false}, nothing written) — the next store change retries.
-export function writeZcodeConfigWithBackup(filePath, data, { lockWaitMs } = {}) {
+export function writeZcodeConfigFile(filePath, data, { lockWaitMs } = {}) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
 
@@ -171,17 +167,8 @@ export function writeZcodeConfigWithBackup(filePath, data, { lockWaitMs } = {}) 
           if (contentHash(existing) === hash) return { ok: true, unchanged: true };
         }
 
-        let backupPath;
-        if (existsSync(filePath)) {
-          backupPath = join(dir, `config.backup.${timestamp()}.json`);
-          copyFileSync(filePath, backupPath);
-        }
-
         atomicWriteFile(filePath, text);
-        // Trim to the newest 5 backups: unbounded retention had already piled up
-        // 233 token-bearing config copies in ~/.zcode/v2.
-        pruneBackups(dir, "config.backup.");
-        return { ok: true, unchanged: false, backupPath };
+        return { ok: true, unchanged: false };
       },
       lockWaitMs === undefined ? {} : { waitMs: lockWaitMs },
     );

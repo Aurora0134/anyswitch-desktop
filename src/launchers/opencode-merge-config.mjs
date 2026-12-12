@@ -25,9 +25,9 @@
 // one sends an empty header — which the relay's sanitizeInstanceId drops,
 // falling through to the socket-pid fallback exactly as before.
 
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, withAggregateChannel } from "./merge-common.mjs";
 // Shared endpoint-aware derivation of the virtual auto-routing channel
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
@@ -49,10 +49,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 // The `{file:...}` operand for options.apiKey. Forward slashes only: opencode
@@ -156,7 +152,7 @@ export function readOpencodeConfig(filePath) {
   }
 }
 
-export function writeOpencodeConfigWithBackup(filePath, data) {
+export function writeOpencodeConfigFile(filePath, data) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
 
@@ -168,16 +164,8 @@ export function writeOpencodeConfigWithBackup(filePath, data) {
     if (contentHash(existing) === hash) return { ok: true, unchanged: true };
   }
 
-  let backupPath;
-  if (existsSync(filePath)) {
-    backupPath = join(dir, `opencode.backup.${timestamp()}.json`);
-    copyFileSync(filePath, backupPath);
-  }
-
   atomicWriteFile(filePath, text);
-  // Retain only the newest few backups (same bound as the other writers).
-  pruneBackups(dir, "opencode.backup.");
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }
 
 export { extractManagedProviders } from "../channels/pool-providers.mjs";

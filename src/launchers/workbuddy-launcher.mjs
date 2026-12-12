@@ -230,7 +230,7 @@ export async function runWorkbuddyLauncher({
           if (!writeResult.ok) {
             log(`warning: workbuddy models.json not updated: ${writeResult.reason ?? "unknown error"}`);
           } else if (!writeResult.unchanged) {
-            log(`workbuddy models.json updated (backup: ${writeResult.backupPath ?? "none"})`);
+            log(`workbuddy models.json updated`);
           }
         }
       }

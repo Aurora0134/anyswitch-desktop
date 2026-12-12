@@ -29,10 +29,10 @@
 // 次同步追平）。根目录名是 relay URL 前缀（qoder~）与托管连接 id 之外唯一的
 // 位置事实，发现层（agent-discovery）的 edition 字段与本模块的目录取同一份表。
 
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname, basename, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { modalitiesFromStoreModel } from "../catalog/modalities-fallback.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, deriveAnyswitchChannel, withAggregateChannel } from "./merge-common.mjs";
 // Re-exported so the launcher/tests import one module.
@@ -61,10 +61,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 export { extractManagedProviders } from "../channels/pool-providers.mjs";
@@ -315,7 +311,7 @@ export function readQoderSettings(filePath) {
   }
 }
 
-export function writeQoderSettingsWithBackup(filePath, data) {
+export function writeQoderSettings(filePath, data) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
 
@@ -327,21 +323,12 @@ export function writeQoderSettingsWithBackup(filePath, data) {
     if (contentHash(existing) === hash) return { ok: true, unchanged: true };
   }
 
-  let backupPath;
-  if (existsSync(filePath)) {
-    backupPath = join(dir, `settings.backup.${timestamp()}.json`);
-    copyFileSync(filePath, backupPath);
-  }
-
   atomicWriteFile(filePath, text);
-  // Trim to the newest 5 backups: unbounded retention accumulates
-  // token-bearing settings copies on disk.
-  pruneBackups(dir, "settings.backup.");
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }
 
 // High-level write for ONE settings.json: read existing settings, merge
-// managed providers, write back with backup. Returns { ok, unchanged, backupPath?, reason? }.
+// managed providers, write back. Returns { ok, unchanged, reason? }.
 // preSyncManaged（双根批次专用）：本根所属批次的「批次前」托管集快照。传入时
 // 本根不自读、批内不自写 sidecar——改为在返回值附 managed，由调用方整批统一
 // 落账；未传时保持现状自读自写（单根兑底路径：没跑过的新装、fail-open 调用，
@@ -368,7 +355,7 @@ function writeQoderConfigFile(store, port, token, sidecarRoot, settingsPath, cat
   const effectiveCatalog = (effortsEnabled ?? effortSupplementEnabled(sidecarRoot)) ? catalog : null;
   const { config, managed } = mergeQoderSettings(existing, managedProviders, port, token, autoChannel, effectiveCatalog);
 
-  const writeResult = writeQoderSettingsWithBackup(settingsPath, config);
+  const writeResult = writeQoderSettings(settingsPath, config);
   if (writeResult.ok && preSyncManaged === null) {
     writeSidecar(sidecarRoot, managed);
   }
@@ -384,7 +371,7 @@ function writeQoderConfigFile(store, port, token, sidecarRoot, settingsPath, cat
 // 永久残留（共享 sidecar 的逐根漂移）。故双根批次：批次前托管集快照整批共
 // 享一份 previous，全部根写成功后统一落账一次；有根失败时 sidecar 留批次前
 // 值，下一轮两个根都按同一份旧账清理离开者。单根兑底路径（未认出根）不经
-// 批次，照旧自读自写。返回 { ok, unchanged, backupPath?, reason?, roots? }：
+// 批次，照旧自读自写。返回 { ok, unchanged, reason?, roots? }：
 // ok/unchanged 是各根聚合（全 ok 才 ok、全 unchanged 才 unchanged），roots 给
 // 逐根明细（不含内部 managed 字段）。
 export function writeQoderConfig(store, port, token, sidecarRoot, settingsPath, catalog = catalogForRoot(sidecarRoot), effortsEnabled = null, io = { existsSync }) {
@@ -411,7 +398,6 @@ export function writeQoderConfig(store, port, token, sidecarRoot, settingsPath, 
   let unchanged = true;
   let firstReason;
   let failReason;
-  let backupPath;
   let batchManaged = null;
   for (const edition of editions) {
     const { managed, ...rootResult } = writeQoderConfigFile(
@@ -426,7 +412,6 @@ export function writeQoderConfig(store, port, token, sidecarRoot, settingsPath, 
     }
     firstReason ??= rootResult.reason;
     if (!rootResult.unchanged) unchanged = false;
-    backupPath ??= rootResult.backupPath;
   }
   // 整批全 ok 才统一落账；全早退（batchManaged null）时 sidecar 本就是空集，
   // 无落账面。有根失败时留批次前值，下一轮两侧按旧账清理。
@@ -440,7 +425,6 @@ export function writeQoderConfig(store, port, token, sidecarRoot, settingsPath, 
     ok,
     unchanged,
     ...(reason !== undefined ? { reason } : {}),
-    ...(backupPath !== undefined ? { backupPath } : {}),
     roots,
   };
 }

@@ -154,7 +154,7 @@ export async function runCodexLauncher({
           if (!writeResult.ok) {
             log(`warning: codex config.toml not updated: ${writeResult.reason ?? "unknown error"}`);
           } else if (!writeResult.unchanged) {
-            log(`codex config.toml updated (backup: ${writeResult.backupPath ?? "none"})`);
+            log(`codex config.toml updated`);
           }
         }
       }

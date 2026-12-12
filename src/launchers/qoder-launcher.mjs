@@ -177,7 +177,7 @@ export async function runQoderLauncher({
           if (!writeResult.ok) {
             log(`warning: qoder settings.json not updated: ${writeResult.reason ?? "unknown error"}`);
           } else if (!writeResult.unchanged) {
-            log(`qoder settings.json updated (backup: ${writeResult.backupPath ?? "none"})`);
+            log(`qoder settings.json updated`);
           }
         }
       }

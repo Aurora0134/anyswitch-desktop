@@ -28,7 +28,7 @@ import {
   deriveAnyswitchChannel,
   mergeKimiConfigToml,
   readKimiConfigToml,
-  writeKimiConfigTomlWithBackup,
+  writeKimiConfigToml,
   readSidecar,
   writeSidecar,
 } from "./kimi-merge-config.mjs";
@@ -79,7 +79,7 @@ export async function writeKimiConfig(store, port, token, sidecarRoot, configPat
     }
     throw error;
   }
-  const writeResult = writeKimiConfigTomlWithBackup(configPath, merged.text);
+  const writeResult = writeKimiConfigToml(configPath, merged.text);
   if (writeResult.ok) {
     writeSidecar(sidecarRoot, merged.managed);
   }

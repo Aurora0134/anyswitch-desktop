@@ -15,7 +15,7 @@ import { createUsageJournal } from "../shared/usage-journal.mjs";
 import {
   readZcodeConfig,
   mergeZcodeConfig,
-  writeZcodeConfigWithBackup,
+  writeZcodeConfigFile,
   extractManagedProviders,
   deriveAnyswitchChannel,
   readSidecar,
@@ -123,7 +123,7 @@ export async function writeZcodeConfig(store, port, token, sidecarRoot, configPa
     return { ok: false, unchanged: true, reason: `zcode config.json would be invalid: ${gate.error}` };
   }
 
-  const writeResult = writeZcodeConfigWithBackup(configPath, config);
+  const writeResult = writeZcodeConfigFile(configPath, config);
   if (!writeResult.ok) return writeResult;
   writeSidecar(sidecarRoot, managed);
   // config.json is only read by ZCode while its own provider_config.json is
@@ -239,7 +239,7 @@ export function syncZcodeCliSlot({ sidecarRoot, managedEntries, managedIds, ...o
     ...(options.lockWaitMs === undefined ? {} : { lockWaitMs: options.lockWaitMs }),
   });
   if (!personal.ok) return { ok: false, skipped: false, unchanged: true, reason: personal.reason };
-  return { ok: true, skipped: false, unchanged: personal.unchanged, backupPath: personal.backupPath, path: personal.path };
+  return { ok: true, skipped: false, unchanged: personal.unchanged, path: personal.path };
 }
 
 import { resolveZcodeExecutable, resolveZcodeCliExecutable } from "../agents/agent-discovery.mjs";
@@ -321,7 +321,7 @@ export async function runZcodeLauncher({
         if (!writeResult.ok) {
           log(`warning: zcode config.json not updated: ${writeResult.reason ?? "unknown error"}`);
         } else if (!writeResult.unchanged) {
-          log(`zcode config.json updated (backup: ${writeResult.backupPath ?? "none"})`);
+          log(`zcode config.json updated`);
         }
       }
     }

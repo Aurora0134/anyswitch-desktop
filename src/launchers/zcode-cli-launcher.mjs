@@ -192,7 +192,7 @@ export async function writeZcodeCliConfig(store, port, token, slotRoot, sidecarP
     sidecarManaged: managed,
   });
   if (!personal.ok) return { ok: false, unchanged: true, reason: personal.reason };
-  return { ok: true, unchanged: personal.unchanged, backupPath: personal.backupPath };
+  return { ok: true, unchanged: personal.unchanged };
 }
 
 export async function runZcodeCliLauncher({
@@ -275,7 +275,7 @@ export async function runZcodeCliLauncher({
           if (!result.ok) {
             log(`warning: zcode CLI provider config not updated: ${result.reason ?? "unknown error"}`);
           } else if (!result.unchanged) {
-            log(`zcode CLI provider config updated (backup: ${result.backupPath ?? "none"})`);
+            log(`zcode CLI provider config updated`);
           }
         }
       }

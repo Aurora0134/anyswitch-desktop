@@ -36,10 +36,10 @@
 // 建根——config.yaml 是 app 生成态，抢建会与 app 首跑生成逻辑冲突，store
 // watcher 的下一轮变更自动追平。
 
-import { readFileSync, existsSync, copyFileSync, realpathSync } from "node:fs";
+import { readFileSync, existsSync, realpathSync } from "node:fs";
 import { join, dirname, isAbsolute } from "node:path";
 import yaml from "../vendor/js-yaml/index.js";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import {
   readSidecar as readSidecarFile,
   writeSidecar as writeSidecarFile,
@@ -79,10 +79,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 // ── 数据根解析 ──────────────────────────────────────────────────────────────
@@ -680,8 +676,8 @@ function verifyMcodeSplice(originalText, mergedText, managedEntries, defaultMode
 
 // ── 写手主流程 ──────────────────────────────────────────────────────────────
 // High-level write: read config.yaml, splice the managed namespace, verify,
-// back up, atomically write, re-read, book the sidecar. Returns
-// { ok, unchanged, backupPath?, reason? }。
+// atomically write, re-read, book the sidecar. Returns
+// { ok, unchanged, reason? }。
 export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catalog = catalogForRoot(sidecarRoot), effortsEnabled = null) {
   // 相对路径闸门：home 缺失时解析出相对路径，绝不能交给 mkdir/写盘在进程 CWD
   // 落盘（qoder :395-401 同款；uninstall/byok 调用链也从这里兜）。
@@ -755,19 +751,7 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
     return { ok: true, unchanged: true };
   }
 
-  // 备份（存在性守卫：ENOENT 重建分支无备份可做，守卫缺失会让 copyFileSync 抛
-  // ENOENT 被外层 catch 吞成端点级失败、重建功能整段不可用）。
-  const dir = dirname(cfgPath);
-  let backupPath;
-  if (existsSync(cfgPath)) {
-    backupPath = join(dir, `config.backup.${timestamp()}.yaml`);
-    copyFileSync(cfgPath, backupPath);
-  }
   atomicWriteFile(cfgPath, merged.text);
-  if (backupPath !== undefined) {
-    // 令牌副本滚动封顶：备份带 apiKey 明文，保留必须封顶。
-    pruneBackups(dir, "config.backup.", 5);
-  }
 
   // 写后重读验证（官方五要素之「写后重读检查」）：失败报端点失败，下一轮
   // store watcher 重试——不二次回写回滚。
@@ -781,5 +765,5 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
   }
 
   writeSidecar(sidecarRoot, Object.keys(providers));
-  return { ok: true, unchanged: false, ...(backupPath !== undefined ? { backupPath } : {}) };
+  return { ok: true, unchanged: false };
 }

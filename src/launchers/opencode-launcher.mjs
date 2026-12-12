@@ -13,7 +13,7 @@ import { createUsageJournal } from "../shared/usage-journal.mjs";
 import {
   readOpencodeConfig,
   mergeOpencodeConfig,
-  writeOpencodeConfigWithBackup,
+  writeOpencodeConfigFile,
   extractManagedProviders,
   deriveAnyswitchChannel,
   readSidecar,
@@ -71,7 +71,7 @@ export async function startOpenAIRelay(options = {}) {
 }
 
 // High-level write: read existing opencode.json, merge managed providers,
-// write back with backup. Returns { ok, unchanged, backupPath?, reason? }.
+// write it back. Returns { ok, unchanged, reason? }.
 // Fail-closed: a config whose managed block cannot be parsed is reported,
 // never overwritten. Token-less signature (like dsh/pi): the apiKey is a
 // `{file:...}` reference to the relay token file, not a literal value.
@@ -106,7 +106,7 @@ export async function writeOpencodeConfig(store, port, sidecarRoot, configPath =
     return { ok: false, unchanged: true, reason: `opencode.json would be invalid: ${gate.error}` };
   }
 
-  const writeResult = writeOpencodeConfigWithBackup(configPath, config);
+  const writeResult = writeOpencodeConfigFile(configPath, config);
   if (writeResult.ok) {
     writeSidecar(sidecarRoot, managed);
   }
@@ -188,7 +188,7 @@ export async function runOpencodeLauncher({
         if (!writeResult.ok) {
           log(`warning: opencode.json not updated: ${writeResult.reason ?? "unknown error"}`);
         } else if (!writeResult.unchanged) {
-          log(`opencode.json updated (backup: ${writeResult.backupPath ?? "none"})`);
+          log(`opencode.json updated`);
         }
       }
     }

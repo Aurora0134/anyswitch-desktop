@@ -200,7 +200,7 @@ export async function runGrokLauncher({
           if (!writeResult.ok) {
             log(`warning: grok config.toml not updated: ${writeResult.reason ?? "unknown error"}`);
           } else if (!writeResult.unchanged) {
-            log(`grok config.toml updated (backup: ${writeResult.backupPath ?? "none"})`);
+            log(`grok config.toml updated`);
           }
         }
       }

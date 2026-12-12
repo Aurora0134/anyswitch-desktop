@@ -38,9 +38,9 @@
 // declares a [models] table — TOML rejects duplicate table declarations, and
 // the user's own [models] (web_search, global defaults, …) is sacred.
 
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, AUTO_CHANNEL_KEY, deriveAnyswitchChannel, isAggregatePlaceholder, withAggregateChannel } from "./merge-common.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { resolveEndpointEfforts, catalogForRoot, effortSupplementEnabled } from "../catalog/effort-catalog.mjs";
@@ -97,10 +97,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 function tomlString(value) {
@@ -333,7 +329,7 @@ export function readGrokConfigToml(filePath) {
   return readFileSync(filePath, "utf8");
 }
 
-export function writeGrokConfigTomlWithBackup(filePath, text) {
+export function writeGrokConfigToml(filePath, text) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const hash = contentHash(text);
@@ -341,20 +337,12 @@ export function writeGrokConfigTomlWithBackup(filePath, text) {
     const existing = readFileSync(filePath, "utf8");
     if (contentHash(existing) === hash) return { ok: true, unchanged: true };
   }
-  let backupPath;
-  if (existsSync(filePath)) {
-    backupPath = join(dir, `config.backup.${timestamp()}.toml`);
-    copyFileSync(filePath, backupPath);
-  }
   atomicWriteFile(filePath, text);
-  // Trim to the newest 5 backups: unbounded retention accumulates
-  // token-bearing config copies on disk.
-  pruneBackups(dir, "config.backup.");
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }
 
 // High-level write: read existing config, merge managed models, write back
-// with backup. Returns { ok, unchanged, backupPath?, reason? }. Fail-closed: a
+// unchanged. Returns { ok, unchanged, reason? }. Fail-closed: a
 // config whose managed block cannot be parsed is reported, never overwritten.
 // The effort catalog defaults from the sidecar root, same contract as kimi's
 // writer: the 「注入推理强度」 switch gates the whole config face, so with the
@@ -385,7 +373,7 @@ export function writeGrokConfig(store, port, token, sidecarRoot, configPath = gr
     }
     throw error;
   }
-  const writeResult = writeGrokConfigTomlWithBackup(configPath, merged.text);
+  const writeResult = writeGrokConfigToml(configPath, merged.text);
   if (writeResult.ok) {
     writeSidecar(sidecarRoot, merged.managed);
   }

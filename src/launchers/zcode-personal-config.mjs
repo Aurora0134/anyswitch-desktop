@@ -35,15 +35,14 @@
 // user's default model selection — an unlocked sync could silently overwrite
 // that write, and a client write landing mid-sync would be lost from ours.
 
-import { readFileSync, existsSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, pruneBackups, withDirectoryLock, LockTimeoutError } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile, withDirectoryLock, LockTimeoutError } from "../store/atomic-write.mjs";
 import { AUTO_CHANNEL_KEY, readSidecar, writeSidecar } from "./merge-common.mjs";
 
 export const PERSONAL_CONFIG_FILENAME = "provider_config.json";
 export const PERSONAL_SCHEMA_VERSION = 1;
 
-const BACKUP_PREFIX = "provider_config.backup.";
 
 // ZCode's decode path throws UnsupportedProviderConfigVersionError for anything
 // above its own version; rewriting such a file would downgrade user data.
@@ -590,10 +589,6 @@ export function validatePersonalProviderConfig(config) {
   return { valid: true };
 }
 
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
-}
-
 /**
  * Write the client list. Bytes match what ZCode itself writes (2-space indent,
  * no trailing newline) so an unchanged sync cannot register as a model-list
@@ -603,21 +598,21 @@ function timestamp() {
  * 短路）；字节不等再做语义比较（忽略 JSON 键序）。第二层是给「客户端规范化
  * 重写」准备的——ZCode 桌面版和 CLI 读取时都会把文件 decode→encode 成自己的
  * canonical 键序（模型规则变成 {modelId, config, providerId}）重写一次，只看
- * 字节会让每次同步都无意义重写+滚备份（乒乓），而客户端的变化检测本身就建立在
+ * 字节会让每次同步都无意义重写（乒乓），而客户端的变化检测本身就建立在
  * canonical 内容上（revision = decode→encode 后的哈希），键序差异对它不可见。
  *
- * The unchanged-check → backup → write sequence runs inside the
+ * The unchanged-check → write sequence runs inside the
  * ZCode-compatible directory lock (atomic-write.mjs withDirectoryLock): the
  * running ZCode client rewrites this same file (default model selection,
  * per-model toggles), so the check-and-write must not interleave with it. A
  * lock timeout fails closed — `{ ok: false, unchanged: true }`, nothing
  * written — and the next sync retries.
  */
-export function writePersonalConfigWithBackup(filePath, data, { lockWaitMs } = {}) {
+export function writePersonalConfig(filePath, data, { lockWaitMs } = {}) {
   try {
     return withDirectoryLock(
       filePath,
-      () => writePersonalConfigWithBackupUnlocked(filePath, data),
+      () => writePersonalConfigUnlocked(filePath, data),
       lockWaitMs === undefined ? {} : { waitMs: lockWaitMs },
     );
   } catch (error) {
@@ -655,7 +650,7 @@ function sameJsonSemantics(a, b) {
 // (syncZcodePersonalConfig locks around the whole read → merge → write).
 // `existing` is the already-parsed on-disk document when the caller has it,
 // saving the semantic check a re-read.
-function writePersonalConfigWithBackupUnlocked(filePath, data, existing) {
+function writePersonalConfigUnlocked(filePath, data, existing) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
 
@@ -678,15 +673,8 @@ function writePersonalConfigWithBackupUnlocked(filePath, data, existing) {
     if (onDisk !== undefined && sameJsonSemantics(onDisk, data)) return { ok: true, unchanged: true };
   }
 
-  let backupPath;
-  if (existsSync(filePath)) {
-    backupPath = join(dir, `${BACKUP_PREFIX}${timestamp()}.json`);
-    copyFileSync(filePath, backupPath);
-  }
-
   atomicWriteFile(filePath, text);
-  pruneBackups(dir, BACKUP_PREFIX);
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }
 
 /**
@@ -744,7 +732,7 @@ export function syncZcodePersonalConfig({ configPath, managedEntries, previousMa
           return { ok: false, unchanged: true, path, reason: `zcode provider_config.json would be invalid: ${gate.error}` };
         }
 
-        const written = writePersonalConfigWithBackupUnlocked(path, config, existing ?? undefined);
+        const written = writePersonalConfigUnlocked(path, config, existing ?? undefined);
         // 同步成功才落账 sidecar：失败时保留上一轮记忆，下一轮退役清理才认得出
         // 残留。文件内容未变（unchanged）也照常落账——sidecar 缺的可能正是这一
         // 次（上一轮写完文件后崩在落账前）。

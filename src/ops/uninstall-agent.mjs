@@ -28,8 +28,9 @@
 //
 // Prompt presets on non-claude endpoints (for example ~/.kimi-code/AGENTS.md)
 // are user-authored panel content, not routing residue, and are deliberately
-// out of scope. Timestamped config.backup.* files are left in place — they
-// are the user's recovery net, already bounded by the writers' pruneBackups.
+// out of scope. The writers no longer leave config.backup.* copies next to the
+// client configs; any such files an older build produced are the user's own
+// leftovers and uninstall leaves them alone.
 //
 // Pure library: importing touches nothing. The driver takes its home dir,
 // sidecar root, shim manager and prompts injector as injected dependencies;
@@ -93,7 +94,7 @@ function syncStep(result) {
 // stale-table conventions never drift between sync and uninstall. A file
 // reduced to nothing is deleted rather than left as an empty husk (same
 // convention as the prompts injector's block removal).
-function sweepTomlResidue({ configPath, hasResidue, strip, writeWithBackup }) {
+function sweepTomlResidue({ configPath, hasResidue, strip, writeConfigFile }) {
   if (!existsSync(configPath)) return { step: "marker-sweep", ok: true, changed: false };
   const text = readFileSync(configPath, "utf8");
   if (!hasResidue(text)) return { step: "marker-sweep", ok: true, changed: false };
@@ -108,14 +109,14 @@ function sweepTomlResidue({ configPath, hasResidue, strip, writeWithBackup }) {
     rmSync(configPath, { force: true });
     return { step: "marker-sweep", ok: true, changed: true, removed: true };
   }
-  const result = writeWithBackup(configPath, stripped);
+  const result = writeConfigFile(configPath, stripped);
   return { step: "marker-sweep", ok: result.ok !== false, changed: result.unchanged !== true };
 }
 
 // Shared JSON sweep shape: load via the module's own fail-closed reader,
 // delete the keys selectManaged marks, then validate + write back with the
 // module's own writer. Nothing is written when no key matched.
-function sweepJsonResidue({ configPath, read, selectManaged, validate, writeWithBackup }) {
+function sweepJsonResidue({ configPath, read, selectManaged, validate, writeConfigFile }) {
   if (!existsSync(configPath)) return { step: "marker-sweep", ok: true, changed: false };
   let config;
   try {
@@ -129,7 +130,7 @@ function sweepJsonResidue({ configPath, read, selectManaged, validate, writeWith
     const gate = validate(config);
     if (!gate.valid) return stepFail("marker-sweep", new Error(gate.error));
   }
-  const result = writeWithBackup(configPath, config);
+  const result = writeConfigFile(configPath, config);
   return { step: "marker-sweep", ok: result.ok !== false, changed: result.unchanged !== true, removed };
 }
 
@@ -156,7 +157,7 @@ async function stripKimi(ctx) {
       // is the one managed table the "_" prefix cannot catch.
       /^\s*\[providers\.(?:"Anyswitch"|Anyswitch)\]/m.test(text),
     strip: (text) => kimiMerge.stripPrefixedTables(kimiMerge.stripManagedBlock(text)),
-    writeWithBackup: kimiMerge.writeKimiConfigTomlWithBackup,
+    writeConfigFile: kimiMerge.writeKimiConfigToml,
   }));
   return steps;
 }
@@ -174,7 +175,7 @@ async function stripGrok(ctx) {
     hasResidue: (text) =>
       text.includes(grokMerge.MANAGED_BEGIN) || /^\s*\[+model\."?anyswitch-/m.test(text),
     strip: (text) => grokMerge.stripManagedTables(grokMerge.stripManagedBlock(text)),
-    writeWithBackup: grokMerge.writeGrokConfigTomlWithBackup,
+    writeConfigFile: grokMerge.writeGrokConfigToml,
   }));
   return steps;
 }
@@ -271,7 +272,7 @@ async function stripCodex(ctx) {
       hasCodexCatalogPointer(text) ||
       hasCodexSelector(text),
     strip: (text) => codexMerge.stripManagedTables(codexMerge.stripManagedBlock(stripCodexSelector(stripCodexCatalogPointer(text)))),
-    writeWithBackup: codexMerge.writeCodexConfigTomlWithBackup,
+    writeConfigFile: codexMerge.writeCodexConfigToml,
   }));
   try {
     steps.push(removeOrphanedCodexCatalog(configPath));
@@ -340,7 +341,7 @@ async function stripQoder(ctx) {
         return removed;
       },
       validate: null,
-      writeWithBackup: qoderMerge.writeQoderSettingsWithBackup,
+      writeConfigFile: qoderMerge.writeQoderSettings,
     }));
     reclaimCreatedHusk(steps, target, existedBefore.get(target), (parsed) => isSingleEmptyMapKey(parsed, "providers"));
   }
@@ -396,7 +397,7 @@ async function stripZcode(ctx) {
       return removed;
     },
     validate: zcodeMerge.validateZcodeConfig,
-    writeWithBackup: zcodeMerge.writeZcodeConfigWithBackup,
+    writeConfigFile: zcodeMerge.writeZcodeConfigFile,
   }));
   reclaimCreatedHusk(steps, configPath, configExisted, (parsed) => isSingleEmptyMapKey(parsed, "provider"));
   // provider_config.json: the empty-set merge drops both sidecar-named and
@@ -471,7 +472,7 @@ async function stripOpencode(ctx) {
       return removed;
     },
     validate: opencodeMerge.validateOpencodeConfig,
-    writeWithBackup: opencodeMerge.writeOpencodeConfigWithBackup,
+    writeConfigFile: opencodeMerge.writeOpencodeConfigFile,
   }));
   // opencode.json is a wholesale-managed file (opencode-merge-config.mjs:4-8):
   // whenever nothing but an empty provider map remains — no matter which step
@@ -510,7 +511,7 @@ async function stripPi(ctx) {
       return removed;
     },
     validate: piMerge.validatePiModelsConfig,
-    writeWithBackup: piMerge.writeModelsJsonWithBackup,
+    writeConfigFile: piMerge.writeModelsJson,
   }));
   reclaimCreatedHusk(steps, modelsPath, existedBefore, (parsed) => isSingleEmptyMapKey(parsed, "providers"));
   return steps;
@@ -736,7 +737,7 @@ async function stripWorkbuddy(ctx) {
     read: workbuddyMerge.readWorkbuddyModels,
     selectManaged: workbuddyMerge.selectManagedModels,
     validate: null,
-    writeWithBackup: workbuddyMerge.writeWorkbuddyModelsWithBackup,
+    writeConfigFile: workbuddyMerge.writeWorkbuddyModelsFile,
   }));
   reclaimCreatedHusk(steps, modelsPath, existedBefore, isWorkbuddyModelsHusk);
   try {

@@ -1,6 +1,6 @@
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { contentHash, atomicWriteFile, pruneBackups, withFileLock, LockTimeoutError } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile, withFileLock, LockTimeoutError } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, ANYSWITCH_CHANNEL_NAME, isAggregatePlaceholder, isAggregatePlaceholderKey, withAggregateChannel } from "./merge-common.mjs";
 // Shared endpoint-aware derivation of the virtual auto-routing channel
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
@@ -36,10 +36,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 // The on-disk provider key of a channel. Pi's model picker renders the
@@ -172,13 +168,13 @@ export function readModelsJson(filePath) {
   }
 }
 
-// The unchanged-check → backup → write sequence runs inside the cross-process
+// The unchanged-check → write sequence runs inside the cross-process
 // file lock (atomic-write.mjs withFileLock) keyed on models.json — the same
 // lock the launch-time retag/restore below take. A sync and a launcher's
 // per-launch rewrite can run at once, so the check-and-write must not
 // interleave with their read-modify-write. A lock timeout fails the round
 // closed ({ok:false}, nothing written) — the next store change retries.
-export function writeModelsJsonWithBackup(filePath, data, { lockWaitMs } = {}) {
+export function writeModelsJson(filePath, data, { lockWaitMs } = {}) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
 
@@ -194,18 +190,8 @@ export function writeModelsJsonWithBackup(filePath, data, { lockWaitMs } = {}) {
           if (contentHash(existing) === hash) return { ok: true, unchanged: true };
         }
 
-        let backupPath;
-        if (existsSync(filePath)) {
-          backupPath = join(dir, `models.backup.${timestamp()}.json`);
-          copyFileSync(filePath, backupPath);
-        }
-
         atomicWriteFile(filePath, text);
-        // Trim to the newest 5 backups. The prefix is exactly "models.backup." so
-        // pi's own models-store.backup.* files in the same directory are never
-        // touched (a loose "models.backup"-style match would risk catching them).
-        pruneBackups(dir, "models.backup.");
-        return { ok: true, unchanged: false, backupPath };
+        return { ok: true, unchanged: false };
       },
       lockWaitMs === undefined ? {} : { waitMs: lockWaitMs },
     );
@@ -226,9 +212,8 @@ function isManagedEntry(key, provider) {
     provider?.headers?.["x-agent-id"] === "pi";
 }
 
-// Transient per-launch rewrite: same on-disk shape as the sync writer, but no
-// backup churn — the sync path owns backups, these two mutate the file twice
-// per launch.
+// Transient per-launch rewrite: same on-disk shape as the sync writer, but it
+// takes no copy and mutates the file twice per launch.
 function writeModelsJsonAtomic(modelsPath, config) {
   atomicWriteFile(modelsPath, JSON.stringify(config, null, 2) + "\n");
 }

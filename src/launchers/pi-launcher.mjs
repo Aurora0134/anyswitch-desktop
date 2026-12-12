@@ -29,7 +29,7 @@ import { createUsageJournal } from "../shared/usage-journal.mjs";
 import {
   readModelsJson,
   mergeModelsJson,
-  writeModelsJsonWithBackup,
+  writeModelsJson,
   extractManagedProviders,
   deriveAnyswitchChannel,
   readSidecar,
@@ -122,7 +122,7 @@ export async function writePiModels(store, port, sidecarRoot, modelsPath = PI_MO
     return { ok: false, unchanged: true, reason: `pi models.json would be invalid: ${gate.error}` };
   }
 
-  const writeResult = writeModelsJsonWithBackup(modelsPath, config);
+  const writeResult = writeModelsJson(modelsPath, config);
   if (writeResult.ok) {
     writeSidecar(sidecarRoot, managed);
   }
@@ -189,7 +189,7 @@ export async function runPiLauncher({
       if (!writeResult.ok) {
         log(`warning: pi models.json not updated: ${writeResult.reason ?? "unknown error"}`);
       } else if (!writeResult.unchanged) {
-        log(`pi models.json updated (backup: ${writeResult.backupPath ?? "none"})`);
+        log(`pi models.json updated`);
       }
     }
 

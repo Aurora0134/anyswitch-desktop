@@ -75,10 +75,10 @@
 // and catalog in full on the next sync. The legacy "openai" +
 // openai_base_url manual pairing is NOT official mode and still migrates.
 
-import { readFileSync, existsSync, copyFileSync, mkdirSync, rmSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, AUTO_CHANNEL_KEY, deriveAnyswitchChannel, isAggregatePlaceholder, withAggregateChannel } from "./merge-common.mjs";
 // Shared endpoint-aware derivation of the virtual auto-routing channel
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
@@ -123,10 +123,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 function tomlString(value) {
@@ -740,7 +736,7 @@ export function readCodexConfigToml(filePath) {
   return readFileSync(filePath, "utf8");
 }
 
-export function writeCodexConfigTomlWithBackup(filePath, text) {
+export function writeCodexConfigToml(filePath, text) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const hash = contentHash(text);
@@ -748,16 +744,8 @@ export function writeCodexConfigTomlWithBackup(filePath, text) {
     const existing = readFileSync(filePath, "utf8");
     if (contentHash(existing) === hash) return { ok: true, unchanged: true };
   }
-  let backupPath;
-  if (existsSync(filePath)) {
-    backupPath = join(dir, `config.backup.${timestamp()}.toml`);
-    copyFileSync(filePath, backupPath);
-  }
   atomicWriteFile(filePath, text);
-  // Trim to the newest 5 backups: unbounded retention accumulates
-  // token-bearing config copies on disk.
-  pruneBackups(dir, "config.backup.");
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }
 
 // Catalog file sync, called around the config write. The file is synced even
@@ -812,7 +800,7 @@ function removeCatalogFile(codexDir) {
 }
 
 // High-level write: read existing config, merge managed providers, write back
-// with backup. Returns { ok, unchanged, backupPath?, reason?, catalog } where
+// unchanged. Returns { ok, unchanged, reason?, catalog } where
 // catalog is { state, entries, reason? } describing what happened to the
 // generated model list — see the header. catalogTemplateOverride is a seam for
 // tests and simulations: passing null reproduces an unreadable template asset,
@@ -886,7 +874,7 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
     // regenerate the file, so it is cleaned up.
     catalogStatus = { state: "removed", entries: 0, reason: CATALOG_REASON_REMOVED };
   }
-  const writeResult = writeCodexConfigTomlWithBackup(configPath, merged.text);
+  const writeResult = writeCodexConfigToml(configPath, merged.text);
   if (writeResult.ok) {
     writeSidecar(sidecarRoot, merged.managed);
     // Only the empty model set still removes the file, and it runs after the

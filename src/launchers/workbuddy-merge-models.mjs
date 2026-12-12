@@ -12,7 +12,7 @@
 //     数组直接得到空表且不报错。**写入形状固定为对象**，读入时数组兼容归一。
 //   - 更要紧的是：GUI 的模型设置一保存就把整份文件归一成顶层数组，CLI 那边随即
 //     静默得到空模型表。所以**每次启动/同步都必须重写一遍**，写后回读校验形状，
-//     被抢改就重写一次、仍被抢改就如实报失败（writeWorkbuddyModelsWithBackup）。
+//     被抢改就重写一次、仍被抢改就如实报失败（writeWorkbuddyModelsFile）。
 //     不要新增文件监听去和 GUI 抢写：历史教训是两边互踩，谁最后落地谁说了算。
 //   - availableModels 只在既有对象里已有该键时维护：缺键的语义是「全部自定义
 //     模型可选」，凭空创建反而会把用户的模型藏起来。
@@ -25,7 +25,7 @@
 // 里再带渠道（真渠道 packChannelModelSlug，伪渠道用裸模型名）供 relay 的链拦截
 // 按 body.model 字面匹配。
 
-import { readFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { guardedClientEnv, guardedHomeDir } from "../shared/desktop-client-guardrail.mjs";
@@ -33,7 +33,6 @@ import {
   contentHash,
   atomicWriteFile,
   casWriteFile,
-  pruneBackups,
   PreconditionFailedError,
 } from "../store/atomic-write.mjs";
 import {
@@ -73,10 +72,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 // WorkBuddy 的配置根——唯一解析口径。取值顺序与产品自己读模型配置时一致：
@@ -231,10 +226,8 @@ export const workbuddyModelsIo = Object.freeze({
   existsSync,
   readFileSync,
   mkdirSync,
-  copyFileSync,
   atomicWriteFile,
   casWriteFile,
-  pruneBackups,
 });
 
 export function readWorkbuddyModels(filePath, io = workbuddyModelsIo) {
@@ -261,7 +254,7 @@ function isModelsObject(filePath, io) {
 // 仍不存在；不给（卸载清扫等无并发语义的调用）保持原来的原子覆盖。
 // 写后立刻回读形状——GUI 的模型设置保存会把文件归一成顶层数组，CLI 随即读成空
 // 表；发现被抢改就重写一次，第二次仍被抢改则如实返回失败，绝不谎报成功。
-export function writeWorkbuddyModelsWithBackup(filePath, config, { expectedHash, io = workbuddyModelsIo } = {}) {
+export function writeWorkbuddyModelsFile(filePath, config, { expectedHash, io = workbuddyModelsIo } = {}) {
   const dir = dirname(filePath);
   io.mkdirSync(dir, { recursive: true });
 
@@ -272,12 +265,6 @@ export function writeWorkbuddyModelsWithBackup(filePath, config, { expectedHash,
     return { ok: true, unchanged: true };
   }
 
-  let backupPath;
-  if (io.existsSync(filePath)) {
-    backupPath = join(dir, `models.backup.${timestamp()}.json`);
-    io.copyFileSync(filePath, backupPath);
-  }
-
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (attempt === 0 && expectedHash !== undefined) {
       io.casWriteFile(filePath, text, { expectedHash });
@@ -285,9 +272,7 @@ export function writeWorkbuddyModelsWithBackup(filePath, config, { expectedHash,
       io.atomicWriteFile(filePath, text);
     }
     if (isModelsObject(filePath, io)) {
-      // 只保留最近 5 份：无界保留会在盘上堆满带 token 的配置副本。
-      io.pruneBackups(dir, "models.backup.");
-      return { ok: true, unchanged: false, backupPath };
+      return { ok: true, unchanged: false };
     }
   }
   return { ok: false, reason: "models.json was rewritten concurrently" };
@@ -318,8 +303,8 @@ function readModelsSnapshot(filePath, io) {
   return { config: parseWorkbuddyModels(text), hash: contentHash(text) };
 }
 
-// 高层写入：读既有 models.json → 剔除托管项并按当前 store 重建 → CAS 原子写 + 备份。
-// 返回 {ok, unchanged?, backupPath?, reason?, skipped?}。坏 JSON 走 fail-closed：
+// 高层写入：读既有 models.json → 剔除托管项并按当前 store 重建 → CAS 原子写。
+// 返回 {ok, unchanged?, reason?, skipped?}。坏 JSON 走 fail-closed：
 // 报告原因，绝不覆盖。
 // 读—改—写之间有并发窗口：写冲突（读入后的原文已被改动）就重读重合并一次，仍
 // 冲突则返回失败，不拿旧快照盖掉别人刚写进去的内容。
@@ -365,7 +350,7 @@ export function writeWorkbuddyModels(
     );
     let writeResult;
     try {
-      writeResult = writeWorkbuddyModelsWithBackup(filePath, merged.config, {
+      writeResult = writeWorkbuddyModelsFile(filePath, merged.config, {
         expectedHash: snapshot.hash,
         io,
       });

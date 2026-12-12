@@ -113,46 +113,14 @@ export function atomicWriteFile(target, content, { fs = realFs } = {}) {
   }
 }
 
-// Prune timestamped backup files (`<prefix><ts>.<ext>`, e.g.
-// `config.backup.2026-08-30T17-22-18-622Z.toml`) down to the newest `keep`.
-// The embedded ISO timestamp sorts lexicographically in chronological order,
-// so a plain name sort ranks the backups by age. `backupPrefix` must be the
-// caller's exact backup-name prefix ("config.backup.", "settings.backup.",
-// "models.backup.", ".env.backup." …): a loose prefix would risk deleting
-// foreign look-alike files — e.g. pi's own `models-store.backup.*` under
-// ~/.pi/agent, which the exact "models.backup." prefix never matches.
-// Unbounded retention had already piled up hundreds of token-bearing backups
-// (233 in one production data directory), so callers prune right after the main file write
-// succeeds. A missing dir is a no-op; an undeletable backup is skipped rather
-// than failing the merge that just succeeded.
-export function pruneBackups(dir, backupPrefix, keep = 5, { fs = realFs } = {}) {
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return; // dir absent — nothing to prune
-  }
-  const backups = entries
-    .filter((entry) => entry.isFile() && entry.name.startsWith(backupPrefix))
-    .map((entry) => entry.name)
-    .sort();
-  for (const name of backups.slice(0, Math.max(0, backups.length - keep))) {
-    try {
-      fs.rmSync(join(dir, name), { force: true });
-    } catch {
-      // best-effort cleanup; an undeletable old backup must not fail the merge
-    }
-  }
-}
-
-// Directory-shaped sibling of pruneBackups for callers whose backups are whole
-// timestamped DIRECTORIES (e.g. byok-remove's `byok-import-<yyyymmdd-HHmmss>/`).
+// Directory-shaped sibling of the writers' pruning for callers whose backups are
+// whole timestamped DIRECTORIES (e.g. byok-remove's `byok-import-<yyyymmdd-HHmmss>/`).
 // `pattern` must be a RegExp anchored to the whole directory name (e.g.
 // /^byok-import-\d{8}-\d{6}$/): formatStamp's zero-padded stamp sorts
 // lexicographically in chronological order, and full-name anchoring is what
 // keeps a RECURSIVE delete off user-placed look-alike directories — the blast
 // radius of deleting a directory is larger than a single file's, so the match
-// is deliberately stricter than pruneBackups' string prefix. A missing dir is
+// is deliberately stricter than a plain string prefix would be. A missing dir is
 // a no-op; an undeletable directory is skipped rather than failing the flow
 // that just succeeded.
 export function pruneBackupDirs(dir, pattern, keep = 5, { fs = realFs } = {}) {

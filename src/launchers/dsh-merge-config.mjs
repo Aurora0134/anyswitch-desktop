@@ -1,7 +1,7 @@
-import { readFileSync, existsSync, copyFileSync, mkdirSync, readdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import yaml from "../vendor/js-yaml/index.js";
-import { contentHash, atomicWriteFile, pruneBackups } from "../store/atomic-write.mjs";
+import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import {
   readSidecar as readSidecarFile,
   writeSidecar as writeSidecarFile,
@@ -66,10 +66,6 @@ export function readSidecar(root) {
 
 export function writeSidecar(root, providerIds) {
   writeSidecarFile(sidecarPath(root), providerIds);
-}
-
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
 export function resolveModelReasoningLevels(model, provider, knowledge, catalog = null) {
@@ -455,12 +451,7 @@ async function writeDshProfilePatchesWithYaml(store, port, token, sidecarRoot, d
     return { ok: true, unchanged: true, skipped };
   }
   for (const { filePath, text } of staged) {
-    const dir = dirname(filePath);
-    mkdirSync(dir, { recursive: true });
-    if (existsSync(filePath)) {
-      copyFileSync(filePath, join(dir, `cordis.patch.backup.${timestamp()}.yml`));
-      pruneBackups(dir, "cordis.patch.backup.");
-    }
+    mkdirSync(dirname(filePath), { recursive: true });
     atomicWriteFile(filePath, text);
   }
   writeSidecar(sidecarRoot, sidecarIds);
@@ -537,13 +528,8 @@ export async function writeDshCredentialsRef(token, dshHome) {
     return { ok: false, reason: `credentials token ref splice did not land under refs: ${filePath}` };
   }
 
-  const dir = dirname(filePath);
-  const backupPath = join(dir, `credentials.backup.${timestamp()}.yaml`);
-  copyFileSync(filePath, backupPath);
   atomicWriteFile(filePath, next);
-  // 凭据副本带令牌，滚动 keep=5 封顶。
-  pruneBackups(dir, "credentials.backup.");
-  return { ok: true, unchanged: false, backupPath };
+  return { ok: true, unchanged: false };
 }
 
 export { extractManagedProviders };

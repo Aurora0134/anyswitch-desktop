@@ -13,15 +13,10 @@
 // parse→改一字段→stringify，读不出来就写不回去）。模型目录仍由中继动态发现，
 // 这里不维护 inferenceModels ——密钥是 3p 部署仅有的本地可写状态。
 
-import { copyFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile } from "../store/atomic-write.mjs";
 import { guardedClientEnv } from "../shared/desktop-client-guardrail.mjs";
-
-// 备份命名沿用 configLibrary 既有惯例（.bak-anys-<date> 一次性文件）的语义，
-// 但收成单份滚动覆写：桌面目录是 Claude 自己的地盘，每 7 天一次轮换逐份累积
-// 会在别人的目录里堆文件；且旧代次密钥本就退役，备份只为「改坏了能还原」。
-const BACKUP_SUFFIX = ".bak-anys";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -64,10 +59,10 @@ function stripBom(text) {
 }
 
 // 刷新 configLibrary 里所有指向本 relay 的配置密钥。返回
-// { ok, unchanged, notInstalled?, refreshed?, backupPaths?, reason? }：
+// { ok, unchanged, notInstalled?, refreshed?, reason? }：
 // 目录不存在／没有指向本 relay 的配置 → notInstalled 跳过（不新建任何文件）；
-// 密钥已是现行代次 → unchanged；有改写 → refreshed 计数＋备份路径。单个文件
-// 的备份或写入失败按端点级失败上报（reason 带文件名），不拖垮其余文件的改写。
+// 密钥已是现行代次 → unchanged；有改写 → refreshed 计数。单个文件的写入失败
+// 按端点级失败上报（reason 带文件名），不拖垮其余文件的改写。
 export function writeClaudeDesktopConfig(port, token, dir, { log } = {}) {
   if (typeof token !== "string" || token.length === 0) {
     return { ok: false, reason: "relay token unavailable" };
@@ -84,7 +79,6 @@ export function writeClaudeDesktopConfig(port, token, dir, { log } = {}) {
   }
 
   const refreshed = [];
-  const backupPaths = [];
   const failures = [];
   let ours = 0;
   for (const name of claudeProfileFiles(entries)) {
@@ -101,13 +95,6 @@ export function writeClaudeDesktopConfig(port, token, dir, { log } = {}) {
     ours += 1;
     if (profile.inferenceGatewayApiKey === token) continue;
 
-    const backupPath = `${filePath}${BACKUP_SUFFIX}`;
-    try {
-      copyFileSync(filePath, backupPath);
-    } catch (error) {
-      failures.push(`backup for "${name}" failed: ${error.message}`);
-      continue;
-    }
     try {
       atomicWriteFile(filePath, `${JSON.stringify({ ...profile, inferenceGatewayApiKey: token }, null, "\t")}\n`);
     } catch (error) {
@@ -115,7 +102,6 @@ export function writeClaudeDesktopConfig(port, token, dir, { log } = {}) {
       continue;
     }
     refreshed.push(name);
-    backupPaths.push(backupPath);
   }
 
   if (failures.length > 0) {
@@ -126,8 +112,8 @@ export function writeClaudeDesktopConfig(port, token, dir, { log } = {}) {
     return { ok: true, unchanged: true, notInstalled: true };
   }
   if (refreshed.length === 0) {
-    return { ok: true, unchanged: true, refreshed: 0, backupPaths };
+    return { ok: true, unchanged: true, refreshed: 0 };
   }
   log?.info?.(`claude 3p profile credential refreshed (${refreshed.join(", ")})`);
-  return { ok: true, unchanged: false, refreshed: refreshed.length, backupPaths };
+  return { ok: true, unchanged: false, refreshed: refreshed.length };
 }
