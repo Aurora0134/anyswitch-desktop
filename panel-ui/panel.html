@@ -210,7 +210,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
 (function () {
   // 看板未安装 Agent 卡的首帧隐藏。「机器上没装的 Agent 不上屏」只有主脚本取回
   // /api/environment 才算得出来（panel.js loadInstalledAgentIds），主脚本 defer，
-  // 首绘必然早于取数；不预画的话每次刷新都会先闪出全部 10 张卡再收掉没装的。
+  // 首绘必然早于取数；不预画的话每次刷新都会先闪出全部卡再收掉没装的。
   // 与上面 panelCardOrderPrepaint 同一形状的病、同一种解法：绘制前脚本读上次
   // 快照把那一帧直接画对，主脚本 applyAgentCardVisibility 挂 [hidden] 接棒后
   // 摘掉 <html> 属性，这层样式整体失效。
@@ -1041,6 +1041,125 @@ if (window.panelStartupController) panelStartupPlay();
             </div>
           </div>
 
+          <!-- 7. Kimi Code 模块 -->
+          <div class="panel-card" data-agent-id="kimi">
+            <div class="card-body">
+              <div class="agent-top-bar">
+                <div class="agent-brand">
+                  <div class="agent-avatar" style="background:transparent; border:none; overflow:hidden;">
+                    <img src="data:image/png;base64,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" width="32" height="32" alt="Kimi Code" style="width:32px; height:32px; border-radius:8px; display:block; object-fit:contain;">
+                  </div>
+                  <div class="agent-headings">
+                    <h3>Kimi Code</h3>
+                    <span class="instance-count-badge" id="kimiInstanceCount" hidden></span>
+                    <span class="badge badge-neutral" id="kimiSurfaceSummary" hidden></span>
+                  </div>
+                </div>
+                <div class="agent-actions">
+                  <div id="kimiModelBadgesList" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></div>
+                  <button type="button" class="agent-detail-fold" data-prefix="kimi" aria-expanded="false" title="展开/收起详细遥测">展开 ▾</button>
+                </div>
+              </div>
+
+              <!-- 加载态骨架条：看板首帧到「拿到可信帧」之间唯一可见的内容块（口径见
+                   panel.css 的 data-board=pending 段与 panel.mjs handleAgents 的 frame.ready）。
+                   卡面静态默认是数据态，取不到数时必须被它自己盖住，否则「还没取到」会被
+                   画成「什么都没跑」。--> 
+              <div class="board-card-loading" aria-hidden="true">
+                <div class="sessions-skel board-skel-bar board-skel-a"></div>
+                <div class="sessions-skel board-skel-bar board-skel-b"></div>
+              </div>
+
+              <div class="alert-box danger" id="kimiErrorBanner" hidden>
+                <div class="left">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                  <span id="kimiErrorMsg">HTTP 502 · Upstream Error</span>
+                </div>
+                <div class="time" id="kimiErrorTime">刚刚</div>
+              </div>
+
+              <div id="kimiEmpty" class="empty-hint">未检测到运行中的 Kimi Code 客户端</div>
+
+              <div id="kimiMetricsBlock" hidden>
+                <div class="session-table-wrapper">
+                  <div id="kimiInstancesList"></div>
+                  <div class="session-row detail-open-only" id="kimiSessionRow">
+                    <div class="session-main">
+                      <div class="session-name-line">
+                        <span>全局汇总</span>
+                        <span class="badge badge-neutral" id="kimiSessionReqs">0 次请求</span>
+                      </div>
+                      <div class="session-tokens-line" id="kimiSessionTokens">Prompt: 0 · Completion: 0 · Cached: 0</div>
+                    </div>
+                    <div class="session-tags-line">
+                      <span class="tag-bubble" id="kimiActiveTag" hidden><i class="lamp lamp-green"></i> 正在生成</span>
+                      <span class="tag-bubble" id="kimiLastModelTag">模型: 未选择</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 8. OpenCode 模块 -->
+          <div class="panel-card" data-agent-id="opencode">
+            <div class="card-body">
+              <div class="agent-top-bar">
+                <div class="agent-brand">
+                  <div class="agent-avatar" style="background:transparent; border:none; overflow:hidden;">
+                    <img src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%3Crect%20width%3D%22512%22%20height%3D%22512%22%20fill%3D%22%23131010%22%2F%3E%3Cg%20transform%3D%22translate(76.8%2076.8)%20scale(0.7)%22%3E%3Cpath%20d%3D%22M320%20224V352H192V224H320Z%22%20fill%3D%22%235A5858%22%2F%3E%3Cpath%20fill-rule%3D%22evenodd%22%20clip-rule%3D%22evenodd%22%20d%3D%22M384%20416H128V96H384V416ZM320%20160H192V352H320V160Z%22%20fill%3D%22white%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E" width="32" height="32" alt="OpenCode" style="width:32px; height:32px; border-radius:8px; display:block; object-fit:contain;">
+                  </div>
+                  <div class="agent-headings">
+                    <h3>OpenCode</h3>
+                    <span class="instance-count-badge" id="opencodeInstanceCount" hidden></span>
+                  </div>
+                </div>
+                <div class="agent-actions">
+                  <div id="opencodeModelBadgesList" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></div>
+                  <button type="button" class="agent-detail-fold" data-prefix="opencode" aria-expanded="false" title="展开/收起详细遥测">展开 ▾</button>
+                </div>
+              </div>
+
+              <!-- 加载态骨架条：看板首帧到「拿到可信帧」之间唯一可见的内容块（口径见
+                   panel.css 的 data-board=pending 段与 panel.mjs handleAgents 的 frame.ready）。
+                   卡面静态默认是数据态，取不到数时必须被它自己盖住，否则「还没取到」会被
+                   画成「什么都没跑」。--> 
+              <div class="board-card-loading" aria-hidden="true">
+                <div class="sessions-skel board-skel-bar board-skel-a"></div>
+                <div class="sessions-skel board-skel-bar board-skel-b"></div>
+              </div>
+
+              <div class="alert-box danger" id="opencodeErrorBanner" hidden>
+                <div class="left">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                  <span id="opencodeErrorMsg">HTTP 502 · Upstream Error</span>
+                </div>
+                <div class="time" id="opencodeErrorTime">刚刚</div>
+              </div>
+
+              <div id="opencodeEmpty" class="empty-hint">未检测到运行中的 OpenCode 客户端</div>
+
+              <div id="opencodeMetricsBlock" hidden>
+                <div class="session-table-wrapper">
+                  <div id="opencodeInstancesList"></div>
+                  <div class="session-row detail-open-only" id="opencodeSessionRow">
+                    <div class="session-main">
+                      <div class="session-name-line">
+                        <span>全局汇总</span>
+                        <span class="badge badge-neutral" id="opencodeSessionReqs">0 次请求</span>
+                      </div>
+                      <div class="session-tokens-line" id="opencodeSessionTokens">Prompt: 0 · Completion: 0 · Cached: 0</div>
+                    </div>
+                    <div class="session-tags-line">
+                      <span class="tag-bubble" id="opencodeActiveTag" hidden><i class="lamp lamp-green"></i> 正在生成</span>
+                      <span class="tag-bubble" id="opencodeLastModelTag">模型: 未选择</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 6.5. Qoder 模块 -->
           <div class="panel-card" data-agent-id="qoder">
             <div class="card-body">
@@ -1166,125 +1285,6 @@ if (window.panelStartupController) panelStartupPlay();
                     <div class="session-tags-line">
                       <span class="tag-bubble" id="qoderActiveTag" hidden><i class="lamp lamp-green"></i> 正在生成</span>
                       <span class="tag-bubble" id="qoderLastModelTag">模型: 未选择</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 7. Kimi Code 模块 -->
-          <div class="panel-card" data-agent-id="kimi">
-            <div class="card-body">
-              <div class="agent-top-bar">
-                <div class="agent-brand">
-                  <div class="agent-avatar" style="background:transparent; border:none; overflow:hidden;">
-                    <img src="data:image/png;base64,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" width="32" height="32" alt="Kimi Code" style="width:32px; height:32px; border-radius:8px; display:block; object-fit:contain;">
-                  </div>
-                  <div class="agent-headings">
-                    <h3>Kimi Code</h3>
-                    <span class="instance-count-badge" id="kimiInstanceCount" hidden></span>
-                    <span class="badge badge-neutral" id="kimiSurfaceSummary" hidden></span>
-                  </div>
-                </div>
-                <div class="agent-actions">
-                  <div id="kimiModelBadgesList" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></div>
-                  <button type="button" class="agent-detail-fold" data-prefix="kimi" aria-expanded="false" title="展开/收起详细遥测">展开 ▾</button>
-                </div>
-              </div>
-
-              <!-- 加载态骨架条：看板首帧到「拿到可信帧」之间唯一可见的内容块（口径见
-                   panel.css 的 data-board=pending 段与 panel.mjs handleAgents 的 frame.ready）。
-                   卡面静态默认是数据态，取不到数时必须被它自己盖住，否则「还没取到」会被
-                   画成「什么都没跑」。--> 
-              <div class="board-card-loading" aria-hidden="true">
-                <div class="sessions-skel board-skel-bar board-skel-a"></div>
-                <div class="sessions-skel board-skel-bar board-skel-b"></div>
-              </div>
-
-              <div class="alert-box danger" id="kimiErrorBanner" hidden>
-                <div class="left">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                  <span id="kimiErrorMsg">HTTP 502 · Upstream Error</span>
-                </div>
-                <div class="time" id="kimiErrorTime">刚刚</div>
-              </div>
-
-              <div id="kimiEmpty" class="empty-hint">未检测到运行中的 Kimi Code 客户端</div>
-
-              <div id="kimiMetricsBlock" hidden>
-                <div class="session-table-wrapper">
-                  <div id="kimiInstancesList"></div>
-                  <div class="session-row detail-open-only" id="kimiSessionRow">
-                    <div class="session-main">
-                      <div class="session-name-line">
-                        <span>全局汇总</span>
-                        <span class="badge badge-neutral" id="kimiSessionReqs">0 次请求</span>
-                      </div>
-                      <div class="session-tokens-line" id="kimiSessionTokens">Prompt: 0 · Completion: 0 · Cached: 0</div>
-                    </div>
-                    <div class="session-tags-line">
-                      <span class="tag-bubble" id="kimiActiveTag" hidden><i class="lamp lamp-green"></i> 正在生成</span>
-                      <span class="tag-bubble" id="kimiLastModelTag">模型: 未选择</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 8. OpenCode 模块 -->
-          <div class="panel-card" data-agent-id="opencode">
-            <div class="card-body">
-              <div class="agent-top-bar">
-                <div class="agent-brand">
-                  <div class="agent-avatar" style="background:transparent; border:none; overflow:hidden;">
-                    <img src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20512%20512%22%3E%3Crect%20width%3D%22512%22%20height%3D%22512%22%20fill%3D%22%23131010%22%2F%3E%3Cg%20transform%3D%22translate(76.8%2076.8)%20scale(0.7)%22%3E%3Cpath%20d%3D%22M320%20224V352H192V224H320Z%22%20fill%3D%22%235A5858%22%2F%3E%3Cpath%20fill-rule%3D%22evenodd%22%20clip-rule%3D%22evenodd%22%20d%3D%22M384%20416H128V96H384V416ZM320%20160H192V352H320V160Z%22%20fill%3D%22white%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E" width="32" height="32" alt="OpenCode" style="width:32px; height:32px; border-radius:8px; display:block; object-fit:contain;">
-                  </div>
-                  <div class="agent-headings">
-                    <h3>OpenCode</h3>
-                    <span class="instance-count-badge" id="opencodeInstanceCount" hidden></span>
-                  </div>
-                </div>
-                <div class="agent-actions">
-                  <div id="opencodeModelBadgesList" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></div>
-                  <button type="button" class="agent-detail-fold" data-prefix="opencode" aria-expanded="false" title="展开/收起详细遥测">展开 ▾</button>
-                </div>
-              </div>
-
-              <!-- 加载态骨架条：看板首帧到「拿到可信帧」之间唯一可见的内容块（口径见
-                   panel.css 的 data-board=pending 段与 panel.mjs handleAgents 的 frame.ready）。
-                   卡面静态默认是数据态，取不到数时必须被它自己盖住，否则「还没取到」会被
-                   画成「什么都没跑」。--> 
-              <div class="board-card-loading" aria-hidden="true">
-                <div class="sessions-skel board-skel-bar board-skel-a"></div>
-                <div class="sessions-skel board-skel-bar board-skel-b"></div>
-              </div>
-
-              <div class="alert-box danger" id="opencodeErrorBanner" hidden>
-                <div class="left">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                  <span id="opencodeErrorMsg">HTTP 502 · Upstream Error</span>
-                </div>
-                <div class="time" id="opencodeErrorTime">刚刚</div>
-              </div>
-
-              <div id="opencodeEmpty" class="empty-hint">未检测到运行中的 OpenCode 客户端</div>
-
-              <div id="opencodeMetricsBlock" hidden>
-                <div class="session-table-wrapper">
-                  <div id="opencodeInstancesList"></div>
-                  <div class="session-row detail-open-only" id="opencodeSessionRow">
-                    <div class="session-main">
-                      <div class="session-name-line">
-                        <span>全局汇总</span>
-                        <span class="badge badge-neutral" id="opencodeSessionReqs">0 次请求</span>
-                      </div>
-                      <div class="session-tokens-line" id="opencodeSessionTokens">Prompt: 0 · Completion: 0 · Cached: 0</div>
-                    </div>
-                    <div class="session-tags-line">
-                      <span class="tag-bubble" id="opencodeActiveTag" hidden><i class="lamp lamp-green"></i> 正在生成</span>
-                      <span class="tag-bubble" id="opencodeLastModelTag">模型: 未选择</span>
                     </div>
                   </div>
                 </div>
@@ -1539,7 +1539,7 @@ if (window.panelStartupController) panelStartupPlay();
              卡序重排是 container.append(...cards) 整批搬卡，把节点搬进容器末位；只要本行
              不是容器的孩子，结构上就不可能被搬到卡列前面去。2026-11-01 两次尝试把「钉回
              末位」写进补画逻辑都失效（只覆盖可见性重算那条路径），故改由结构保证。 -->
-        <div class="board-icon-strip" id="boardIconStrip" hidden></div>
+        <div class="board-icon-strip" id="boardIconStrip" role="list" aria-label="未运行的 Agent" hidden></div>
       </section>
     </div>
   </section>
@@ -2441,8 +2441,8 @@ if (window.panelStartupController) panelStartupPlay();
 
     <!-- 「自动路由」：上卡 = 虚拟模型（用户自建、不绑定端点的命名路由链，与 auto 一起
          出现在各端点模型列表的 Anyswitch 分组下；auto 的链在下方端点卡逐端点配置）；
-         下卡 = 端点路由链九瓦片墙（3 列网格；质感取卡内小块那一档——内陷底色、瓦片自身
-         无投影，九枚同面同影、与配置状态解耦，状态只由徽标/按钮/文字明暗表达），瓦片图标是
+         下卡 = 端点路由链瓦片墙（3 列网格；质感取卡内小块那一档——内陷底色、瓦片自身
+         无投影，各枚同面同影、与配置状态解耦，状态只由徽标/按钮/文字明暗表达），瓦片图标是
          看板 .agent-avatar 的克隆（与抗截断端点钮同源）；链编辑器弹窗为全站件，端点链与
          虚拟模型共用，控件 id 与保存/删除/启用语义同迁移前 -->
     <div class="settings-panel" id="settingsPanelRoute" hidden role="tabpanel" aria-labelledby="railDirRoute">
