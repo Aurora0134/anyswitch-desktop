@@ -5386,10 +5386,11 @@ async function api(method, path, body, signal) {
         // 查得到就同口径并排，查不到不占位；dsh 的 CLI 段取终端插件、Desktop 段取桌面端；
         // 没有官方版本源的端点直述更新方式「随客户端更新」。
         const primaryRemote = goodRemote(linePrimary);
-        // 一条安装记录都没有官方版本源时（workbuddy 等），这一格没有可比的「官方最新」：
-        // 直述更新方式，避免拼成「官方最新 自带更新」这种自相矛盾的一句。
-        const noRemoteSource = !linePrimary?.remoteId;
-        let remoteText = noRemoteSource ? "随客户端更新" : "自带更新";
+        // 一条可比都没有时（workbuddy 这类没有官方版本源的、dsh 这类终端插件与桌面端
+        // 两条腿都查不到的），这一格没有「官方最新 / 最新」可报：直述更新方式，不加
+        // 前缀——否则会拼成「官方最新 自带更新」这种自相矛盾的一句。
+        let noComparableRemote = !linePrimary?.remoteId;
+        let remoteText = "随客户端更新";
         if (tuiInstallation) {
           const remoteParts = [];
           const tuiRemote = goodRemote(tuiInstallation);
@@ -5400,7 +5401,8 @@ async function api(method, path, body, signal) {
             const remote = goodRemote(installation);
             if (remote) remoteParts.push(`Desktop ${remote.version}`);
           }
-          remoteText = remoteParts.length ? remoteParts.join(" · ") : "自带更新";
+          noComparableRemote = remoteParts.length === 0;
+          remoteText = noComparableRemote ? "随客户端更新" : remoteParts.join(" · ");
         } else if (linePrimary?.remoteId) {
           const perFormRemotes = Boolean(lineCtx.region) || client.id === "codex" || client.id === "kimi";
           const remoteParts = [];
@@ -5416,7 +5418,7 @@ async function api(method, path, body, signal) {
           remoteText = remoteParts.join(" · ");
         }
         // dsh 行前缀不带「官方」：CLI 段是社区插件，它的版本源不是官方发布渠道。
-        line.appendChild(element("span", "about-version", noRemoteSource ? remoteText : `${tuiInstallation ? "最新" : "官方最新"} ${remoteText}`));
+        line.appendChild(element("span", "about-version", noComparableRemote ? remoteText : `${tuiInstallation ? "最新" : "官方最新"} ${remoteText}`));
         // 结论与动作位都看主更新形态：一次点按由服务端按端点串行跑全腿（CLI 腿 +
         // 桌面腿），前端不拼逐形态消息。dsh 的结论跟着终端插件比对，harness 的
         // 比对只留详情区；区域子行的结论跟本组主形态比对，「本次操作结果」是端点级
