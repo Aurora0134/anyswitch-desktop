@@ -4590,7 +4590,8 @@ async function api(method, path, body, signal) {
           : id === "qoder-desktop-cn" ? ["qoder.com.cn", "www.qoder.com.cn"]
           : id === "codex-desktop" ? ["apps.microsoft.com", "www.microsoft.com"]
           : id === "claude-desktop" ? ["claude.ai", "www.claude.ai"]
-          : id === "kimi-desktop" ? ["www.kimi.com"] : [];
+          : id === "kimi-desktop" ? ["www.kimi.com"]
+          : id === "mcode" ? ["code.minimax.cn"] : [];
         return hosts.includes(url.hostname) ? url.href : null;
       } catch { return null; }
     }
@@ -5383,9 +5384,12 @@ async function api(method, path, body, signal) {
         line.appendChild(localSpan);
         // 最新格：主更新形态那条渠道的版本。codex / kimi 与区域子行的各形态官方版本
         // 查得到就同口径并排，查不到不占位；dsh 的 CLI 段取终端插件、Desktop 段取桌面端；
-        // 没有官方版本源的端点直述「自带更新」。
+        // 没有官方版本源的端点直述更新方式「随客户端更新」。
         const primaryRemote = goodRemote(linePrimary);
-        let remoteText = "自带更新";
+        // 一条安装记录都没有官方版本源时（workbuddy 等），这一格没有可比的「官方最新」：
+        // 直述更新方式，避免拼成「官方最新 自带更新」这种自相矛盾的一句。
+        const selfUpdated = !linePrimary?.remoteId;
+        let remoteText = selfUpdated ? "随客户端更新" : "自带更新";
         if (tuiInstallation) {
           const remoteParts = [];
           const tuiRemote = goodRemote(tuiInstallation);
@@ -5412,7 +5416,7 @@ async function api(method, path, body, signal) {
           remoteText = remoteParts.join(" · ");
         }
         // dsh 行前缀不带「官方」：CLI 段是社区插件，它的版本源不是官方发布渠道。
-        line.appendChild(element("span", "about-version", `${tuiInstallation ? "最新" : "官方最新"} ${remoteText}`));
+        line.appendChild(element("span", "about-version", selfUpdated ? remoteText : `${tuiInstallation ? "最新" : "官方最新"} ${remoteText}`));
         // 结论与动作位都看主更新形态：一次点按由服务端按端点串行跑全腿（CLI 腿 +
         // 桌面腿），前端不拼逐形态消息。dsh 的结论跟着终端插件比对，harness 的
         // 比对只留详情区；区域子行的结论跟本组主形态比对，「本次操作结果」是端点级
