@@ -5388,8 +5388,8 @@ async function api(method, path, body, signal) {
         const primaryRemote = goodRemote(linePrimary);
         // 一条安装记录都没有官方版本源时（workbuddy 等），这一格没有可比的「官方最新」：
         // 直述更新方式，避免拼成「官方最新 自带更新」这种自相矛盾的一句。
-        const selfUpdated = !linePrimary?.remoteId;
-        let remoteText = selfUpdated ? "随客户端更新" : "自带更新";
+        const noRemoteSource = !linePrimary?.remoteId;
+        let remoteText = noRemoteSource ? "随客户端更新" : "自带更新";
         if (tuiInstallation) {
           const remoteParts = [];
           const tuiRemote = goodRemote(tuiInstallation);
@@ -5416,7 +5416,7 @@ async function api(method, path, body, signal) {
           remoteText = remoteParts.join(" · ");
         }
         // dsh 行前缀不带「官方」：CLI 段是社区插件，它的版本源不是官方发布渠道。
-        line.appendChild(element("span", "about-version", selfUpdated ? remoteText : `${tuiInstallation ? "最新" : "官方最新"} ${remoteText}`));
+        line.appendChild(element("span", "about-version", noRemoteSource ? remoteText : `${tuiInstallation ? "最新" : "官方最新"} ${remoteText}`));
         // 结论与动作位都看主更新形态：一次点按由服务端按端点串行跑全腿（CLI 腿 +
         // 桌面腿），前端不拼逐形态消息。dsh 的结论跟着终端插件比对，harness 的
         // 比对只留详情区；区域子行的结论跟本组主形态比对，「本次操作结果」是端点级

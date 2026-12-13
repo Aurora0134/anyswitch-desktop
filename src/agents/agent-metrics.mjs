@@ -6075,18 +6075,9 @@ export function createAgentMetricsCollector(options = {}) {
       if (bucket !== "codex" && bucket !== "opencode" && bucket !== "workbuddy" && bucket !== "zcode") {
         for (const pid of placeholderPids) {
           // mcode 的家族集里还收着 --type= 辅助子进程：它们永不发请求（会话宿主
-          // 是主进程），给它们起占位行只会在卡上留一排永久 0 请求的幽灵行。
-          // 判据优先用引擎集：它只收主进程，命令行整行读不出的轮次（tasklist 降级）
-          // 照样滤得掉辅助；命令行里的 --type= 标记只当兜底——拿不到引擎集的旧形状
-          // 快照（外部注入 / 老快照）才回落到它。
-          if (bucket === "mcode") {
-            const mcodeEnginePids = procCounts.mcodeEnginePids;
-            if (mcodeEnginePids instanceof Set) {
-              if (!mcodeEnginePids.has(pid)) continue;
-            } else if (String(procCounts.cmdByPid?.get(pid) ?? "").includes("--type=")) {
-              continue;
-            }
-          }
+          // 是主进程），给它们起占位行只会在卡上留一排永久 0 请求的幽灵行。挡它们
+          // 的就是上面的 placeholderPids——mcode 有引擎集，面已收窄到只含主进程，
+          // 命令行整行读不出的降级轮也照此收窄，不必再按命令行里的 --type= 过滤。
           // 桌面宿主（dsh 宿主引擎 / kimi 桌面主进程）的占位行挂稳定 id：起进
           // 程即可见的那一行，就是请求将要落的那一行——换代换 pid 不换行。其
           // 余引擎照旧逐 pid 占位。
