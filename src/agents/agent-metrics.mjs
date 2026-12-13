@@ -1445,7 +1445,7 @@ export function parseDshConsoleQueryOutput(out) {
 //   可信模式常关。自进程与裸 node 脚本的命令行不带 node_modules，不入计数；
 //   unclaimedNodeRows === 0 的轮次，护栏逐位等价于不存在。
 function createEmptyProcessScan() {
-  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map() };
+  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), mcodeEnginePids: new Set(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map() };
 }
 
 // Claude 桌面形态的镜像路径分型。桌面壳是 MSIX 应用（包名 Claude，
@@ -1830,7 +1830,12 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
         // helper / unclassifiable row, skip
       } else {
         result.mcode += 1;
-        if (pid) result.mcodePids.add(pid);
+        if (pid) {
+          result.mcodePids.add(pid);
+          // 引擎集＝真正算成会话的主进程（--type= 辅助永不进）。priorCountedIn 的
+          // 连续性判据只能用它：家族集含辅助，拿它做判据等于凭镜像名计数。
+          result.mcodeEnginePids.add(pid);
+        }
       }
     } else if (bucket === "pi") {
       // pi 原生形态：镜像名即会话进程，accept-by-name 直接计数（无命令列的
@@ -3390,12 +3395,13 @@ export function createAgentMetricsCollector(options = {}) {
   // 用来回答「这个进程以前算不算这个端点的客户端」。可信轮与降级轮共用同一份
   // 来源——降级轮整轮没有命令行，正好靠它把探针挡在门外、把真会话留在门内。
   // workbuddy 用引擎集而不是家族集：家族集含 helper/daemon/sidecar，拿它做
-  // 连续性判据等于凭镜像名计数。
+  // 连续性判据等于凭镜像名计数；mcode 同理，家族集里是 --type= 辅助子进程，
+  // 降级轮读不出 --type= 时拿它做判据会把辅助全算成会话。
   // 首轮（还没有可信快照）时为空：这一轮读不出命令行的行一律不计数，宁可少算
   // 一轮，也不能把一次环境检测变成一张悬空卡。
   const priorCountedPids = () => (lastTrustedScan === null
     ? null
-    : { qoder: lastTrustedScan.qoderPids ?? null, grok: lastTrustedScan.grokPids ?? null, workbuddy: lastTrustedScan.workbuddyEnginePids ?? null });
+    : { qoder: lastTrustedScan.qoderPids ?? null, grok: lastTrustedScan.grokPids ?? null, workbuddy: lastTrustedScan.workbuddyEnginePids ?? null, mcode: lastTrustedScan.mcodeEnginePids ?? null });
 
   // 把可信轮的一份归属并进降级轮：先收本轮还活着的可信值，再补上可信轮根本没
   // 枚举过的进程号的本轮答案（后者通常为空——命令行读不出就没有归属可言）。
@@ -6070,7 +6076,17 @@ export function createAgentMetricsCollector(options = {}) {
         for (const pid of placeholderPids) {
           // mcode 的家族集里还收着 --type= 辅助子进程：它们永不发请求（会话宿主
           // 是主进程），给它们起占位行只会在卡上留一排永久 0 请求的幽灵行。
-          if (bucket === "mcode" && String(procCounts.cmdByPid?.get(pid) ?? "").includes("--type=")) continue;
+          // 判据优先用引擎集：它只收主进程，命令行整行读不出的轮次（tasklist 降级）
+          // 照样滤得掉辅助；命令行里的 --type= 标记只当兜底——拿不到引擎集的旧形状
+          // 快照（外部注入 / 老快照）才回落到它。
+          if (bucket === "mcode") {
+            const mcodeEnginePids = procCounts.mcodeEnginePids;
+            if (mcodeEnginePids instanceof Set) {
+              if (!mcodeEnginePids.has(pid)) continue;
+            } else if (String(procCounts.cmdByPid?.get(pid) ?? "").includes("--type=")) {
+              continue;
+            }
+          }
           // 桌面宿主（dsh 宿主引擎 / kimi 桌面主进程）的占位行挂稳定 id：起进
           // 程即可见的那一行，就是请求将要落的那一行——换代换 pid 不换行。其
           // 余引擎照旧逐 pid 占位。
