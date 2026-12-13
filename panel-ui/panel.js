@@ -896,7 +896,20 @@ async function api(method, path, body, signal) {
       const slot = document.createElement("div");
       slot.className = "board-icon-slot";
       slot.setAttribute("data-agent-id", id);
-      slot.appendChild(src.cloneNode(true));
+      // 读屏：格子本体只有一枚品牌图形，名字全靠克隆体自带（img 的 alt / svg 的
+      // <title>）——qoder 那枚是 alt=""，这一格彻底无声；其余也只报得出品牌名
+      // （claude 报 "Claude"、dsh 报 "DeepSeek"，与卡片标题还不一致），「未运行」
+      // 这层语义和「这是一组未运行的端点」的分组语义全丢。名字取卡片自己的标题，
+      // 不引 STATS_ENDPOINT_LABELS：它声明在文件后段，而本函数在首绘就可能被调用，
+      // 跨进 TDZ 会抛，整段初始化停摆。
+      const heading = container.querySelector('.panel-card[data-agent-id="' + id + '"] .agent-headings h3');
+      const label = ((heading && heading.textContent) || "").trim() || id;
+      slot.setAttribute("role", "listitem");
+      slot.setAttribute("aria-label", label + "：未运行");
+      slot.title = label + "：未运行";
+      const clone = src.cloneNode(true);
+      clone.setAttribute("aria-hidden", "true");
+      slot.appendChild(clone);
       strip.appendChild(slot);
     }
     strip.hidden = strip.children.length === 0;
@@ -1056,7 +1069,7 @@ async function api(method, path, body, signal) {
   const BOARD_AGENT_ID = { zc: "zcode", cc: "claude" };
   // 看板各端点的整卡渲染器：boardActivityApplyFrame 命中后按 id 调对应渲染器重渲，
   // 展开补行也走同一张表。渲染器是函数声明（已提升），所以这张表放在轮询链之前，
-  // 首刷同步折叠态时就能用，不会踩 const 的暂时性死区。覆盖全部十个端点；
+  // 首刷同步折叠态时就能用，不会踩 const 的暂时性死区。覆盖全部端点；
   // 表外端点的帧照样改数据，只是不即时重渲（等下一拍轮询）。
   const BOARD_RENDERERS = {
     zcode: (a) => renderZcode(a),
@@ -26254,7 +26267,7 @@ async function api(method, path, body, signal) {
     } catch {}
   }
 
-  // 端点清单：真实 10 端点，顺序取 AGENT_CARD_ORDER；显示名复用 STATS_ENDPOINT_LABELS。
+  // 端点清单：顺序取 AGENT_CARD_ORDER；显示名复用 STATS_ENDPOINT_LABELS。
   // 圆点与徽标色是端点品牌色，取自 --ep-* token（亮暗各一套），与会话/统计
   // 两个视图无关——端点标识不能借用语义色，否则会被读成状态。未登记的新端点
   // 回落中性灰，不占用既有端点的色相。
