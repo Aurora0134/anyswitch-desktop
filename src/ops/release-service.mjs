@@ -67,6 +67,15 @@ export const CLIENTS = {
     source: "claude-desktop:win32-x64:msix", format: "static",
     url: "https://claude.ai/download",
   },
+  // MiniMax Code 桌面端（官方 Electron 包）：发布源就是它内置 electron-updater 读的
+  // 那份频道文件。安装目录 resources/app-update.yml 写的是不带 -prod 的旧地址
+  // （实测 404），客户端更新日志打印的实际服务器是 .../minimax-agent-prod/release、
+  // 通道 latest。频道与平台固定为常量。
+  mcode: {
+    endpoint: "https://filecdn.minimax.chat/public/minimax-agent-prod/release/latest.yml",
+    source: "mcode:win-x64:latest", format: "yaml",
+    url: "https://code.minimax.cn/docs/changelog",
+  },
   zcode: {
     endpoint: "https://zcode.z.ai/api/v1/releases/electron/manifest?platform=windows-x86_64&channel=1",
     source: "zcode:windows-x86_64:stable", format: "yaml", url: "https://zcode.z.ai/cn/changelog",
