@@ -55,13 +55,16 @@ export function buildMetadata(version, env) {
   return { version, buildId };
 }
 
-async function stageNode(env, nodeDir) {
+// 内置 Node 运行时：随安装包交付，但开发期改它不必重建整个安装包——dev 同步
+// 需要能单独投递它。workDir 决定下载与解包的落点：dev 同步把它指向自己的临时
+// 目录，整棵树随同步结束一起消失。
+export async function stageNode(env, nodeDir, workDir = stage) {
   let zip;
   if (env.ANYSWITCH_DESKTOP_NODE_ZIP !== undefined) {
     assert(env.ANYSWITCH_DESKTOP_NODE_ZIP, 'Empty ANYSWITCH_DESKTOP_NODE_ZIP');
     zip = resolve(env.ANYSWITCH_DESKTOP_NODE_ZIP);
   } else {
-    zip = join(stage, nodeRelease + '.zip');
+    zip = join(workDir, nodeRelease + '.zip');
     const response = await fetch('https://nodejs.org/dist/v22.23.5/' + nodeRelease + '.zip', {
       signal: AbortSignal.timeout(180_000),
     });
@@ -72,7 +75,7 @@ async function stageNode(env, nodeDir) {
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(zip)) digest.update(chunk);
   assert.equal(digest.digest('hex'), nodeSha256, 'Unexpected hash for the official Node x64 ZIP');
-  const unpack = join(stage, 'node-extract');
+  const unpack = join(workDir, 'node-extract');
   await mkdir(unpack);
   try {
     execFileSync(join(env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe'), [
