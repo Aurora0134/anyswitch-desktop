@@ -224,7 +224,8 @@ function evaluate(run, command, row, tools) {
     return finish("failed", "无法确认更新结果");
   }
   if (before && compareVersions(after, before) === 0) {
-    return finish("unchanged", command.noUpgrade && order !== -1 ? "暂无更新" : "版本未变化");
+    if (command.noUpgrade && order !== -1) result.noUpgrade = true;
+    return finish("unchanged", result.noUpgrade ? "暂无更新" : "版本未变化");
   }
   if ((before && compareVersions(after, before) !== 1) || order !== 0) {
     return finish("failed", `检测到 ${after}，与目标版本 ${target ?? "未知"} 不符`);

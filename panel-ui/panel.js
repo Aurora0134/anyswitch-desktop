@@ -1025,7 +1025,7 @@ async function api(method, path, body, signal) {
     if (installedAgentIdsAt && Date.now() - installedAgentIdsAt < 60000 && installedAgentIds) {
       return Promise.resolve(installedAgentIds);
     }
-    return api("GET", "/api/environment")
+    return api("GET", "/api/environment?view=installed")
       .then((state) => {
         const clients = Array.isArray(state.clients) ? state.clients : [];
         // 客户端清单为空是检测异常形态，不是「什么都没装」：按未知处理
@@ -4655,9 +4655,10 @@ async function api(method, path, body, signal) {
     }
     function reportLifecycleOutcome(status, run, batch) {
       const key = componentKey(run.clientId, run.form, run.edition);
-      const ok = ["updated", "installed"].includes(status?.outcome);
+      const current = status?.outcome === "unchanged" && status.noUpgrade;
+      const ok = current || ["updated", "installed"].includes(status?.outcome);
       const install = run.action === "install";
-      const label = ok ? (install ? "已安装" : "已更新") : (install ? "安装未完成" : "更新未完成");
+      const label = current ? "暂无更新" : ok ? (install ? "已安装" : "已更新") : (install ? "安装未完成" : "更新未完成");
       const message = status?.message || label;
       const tone = ok ? "ok" : status?.outcome === "unchanged" ? "warn" : "danger";
       if (active) lastAttempts.set(key, { ok, label, message, tone, after: ok && status?.afterVersion, target: run.target });
@@ -4699,7 +4700,11 @@ async function api(method, path, body, signal) {
         while (true) {
           const running = await runningClients(targets);
           if (gen !== lifecycleGen || !active) return;
-          if (!running.length) break;
+          if (!running.length) {
+            while (active && gen === lifecycleGen && environmentTask) await environmentTask;
+            if (!active || gen !== lifecycleGen || localFailed) return;
+            break;
+          }
           if (!await confirmClientUpdate(running) || gen !== lifecycleGen || !active) return;
         }
       } catch {
@@ -5216,7 +5221,7 @@ async function api(method, path, body, signal) {
       }
       renderApp();
     }
-    function loadEnvironment(refresh = false, target = null) {
+    function loadEnvironment(refresh = false, target = null, manual = false) {
       if (!active) return Promise.resolve(false);
       if (environmentTask) return environmentTask;
       const gen = ++environmentGen;
@@ -5287,7 +5292,7 @@ async function api(method, path, body, signal) {
               const key = componentKey(client.id, installation.kind, installation.edition);
               const attempt = attemptsAtStart.get(key);
               if (!attempt || lastAttempts.get(key) !== attempt) continue;
-              if (attempt.ok) lastAttempts.delete(key);
+              if (manual || attempt.ok) lastAttempts.delete(key);
               else attempt.confirmed = true;
             }
           }
@@ -5405,7 +5410,7 @@ async function api(method, path, body, signal) {
     get("aboutSelfUpdate").onclick = () => {
       if (!selfUpdateStarting) void (selfUpdateStaged ? startSelfUpdateApply() : startSelfUpdate());
     };
-    get("aboutEnvironmentRefresh").onclick = () => { lastAttempts.clear(); return loadEnvironment(true); };
+    get("aboutEnvironmentRefresh").onclick = () => loadEnvironment(true, null, true);
     get("aboutUpdateAll").onclick = () => startUpdateAll();
     // 「不再显示」：压掉的是当前这个不一致状态（按状态指纹），状态变化后新状态
     // 会重新出现——不是永久关闭。
@@ -11845,14 +11850,14 @@ async function api(method, path, body, signal) {
     if (terminalAddMenuAgentsAt && Date.now() - terminalAddMenuAgentsAt < 60000) {
       return Promise.resolve(terminalAddMenuAgents);
     }
-    return api("GET", "/api/environment")
+    return api("GET", "/api/environment?view=terminal")
       .then((state) => {
         const clients = Array.isArray(state.clients) ? state.clients : [];
         const agents = [];
         for (const client of clients) {
           if (!client || !TERMINAL_ADD_MENU_AGENT_IDS.includes(client.id)) continue;
           const installations = Array.isArray(client.installations) ? client.installations : [];
-          const installed = installations.find((item) => item && item.status === "found" && item.kind === "cli");
+          const installed = installations.find((item) => item && !item.updateOnly && item.status === "found" && item.kind === "cli");
           if (installed) agents.push({ id: client.id, name: client.name || client.id });
         }
         terminalAddMenuAgents = agents;

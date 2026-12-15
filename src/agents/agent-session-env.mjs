@@ -409,6 +409,10 @@ function dropDuplicateFlagPairs(fixedArgs, resumeArgs) {
   return merged;
 }
 
+export function terminalProfileAvailable(agentId, base = process.env) {
+  return agentId !== "dsh" || existsSync(dshTuiLaunchProfileBin(base));
+}
+
 // Everything terminal-host needs to spawn the session: a cmd /c wrapper (see
 // the attribution note on `launch`), the injected env delta, and the non-secret
 // metadata the tab and the persisted snapshot display. Throws — never falls
@@ -425,7 +429,7 @@ export function buildAgentSessionLaunch({ agentId, cwd, port = AGENT_RELAY_PORT,
   // （不在 dsh 内置模板表内），缺插件时 dsh 自己抛 "profile \"dsh-tui\" does
   // not exist" 并退程——面板只落一个秒死页签，零提示。组装前就地校验插件
   // 落点，缺了报人话（经各处理器 400 的 error.message 走 toast 通路）。
-  if (agentId === "dsh" && !existsSync(dshTuiLaunchProfileBin(base))) {
+  if (!terminalProfileAvailable(agentId, base)) {
     throw agentError("DeepSeek Harness 的终端界面插件未安装，请先安装 dsh-tui", "dsh_tui_missing");
   }
   const instance = sessionInstanceId(agentId, directory, instanceId);

@@ -40,7 +40,7 @@ import { createPromptsInjector } from "../agents/agent-prompts-inject.mjs";
 import { createStoreService } from "../store/store-service.mjs";
 import { createUsageJournal, dayKey } from "../shared/usage-journal.mjs";
 import { attributeTerminalSessions, filterTerminalRequestRows } from "../terminal/terminal-attribution.mjs";
-import { AGENT_TERMINAL_TARGETS, AGENT_RELAY_PORT, buildAgentSessionLaunch } from "../agents/agent-session-env.mjs";
+import { AGENT_TERMINAL_TARGETS, AGENT_RELAY_PORT, buildAgentSessionLaunch, terminalProfileAvailable } from "../agents/agent-session-env.mjs";
 import { createUsageStats, clampStatDays, stripWirePrefix } from "../shared/usage-stats.mjs";
 import { spawnPanelHostRestartHelper } from "./panel-host-restart-helper.mjs";
 import {
@@ -2701,6 +2701,16 @@ export function createPanelRouter({
     // we still owe it.
   }
 
+  // The launch menu and the visibility timer must not probe update tools.
+  let installedService = environmentService;
+  async function getInstalledService() {
+    if (!installedService) {
+      const { createEnvironmentService } = await import("../ops/environment-service.mjs");
+      installedService ??= createEnvironmentService({ base, updates: false });
+    }
+    return installedService;
+  }
+
   async function getEnvironmentService() {
     if (!environmentService) {
       const { createEnvironmentService } = await import("../ops/environment-service.mjs");
@@ -2710,7 +2720,7 @@ export function createPanelRouter({
   }
 
   // ── Agent 可见性（环境检测为唯一真值源）──────────────────────────────
-  // 「端点装在本机」沿用关于页同一份检测：任一形态（CLI/桌面）检测到即算在，
+  // 「端点装在本机」沿用启动器的默认检测：任一形态（CLI/桌面）检测到即算在，
   // 全部形态都未找到才算不在；任一形态检测出错按在（fail-open——宁可多显示，
   // 也不能把真实存在的 Agent 藏掉）。快照喂给 skills / prompts 两个会向 Agent
   // 家目录写盘的面（服务创建时闭包注入，始终读最新快照）。检测整体不可用或
@@ -2725,7 +2735,7 @@ export function createPanelRouter({
     if (endpointVisibilityRefresh) return endpointVisibilityRefresh;
     endpointVisibilityRefresh = (async () => {
       try {
-        const service = await getEnvironmentService();
+        const service = await getInstalledService();
         const state = await service.getState();
         endpointVisibility = deriveVisibleEndpointIds(state.clients);
       } catch {
@@ -3677,6 +3687,12 @@ export function createPanelRouter({
     }
     if (method === "GET" && (path === "/panel/api/environment" || path === "/panel/api/environment/usage")) {
       try {
+        const view = url.searchParams.get("view");
+        if (path === "/panel/api/environment" && (view === "installed" || view === "terminal")) {
+          const { clients } = await (await getInstalledService()).getState();
+          return sendJson(res, 200, { clients: view === "terminal"
+            ? clients.filter(client => terminalProfileAvailable(client.id, base)) : clients });
+        }
         const service = await getEnvironmentService();
         const clientId = url.searchParams.get("id");
         const target = clientId ? { clientId, form: url.searchParams.get("form"), edition: url.searchParams.get("edition") } : null;
@@ -4741,7 +4757,7 @@ export function createPanelRouter({
     // 请求」挪到「进程启动」——新建终端菜单的 Agent 清单与左栏历史因此不再吃冷扫。
     // 两者都 fire-and-forget：预热只是把冷路径提前，失败静默，首个请求照旧走懒加载。
     prewarmColdScans() {
-      getEnvironmentService().then((svc) => svc.getState()).catch(() => {});
+      getInstalledService().then((svc) => svc.getState()).catch(() => {});
       try {
         sessionsListSnapshotFor(ensureSessionScanService()).refresh().catch(() => {});
       } catch { /* 扫描承载不可用：与懒加载同败法 */ }

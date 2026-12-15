@@ -355,7 +355,7 @@ function createDesktopUpdater({
     if (!trust) return null;
     if (!readingStaged) readingStaged = inspectStaged(paths).finally(() => { readingStaged = null; });
     const selected = await readingStaged;
-    return selected?.run.channel === channel ? selected : null;
+    return channel === undefined || selected?.run.channel === channel ? selected : null;
   }
 
   function applyStatus(paths) {
@@ -442,13 +442,23 @@ function createDesktopUpdater({
     operation = { kind: 'check', run: null };
     let started = false;
     try {
-      const existing = await staged(paths, channel);
+      const saved = await staged(paths);
+      const existing = saved?.run.channel === channel ? saved : null;
       const result = await check(channel, !automatic);
       if (existing && (!result.record || !newer(result.record, existing.release))) {
         return reply(202, startInfo(existing.run));
       }
       if (disposed || result.status.state !== 'update_available') return fail(409, 'no_update', '当前没有可安装的更新，请先检查更新');
       const run = newRun(result.record);
+      // A stable release may be selected on either channel. Its installer
+      // has one filename, so don't unlink it and fetch the same bytes again.
+      if (saved?.release.version === result.record.version &&
+          saved.release.sha256 === result.record.sha256 && saved.release.size === result.record.size) {
+        const done = { ...saved.run, runId: run.runId, channel };
+        await atomicJson(paths.staged, { run: done, release: result.record, installer: saved.installer });
+        await persistDownload(paths, done);
+        return reply(202, startInfo(done));
+      }
       operation = { kind: 'download', run };
       started = true;
       void download(paths, run, result.record, existing);

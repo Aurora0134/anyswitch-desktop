@@ -149,7 +149,7 @@ function missing(error) {
   return ["ENOENT", "ENOTDIR"].includes(error?.code);
 }
 
-export function createEnvironmentService({ base = process.env, now = Date.now, io = fs, readVersionResource = readWindowsVersionResource, probeVersion = probeExecutableVersion, readAppxPackage = readWindowsAppxPackage, resolveTools = resolveNodeTools, ttl = 60_000 } = {}) {
+export function createEnvironmentService({ base = process.env, now = Date.now, io = fs, readVersionResource = readWindowsVersionResource, probeVersion = probeExecutableVersion, readAppxPackage = readWindowsAppxPackage, resolveTools = resolveNodeTools, updates = true, ttl = 60_000 } = {}) {
   function isFile(path) {
     try { return io.statSync(path).isFile(); }
     catch (error) { if (missing(error)) return false; throw error; }
@@ -510,9 +510,9 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
   // Look beyond the launcher's default only for a missing CLI. A PATH match
   // alone is never sufficient to select an installation or execute a probe.
   async function inspectCli(id, resolver, toolsPromise) {
-    const current = await inspect(id, "cli", resolver);
+    const current = await inspect(id, "cli", !updates && id === "codex" ? resolveCodexShim : resolver);
     const pkg = id === "opencode" ? "@opencode/cli" : CLIENT_PACKAGE_NAMES[id];
-    if (!pkg || current.status !== "not_found" || base[`${id.toUpperCase()}_EXECUTABLE`]) return current;
+    if (!updates || !pkg || current.status !== "not_found" || base[`${id.toUpperCase()}_EXECUTABLE`]) return current;
     const tools = await toolsPromise;
     for (const prefix of directories([tools?.prefix, ...npmRoots(base)])) {
       if (prefix.toLowerCase() === defaultPrefix(base).toLowerCase()) continue;
@@ -571,7 +571,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
   let generation = 0;
   async function collect(at, epoch, target) {
     let detectedNode = null;
-    const needsTools = !target || (target.form === "cli" && target.clientId !== "qoder");
+    const needsTools = updates && (!target || (target.form === "cli" && target.clientId !== "qoder"));
     const toolsPromise = needsTools ? resolveTools({ base, io, onNode: node => { detectedNode ??= node; } }).catch(() => null) : null;
     const selected = CLIENTS.filter(([id]) => !target || target.clientId === id);
     const clients = await Promise.all(selected.map(async ([id, name, resolver]) => {
@@ -603,7 +603,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
     const tools = await toolsPromise;
     for (const { id, installations } of clients) {
       for (const item of installations) {
-        const source = management(id, item, tools);
+        const source = updates && management(id, item, tools);
         if (source) item.management = source;
       }
     }
