@@ -1,6 +1,6 @@
 // 数据搬迁包：把这台机器上「人写出来的配置」打成一个 zip，在另一台机器整体恢复。
 //
-// 包里放：store.json（渠道 / 号池 / 路由链——三者互相引用，只能整块走）、
+// 包里放 store.json（渠道、号池与模型映射互相引用，需整体迁移）、
 // relay 设置、提示词预设、Skills 主仓库目录树，以及全部凭据的明文。
 // 包里不放：model-stability、metrics 快照、各 *-sidecar（运行时自己长回来）、
 // usage 日志（换机后统计从当天重新开始）、thinking-efforts 库（由仓库基线文件承载）。
@@ -33,7 +33,7 @@ import { loadStore, resolveCredentialPath, storePaths, writeStore } from "./stor
 import { validateCredentialRef } from "./credential-ref.mjs";
 import { defaultSettingsPath, relayDataRoot } from "../relay/relay-settings.mjs";
 import { promptsPath } from "../agents/agent-prompts.mjs";
-import { validateStore } from "./store-schema.mjs";
+import { migrateModelMappings, validateStore } from "./store-schema.mjs";
 import { readBackupRoot } from "../ops/backup-location.mjs";
 
 export const BUNDLE_FORMAT = 1;
@@ -373,7 +373,7 @@ export function createDataBundleService({
     const staging = newStaging(EXPORT_PREFIX);
     let cleanupZipOnFailure = false;
     try {
-      writeFileSync(join(staging, "store.json"), loaded.text, "utf8");
+      writeFileSync(join(staging, "store.json"), JSON.stringify(store, null, 2) + "\n", "utf8");
       const settingsText = readTextIfExists(settingsPath);
       if (settingsText !== null) writeFileSync(join(staging, "settings.json"), settingsText, "utf8");
       const promptsText = readTextIfExists(promptsJsonPath);
@@ -426,7 +426,7 @@ export function createDataBundleService({
         counts: {
           providers: Object.keys(store.providers).length,
           pools: Object.keys(store.pools ?? {}).length,
-          routingChains: Object.keys(store.routingChains ?? {}).length,
+          modelMappings: store.modelMappings?.length ?? 0,
           presets: promptsText === null ? 0 : countPresets(promptsText),
           skillDirs: skillDirs.length,
           credentials: credentials.length,
@@ -610,6 +610,10 @@ export function createDataBundleService({
       }
     }
     const compatibilityNotices = [...modelNormalizationNotices];
+    if (Object.keys(parsedStore.routingChains ?? {}).length) {
+      compatibilityNotices.push("原自动路由会转为停用的顺序回退映射。请在「模型路由映射」中启用，再到客户端选择新名称。");
+    }
+    parsedStore = migrateModelMappings(parsedStore);
     if (isWebBundle && Object.hasOwn(parsedStore, "clientPolicies")) {
       compatibilityNotices.push("Web 专有策略会保留为配置数据，Desktop 当前不会应用该策略。");
     }
@@ -644,7 +648,7 @@ export function createDataBundleService({
         counts: {
           providers: Object.keys(parsedStore.providers ?? {}).length,
           pools: Object.keys(parsedStore.pools ?? {}).length,
-          routingChains: Object.keys(parsedStore.routingChains ?? {}).length,
+          modelMappings: parsedStore.modelMappings?.length ?? 0,
           presets: promptsText === null ? 0 : countPresets(promptsText),
           skillDirs: skillDirs.length,
           credentials: credentials.entries.length,

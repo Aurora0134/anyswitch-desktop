@@ -2,10 +2,11 @@ import { relayTokenAccepted } from "../launchers/pi-relay-token.mjs";
 import { parseOpenAIPath, PARSE_REASON } from "./openai-path.mjs";
 import { providerRoutingShapes, findStaleTargets } from "../catalog/catalog-generation.mjs";
 import { extractPresentedToken } from "./handler.mjs";
-import { validateStore } from "../store/store-schema.mjs";
+import { validateStore, migrateModelMappings } from "../store/store-schema.mjs";
 import { resolvePool, poolMembersWithModel, poolModelsUnion, createStickyTable } from "../channels/pool-routing.mjs";
 import { createLoadBalancer } from "../channels/pool-load-routing.mjs";
-import { AUTO_MODEL, resolveChain, resolveVirtualModelEntry, expandChainNode, createChainState, noteChainSuccess, noteChainFailure, logChainDemote, chainNodeKey, uniqueMemberId } from "../channels/chain-routing.mjs";
+import { createChainState, logChainDemote } from "../channels/chain-routing.mjs";
+import { activeMappings, resolveModelMapping, mappingProviders, planMapping } from "../channels/model-routing.mjs";
 import { defaultEffortInjector, looksLikeEffortRejection, readResponseText, EFFORT_REQUEST_FIELD } from "../catalog/effort-injection.mjs";
 import { buildChannelModelSlugCatalog } from "../channels/channel-model-slug.mjs";
 import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/text-models.mjs";
@@ -241,6 +242,7 @@ export function createOpenAIHandler(deps) {
   // 智能分流（poolLoadBalancing）：开启后号池改用加权最小负载分流，关闭时
   // 沿用上面的粘性表。与 stickyTable 同一闭包生命周期（进程内存，重启清零）。
   const loadBalancer = createLoadBalancer();
+  const mappingBalancer = deps.mappingBalancer ?? createLoadBalancer();
 
   // 号池路由门面：按当前开关在粘性表与负载均衡器之间二选一，规划时一次性定模式
   // （避免请求中途翻开关导致 order 与记账走不同机制）。关闭时返回值与旧粘性
@@ -264,9 +266,7 @@ export function createOpenAIHandler(deps) {
     };
   }
 
-  // Chain routing (自动路由): endpointId (the requesting agent's id) -> the
-  // chain node that answered last. Same closure lifetime as stickyTable.
-  // 降级锁定时经 logger 落一条退避日志（常驻模式下经日志桥流进面板「实时输出」）。
+  // Fallback state is keyed by mapping name.
   const chainState = createChainState({
     onDemote: (ep, idx, nodes) => logChainDemote(logger, ep, idx, nodes),
   });
@@ -293,7 +293,7 @@ export function createOpenAIHandler(deps) {
       serviceHealth?.recordFailure("store");
       return { ok: false, status: 502, body: openAIError("api_error", "the Anyswitch global store failed schema validation") };
     }
-    return { ok: true, store: loaded.store };
+    return { ok: true, store: migrateModelMappings(loaded.store) };
   }
 
   function resolveProvider(store, providerId) {
@@ -368,21 +368,8 @@ export function createOpenAIHandler(deps) {
       }
     }
 
-    // Chain routing (自动路由): an agent with a configured route chain may
-    // send model "auto", so advertise the virtual entry alongside the real
-    // models. Same shape as every other entry — clients that never send
-    // "auto" can ignore it.
-    if (agentId && resolveChain(loaded.store, agentId)) {
-      response.data.push({ id: AUTO_MODEL, object: "model" });
-    }
-
-    // 虚拟模型：不绑定端点，任何可识别的请求方都能看到（agentId 缺失也照列
-    // ——这正是与 auto 的区别）。裸 id 即模型名，拦截优先于一切 provider 解析。
-    for (const vm of Array.isArray(loaded.store.virtualModels) ? loaded.store.virtualModels : []) {
-      // 准入走 resolveVirtualModelEntry 单一收口：目录里列出的必须是请求路径真
-      // 认得的虚拟模型，判定收紧只改查链入口那一处，不再内联复制。
-      if (!resolveVirtualModelEntry(loaded.store, vm?.name)) continue;
-      response.data.push({ id: vm.name, object: "model" });
+    for (const mapping of activeMappings(loaded.store)) {
+      response.data.push({ id: mapping.name, object: "model" });
     }
 
     // Bind this discovery result to the endpoint each channel resolves to.
@@ -450,8 +437,7 @@ export function createOpenAIHandler(deps) {
     // function's own input-body plumbing on the stitched body.
     //
     // The MODEL is not part of that override: the chain plan binds each node's
-    // concrete model onto `body` (the virtual id — "auto" or a virtual model
-    // name — never reaches an upstream), so a stitched body still carrying the
+    // concrete model onto the upstream body, so a stitched body still carrying the
     // client-visible id would ask the upstream for a model it does not have.
     // The upstream answers 404, the chain reads that as a node-level fault
     // (any 4xx is one), the resume dies, and the node is blamed for a fault
@@ -686,27 +672,7 @@ export function createOpenAIHandler(deps) {
     };
   }
 
-  // Chain routing pre-flight (自动路由). Triggered by the virtual model
-  // AUTO_MODEL ("auto") — it names no real provider model, so it takes
-  // priority over pool resolution. Returns:
-  //   null              — model is not "auto", or the requesting agent has no
-  //                       route chain; the caller falls through to pool/classic
-  //                       routing (which reports auth/parse/store errors)
-  //   { ok: false, ...} — terminal pre-flight error (auth, generation gate,
-  //                       or no live chain node can serve the request)
-  //   { ok: true, agentId, members, noteSuccess }
-  //                     — flat ordered call plan across the whole chain
-  //
-  // members flattens the chain's attempt plan (chainState.plan already orders
-  // it: last successful node first, probing back to the head every
-  // RETRY_UPSTREAM_MS): a channel node contributes ONE callable, a pool node
-  // contributes its members' callables (sticky pool order, filtered by the
-  // node's bound model). Because a pool node's members sit adjacently in the
-  // flat list, the caller's per-member failover exhausts the pool before the
-  // chain backs off to the next node — a pool only counts as a failed node
-  // when fully exhausted. memberId is `nodeId` for channels and
-  // `nodeId/poolMemberId` for pool members (provider/pool ids never contain
-  // '/', so the split is unambiguous).
+  // The same mapping plan serves Chat Completions and Responses.
   async function planChainChatCompletions(path, headers, body, agentId, sessionKey = null) {
     const auth = authorize(headers);
     if (!auth.ok) return { ok: false, status: auth.status, body: auth.body };
@@ -720,145 +686,19 @@ export function createOpenAIHandler(deps) {
     const loaded = loadValidStore();
     if (!loaded.ok) return null;
 
-    // 路由键与链的来源：auto 走请求方端点的链（必须可识别），虚拟模型名走
-    // 自己的链（端点无关，agentId 缺失也照走——名字本身就是全局路由键）。
-    // 链状态表也按路由键分格：auto 沿用端点 id，虚拟模型用名字（保存时
-    // schema 禁用端点 id 撞名，两格永不重叠）。
-    let chainEntry = null;
-    let routeKey = null;
-    let requested = null;
-    if (body.model === AUTO_MODEL) {
-      if (!agentId) return null;
-      chainEntry = resolveChain(loaded.store, agentId);
-      routeKey = agentId;
-      requested = AUTO_MODEL;
-    } else {
-      chainEntry = resolveVirtualModelEntry(loaded.store, body.model);
-      routeKey = chainEntry?.name ?? null;
-      requested = body.model;
-    }
-    if (!chainEntry || !Array.isArray(chainEntry.chain) || chainEntry.chain.length === 0) return null;
-
-    // Reachable channels, derived from the CONFIGURED chain without touching
-    // chainState: plan() re-anchors the backoff probe window, and a request
-    // refused here must not spend that probe. A node that no longer resolves
-    // contributes nothing — the existing 404 path owns it.
-    const reachable = [];
-    for (const entry of chainEntry.chain) {
-      const expanded = expandChainNode(loaded.store, entry);
-      if (!expanded) continue;
-      if (expanded.kind === "channel") reachable.push(expanded.providerId);
-      else reachable.push(...expanded.memberIds);
-    }
-    const gate = generationCheck(loaded.store, reachable);
+    const mapping = resolveModelMapping(loaded.store, body.model);
+    if (!mapping) return null;
+    const gate = generationCheck(loaded.store, mappingProviders(loaded.store, mapping));
     if (!gate.ok) return { ok: false, status: gate.status, body: gate.body };
-
-    const plan = chainState.plan(loaded.store, routeKey, chainEntry.chain, Date.now());
-    const members = [];
-    const memberMeta = new Map(); // memberId -> { nodeId, model, poolMemberId?, routing? }
-    // 本请求已计失败的节点（node+model 复合键）：noteFailure 的去重集。
-    const failedNodes = new Set();
-    // 链里任一池节点走了智能分流，整条链就暴露在途计数钩子。
-    let poolLbActive = false;
-    for (const entry of plan) {
-      const expanded = expandChainNode(loaded.store, entry);
-      if (!expanded) continue;
-      if (expanded.kind === "channel") {
-        const provider = loaded.store.providers[expanded.providerId];
-        const memberId = uniqueMemberId(memberMeta, expanded.providerId, entry.model);
-        members.push({
-          memberId,
-          model: entry.model,
-          memberNoun: "chain node",
-          call: (options = {}) => attemptChatCompletion(
-            expanded.providerId, provider, { ...body, model: entry.model }, options,
-          ),
-        });
-        memberMeta.set(memberId, { nodeId: expanded.providerId, model: entry.model });
-      } else {
-        const pool = resolvePool(loaded.store, expanded.poolId);
-        const candidates = poolMembersWithModel(loaded.store, pool, entry.model);
-        const routing = poolRouting(expanded.poolId, entry.model, candidates, sessionKey);
-        poolLbActive = poolLbActive || routing.useLb;
-        for (const { memberId: poolMemberId, provider } of routing.ordered) {
-          const flatId = uniqueMemberId(memberMeta, `${expanded.poolId}/${poolMemberId}`, entry.model);
-          members.push({
-            memberId: flatId,
-            model: entry.model,
-            memberNoun: "pool member",
-            call: (options = {}) => attemptChatCompletion(
-              poolMemberId, provider, { ...body, model: entry.model }, options,
-            ),
-          });
-          memberMeta.set(flatId, { nodeId: expanded.poolId, model: entry.model, poolMemberId, routing });
-        }
-      }
+    const plan = planMapping({
+      store: loaded.store, mapping, sessionKey, chainState, balancer: mappingBalancer, poolRouting,
+      attempt: (id, provider, model, options) => attemptChatCompletion(id, provider, { ...body, model }, options),
+    });
+    if (!plan.members.length) {
+      return { ok: false, status: 404, body: openAIError("not_found_error",
+        'model "' + mapping.name + '" has no available nodes in the mapping') };
     }
-
-    if (members.length === 0) {
-      // 保留既有 auto 报错口径（点名请求方端点）；虚拟模型请求 agentId 可缺，
-      // 缺则省略尾巴。requested 已点名模型（auto 或虚拟模型名）。
-      const tail = agentId ? ` for "${agentId}"` : "";
-      return {
-        ok: false,
-        status: 404,
-        body: openAIError("not_found_error", `model "${requested}" has no available nodes in the chain${tail}`),
-      };
-    }
-
-    return {
-      ok: true,
-      agentId,
-      members,
-      // Node-level stats attribution for the tracker: memberId -> the chain
-      // node that serves it + the node's bound model (what the upstream is
-      // actually asked for). Unknown memberIds resolve to null and the
-      // tracker keeps its existing attribution. chainKey names the chain that
-      // produced this member (endpoint id / virtual model name) so the panel
-      // can locate the hop in the chain that actually served the request.
-      attributeOf: (memberId) => {
-        const meta = memberMeta.get(memberId);
-        return meta ? { providerId: meta.nodeId, model: meta.model, chainKey: routeKey } : null;
-      },
-      noteSuccess: (memberId, ttftMs) => {
-        const meta = memberMeta.get(memberId);
-        const slash = memberId.indexOf("/");
-        const nodeId = meta?.nodeId ?? (slash === -1 ? memberId : memberId.slice(0, slash));
-        // meta 缺 model（memberId 不来自本次 plan）时回退链配置里该节点绑定的
-        // model；链里也没有（链已重编辑、节点不在链中）就跳过 noteChainSuccess——
-        // 以 undefined 写入链状态会拼出 "node\nundefined" 键，位置追踪静默失效。
-        const model = meta?.model ?? chainEntry.chain.find((entry) => entry?.node === nodeId)?.model;
-        if (!model) return;
-        noteChainSuccess(chainState, routeKey, nodeId, model, Date.now());
-        if (meta?.poolMemberId) {
-          meta.routing.noteSuccess(meta.poolMemberId, ttftMs);
-        }
-      },
-      // 一次请求级节点失败（成员切换真正越过该节点时由 server 侧回调）。
-      // per-request 去重：号池节点整池耗尽在同一次请求里只计一次失败——
-      // 连续失败计数是「请求数」口径，不是「成员数」口径。
-      noteFailure: (memberId) => {
-        const meta = memberMeta.get(memberId);
-        const slash = memberId.indexOf("/");
-        const nodeId = meta?.nodeId ?? (slash === -1 ? memberId : memberId.slice(0, slash));
-        const model = meta?.model ?? chainEntry.chain.find((entry) => entry?.node === nodeId)?.model;
-        if (!model) return;
-        // 池成员还要进池内路由的成员级计数（失败才降级，与链同一规则）；
-        // 成员一次请求至多 failover 一次，不需要 per-request 去重。
-        if (meta?.poolMemberId) {
-          meta.routing.noteFailure(meta.poolMemberId);
-        }
-        const key = chainNodeKey(nodeId, model);
-        if (failedNodes.has(key)) return;
-        failedNodes.add(key);
-        noteChainFailure(chainState, routeKey, nodeId, model);
-      },
-      // 智能分流开启时（链含池节点）暴露在途计数钩子；纯渠道链或关闭时为
-      // undefined，server 侧 ?. 空操作。链成员的 memberId 是扁平 id
-      // （pool/member），在途计数须翻回池成员 id 才能与 order 的负载键对齐。
-      beginMember: poolLbActive ? (memberId) => loadBalancer.begin(memberMeta.get(memberId)?.poolMemberId ?? memberId) : undefined,
-      endMember: poolLbActive ? (memberId) => loadBalancer.end(memberMeta.get(memberId)?.poolMemberId ?? memberId) : undefined,
-    };
+    return { ok: true, agentId, ...plan };
   }
 
   return { authorize, handleModels, handleChatCompletions, planPoolChatCompletions, planChainChatCompletions, chainState };

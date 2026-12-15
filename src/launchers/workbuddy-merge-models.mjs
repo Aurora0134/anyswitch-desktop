@@ -47,7 +47,7 @@ import { modalitiesFromStoreModel } from "../catalog/modalities-fallback.mjs";
 import { buildAgentPrefixedSegment } from "../relay/openai-path.mjs";
 import { packChannelModelSlug } from "../channels/channel-model-slug.mjs";
 // 共享端点感知的虚拟渠道派生（merge-common.mjs）—— 和 launcher/tests 共用一份。
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 // 单一共享实现（pool-providers.mjs）：merge 模块不再自带目录语义。
 export { extractManagedProviders } from "../channels/pool-providers.mjs";
 import { extractManagedProviders } from "../channels/pool-providers.mjs";
@@ -93,8 +93,7 @@ export function workbuddyModelsPath(base = process.env, home) {
 }
 
 // 模型 id：真渠道用 <channelId>~<modelId>（号段唯一、选模型即选渠道）；Anyswitch
-// 伪渠道（auto / 虚拟模型）用裸模型名——relay 的链拦截按 body.model 字面匹配，
-// 加前缀反而匹配不到触发词。伪渠道按 aggregatePlaceholder 标记识别而非键名：
+// 下的映射用裸模型名，relay 按 body.model 精确匹配。通过 aggregatePlaceholder 识别占位，
 // 撞名时它的 map 键是 fallback（"anyswitch"…），此时真实渠道 auto 的模型行
 // 照常拿 "auto~<model>"。
 export function workbuddyModelId(channelId, modelId, provider) {
@@ -317,7 +316,7 @@ export function writeWorkbuddyModels(
   io = workbuddyModelsIo,
 ) {
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, WORKBUDDY_AGENT_ID);
+  const autoChannel = deriveAnyswitchChannel(store);
   const previousManaged = readSidecar(sidecarRoot).providers;
   const nothingManaged = Object.keys(managedProviders).length === 0 && !autoChannel;
   if (nothingManaged && previousManaged.length === 0) {

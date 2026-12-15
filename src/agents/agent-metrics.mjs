@@ -24,8 +24,7 @@ import {
   parseClaudeProcStartOutput,
   readClaudeSessionRegistry,
 } from "./claude-session-registry.mjs";
-// AUTO_MODEL is the virtual chain model ("auto"): routing glue, never a real
-// model on any channel. The reporters must never publish it as a model name.
+// Ignore the placeholder that older relays sent before choosing a node.
 import { AUTO_MODEL } from "../channels/chain-routing.mjs";
 
 export const TTFT_THRESHOLDS = Object.freeze({
@@ -2047,14 +2046,12 @@ function createAggregateState(sparkWindowPoints = DEFAULT_SPARK_WINDOW_POINTS) {
     // 渠道×模型维度的活跃请求计数，供面板端点卡的模型徽章逐条渲染
     //（同名模型跨渠道各出一枚徽章）：key = `${providerId}\0${model}`，
     // value = { providerId, model, count, autoCount }。autoCount>0 表示该组合
-    // 当前有经 auto 路由链服务的请求（服务归因，与徽章上的 displayModel 同源），
+    // 当前有经 模型映射服务的请求（服务归因，与徽章上的 displayModel 同源），
     // 直连请求只进 count 不进 autoCount。
     activeTargets: new Map(),
-    currentViaAuto: null, // 面板当前展示的模型是否来自 auto 链（null = 无展示中）
+    currentViaAuto: null, // 面板当前展示的模型是否来自 模型映射（null = 无展示中）
     lastViaAuto: false, // 与 lastModel 配对的来源标记（面板最近一次展示是否链服务）
-    // 与 lastModel/lastViaAuto 配对的链身份：端点链 = 端点 id，虚拟模型链 = 模型名。
-    // 面板靠它把胶囊定位到「哪条链的第几跳」；同一（渠道,模型）可出现在多条链里，
-    // 只按配对查会找错链。
+    // 同一来源与模型可以出现在多个映射中，chainKey 记录实际请求使用的映射名称。
     currentChainKey: null,
     lastChainKey: null,
     currentProvider: null,
@@ -2270,7 +2267,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
         entry.count += 1;
         if (viaAuto) entry.autoCount += 1;
         // 同一（渠道,模型）被两条链同时服务时无法判定位次：保留 null（面板只挂
-        // auto 标、不报位次），而不是让后到的链覆盖前者、报一个可能错的跳位。
+        // 映射来源冲突、不报位次），而不是让后到的链覆盖前者、报一个可能错的跳位。
         if (chainKey && entry.chainKey !== chainKey) entry.chainKey = null;
         else if (chainKey) entry.chainKey = chainKey;
       } else {
@@ -2288,12 +2285,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       if (entry.count <= 0) state.activeTargets.delete(key);
     }
   };
-  // 虚拟模型 AUTO_MODEL 不是任何渠道上的真实模型，只是路由胶水：它从不进入展示
-  // 口径（currentModel/lastModel/activeModels/activeTargets）。链成员一宣布，
-  // setDisplayModel 会把身份改指到节点的绑定模型 + 渠道；宣布之前（以及预检失败
-  // 这类永远等不到宣布的请求）这条请求没有可展示身份，胶囊按既有语义回落到
-  // 「最近」或「待命」，而不是打印 auto。后台请求整段跳过：卡片模型徽章只描述
-  // 用户流量（硬编码后台模型的 404 不该改写「最近模型」）。
+  // 跳过旧中继的占位符和后台探测，实际节点由 setDisplayModel 更新。
   if (!background && meta.model && meta.model !== AUTO_MODEL) {
     state.currentModel = meta.model;
     state.lastModel = meta.model;
@@ -2339,30 +2331,18 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
   // streams, the full-duration proxy for non-streaming successes (mirrors
   // the state.lastTtftMs rules below), null for failures/aborts.
   let journalTtftMs = null;
-  // Auto-route attribution: the member currently being attempted (set by the
-  // server's member loop) and the chain plan's resolver mapping a memberId to
-  // the serving node + bound model. When both are present, the usage journal
-  // and model-stability rows attribute to the NODE that actually served the
-  // request instead of the virtual "auto" model — "auto" is routing glue, not
-  // a statistical endpoint. Direct (non-chain) requests never set a resolver
-  // and keep their existing attribution.
+  // Resolve each attempt to its serving source and bound model for journal
+  // and stability attribution. Direct requests have no resolver.
   let currentMemberId = null;
   let attributeResolver = null;
-  // The model name shown on the panel (the active/last model badges on each
-  // endpoint card). It starts as the requested model ("auto" for chain
-  // requests) and is re-pointed at the serving node's bound model the moment
-  // the member loop announces a member — the badge must never display the
-  // virtual "auto". displayProvider/displayViaAuto ride along: the badge's
-  // channel segment and auto-tag provenance describe the SAME serving target
-  // as the model name (keyed by providerId×model, so a same-named model
-  // switching channels is not a no-op).
+  // The badge follows the actual model, channel and mapping together when
+  // a member starts. Background requests stay out of the display ledger.
   // background 请求从 null 起步：recordEnd 的反向记账以 displayModel 为准，
   // 起步即 null 让后台请求在结束侧对称空转（start 侧本就没记账）。
   let displayModel = !background && typeof meta.model === "string" && meta.model && meta.model !== AUTO_MODEL ? meta.model : null;
   let displayProvider = typeof meta.providerId === "string" && meta.providerId ? meta.providerId : null;
   let displayViaAuto = false;
-  // displayChainKey：与 displayModel/displayViaAuto 同源的链身份（端点 id / 虚拟
-  // 模型名）。直连请求恒 null；链服务请求随成员宣布一起更新。
+  // displayChainKey 记录当前服务的映射名称，直连请求为 null。
   let displayChainKey = null;
   const setDisplayModel = (model, providerId, viaAuto, chainKey) => {
     if (typeof model !== "string" || !model) return;
@@ -2437,9 +2417,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       // the panel badges show the real serving model during flight. The
       // resolver's presence IS the chain provenance — only chain plans install
       // one — so an announcement that resolves here books the composite target
-      // with viaAuto (服务归因语义：auto 角标跟徽章条目自身走，不读链位置快照).
-      // chainKey rides along so the panel can find the hop in the chain that
-      // actually served it (endpoint chain vs virtual model chain).
+      // with the mapping name for the panel badge.
       const attr = resolvedAttributeFor(currentMemberId);
       if (attr?.model) setDisplayModel(attr.model, attr.providerId, true, attr.chainKey);
     },
@@ -2498,7 +2476,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       state.activeRequests = Math.max(0, state.activeRequests - 1);
       if (state.activeRequests === 0) onTransition?.(0);
       // Decrement the key this request currently occupies — displayModel, not
-      // meta.model, because setCurrentMember may have re-pointed an "auto"
+      // meta.model, because setCurrentMember may have re-pointed a mapped
       // request at the serving node's bound model. The composite ledger
       // unbooks the same (channel, model, provenance) triple.
       if (displayModel !== null && state.activeModels.has(displayModel)) {
@@ -6688,7 +6666,7 @@ export function createAgentMetricsCollector(options = {}) {
       for (const s of claudeRawSessions) {
         const model = typeof s.model === "string" && s.model ? s.model : null;
         if (!model) {
-          // 无身份快照（自动路由节点待定 / 无流量）不抹掉「最近」：粘性字段由
+          // 无身份快照（映射节点待定 / 无流量）不抹掉「最近」：粘性字段由
           // reportSession 保留，渠道同理。
           if (typeof s.lastModel === "string" && s.lastModel) {
             last = s.lastModel;
@@ -6758,7 +6736,7 @@ export function createAgentMetricsCollector(options = {}) {
       },
       // Model fields ride the aggregate claude tracker bucket (resident
       // /v1/messages traffic, UA-sniffed agentId "claude") so the panel's
-      // auto-route chain indicator works on the claude card the same way it
+      // mapping indicator works on the claude card the same way it
       // does on the aggregate endpoint cards. That bucket only fills when a
       // client talks to the resident relay directly; per-launch session
       // traffic falls back to the derivation above.
@@ -6768,7 +6746,7 @@ export function createAgentMetricsCollector(options = {}) {
         ? Array.from(claudeState.activeModels.keys())
         : claudeSessionsDerived.activeModels,
       // 渠道 × 服务归因：与聚合端点同形的复合账本，端点卡胶囊的「渠道/模型」
-      // 双段与 auto 角标都靠它。常驻桶只在客户端直连常驻 relay 时才填。
+      // 双段与 映射角标都靠它。常驻桶只在客户端直连常驻 relay 时才填。
       currentProvider: claudeState.currentProvider ?? claudeSessionsDerived.currentProvider,
       lastProvider: claudeState.lastProvider ?? claudeSessionsDerived.lastProvider,
       currentViaAuto: claudeState.currentViaAuto || claudeSessionsDerived.currentViaAuto,
@@ -7130,9 +7108,7 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
     const attr = ctx.resolver(source);
     return attr && typeof attr === "object" ? attr : null;
   };
-  // 展示身份（模型 + 渠道 + 是否走链）：链成员已宣布 → 节点绑定的模型与渠道；
-  // 否则用请求自带的 meta，但虚拟模型 AUTO_MODEL 不算身份——它是路由胶水，不是
-  // 任何渠道上的真实模型，报上去只会被面板当成模型名显示出来。
+  // 节点确定后展示实际模型和渠道。忽略旧中继在节点待定时上报的 auto 占位符。
   //
   // 节点未定时返回 null，且绝不回落到上一次的身份：那会把上一个模型说成正在服
   // 务的模型。此时胶囊按既有语义回落到「最近」（粘性最近身份）或「待命」。
@@ -7154,7 +7130,7 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
   // 快照展示的是最新的在飞请求（Claude Code 会并发发侧查询）；没有在飞请求时
   // 沿用最近一次拿到过的身份，让「最近」胶囊与会话行都有真实渠道/模型。
   //
-  // 在飞但拿不到身份（自动路由节点待定）时返回 null，绝不回落到上一次的身份：
+  // 在飞但拿不到身份（映射节点待定）时返回 null，绝不回落到上一次的身份。
   // 那会把上一个模型说成正在服务的模型。
   let lastIdentity = null;
   const displayIdentity = () => {

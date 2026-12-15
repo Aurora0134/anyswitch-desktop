@@ -1,21 +1,20 @@
-// Chain routing primitives for the virtual model "auto".
+// Ordered fallback for named model mappings.
 // Pure functions plus one in-memory chain state table. No IO — the store is
 // passed in by the caller, same contract as pool-routing.mjs.
 //
-// A chain is an ordered list of { node, model } entries configured per
-// endpoint (store.routingChains[endpointId].chain). node is a flat id that
+// Each mapping stores ordered { node, model } pairs. node is a flat id that
 // resolves as a pool FIRST, then as a provider (mirroring resolvePool's tie
 // rule: a pool id may shadow one of its own member's ids, the pool wins);
 // model is the concrete upstream model the node is asked for when the chain
 // routes to it — this binding is what makes a pool node expandable: its
 // members are filtered to those whose catalog contains the bound model.
-// Requests against the virtual model AUTO_MODEL walk the chain in order:
+// Fallback mappings walk the nodes in order.
 //   - a channel node is a single upstream callable;
 //   - a pool node expands to the pool's member callables (filtered by the
 //     bound model) and runs the existing member-level pool routing
 //     internally — the node only counts as failed when the whole pool is
 //     exhausted, then the chain backs off to the next node;
-//   - a sticky per-endpoint entry remembers the node+model pair that answered
+//   - a sticky per-mapping entry remembers the node+model pair that answered
 //     last (node alone is not unique: one node may carry several bound
 //     models), so subsequent requests start there instead of re-hitting dead
 //     heads. The position only moves past a node that is FAILING — see
@@ -39,7 +38,7 @@ import { resolvePool, poolMembersWithModel } from "./pool-routing.mjs";
 // Statuses that mark a chain NODE as failed and back the chain off to the
 // next node: every upstream 4xx and 5xx. Chain nodes deliberately bind models
 // without checking the catalog (see the header note) and the client asked for
-// the virtual model "auto" — it cannot have "chosen the wrong model", so any
+// a mapping name. The client did not pick the concrete model, so any
 // upstream rejection is a property of THIS node (model renamed/removed
 // upstream, lost entitlement, contract drift — many of which surface as 400,
 // not 404), exactly what chain failover exists for. The client receives the
@@ -64,56 +63,8 @@ export const RETRY_UPSTREAM_MS = 300_000;
 // resets the moment it answers again.
 export const CHAIN_DEMOTE_AFTER_FAILURES = 2;
 
-// The virtual model id that triggers chain routing. It is deliberately absent
-// from every provider catalog — it never reaches an upstream; each chain node
-// carries its own concrete bound model instead.
+// Older telemetry may still report this retired placeholder.
 export const AUTO_MODEL = "auto";
-
-// The picker-visible id for AUTO_MODEL on the anthropic protocol path. Claude
-// Code's gateway model discovery keeps only catalog entries whose id matches
-// /(claude|anthropic)/i, so the bare "auto" id never reaches its /model
-// picker; every real wire id survives that filter only because it starts with
-// the "anthropic/" prefix. The alias carries the same prefix for the same
-// reason. It is deliberately NOT unpackable — a single segment after the
-// prefix can never be produced by a provider/model pair (provider ids contain
-// no '/'), so it can never collide with a real wire id. planChainMessages
-// accepts it and normalizes the body back to AUTO_MODEL before planning.
-export const AUTO_MODEL_ANTHROPIC_ID = "anthropic/auto";
-
-// 虚拟模型（虚拟模型卡）的查链入口：store.virtualModels 是顶层数组
-// [{ name, chain, enabled? }]（schema 同端点链节点校验），不绑定端点——
-// 任何端点请求这个名字都走同一条链。命中条件与端点链开关同口径：
-// enabled !== false 且链非空。model 接受裸名（openai 路径与 merge 注入的
-// 模型 id 即裸名）或 "anthropic/<name>"（claude 目录别名，与
-// AUTO_MODEL_ANTHROPIC_ID 同一造法：前缀段内无 '/'，永不与真 wire id 相撞，
-// 且必过 Claude Code 目录的 /(claude|anthropic)/i 过滤）。返回命中的元素
-// （形状与 resolveChain 的返回兼容：调用方只读 .chain），未命中返回 null。
-// 优先级由调用方保证：auto 分支先判（"auto" 在此被显式排除），名字以
-// "anthropic/" 开头时剥前缀后只接受无 '/' 的单段——带 '/' 的名字是真
-// wire id，交回 unpackWireId 既有路径。
-export function resolveVirtualModelEntry(store, model) {
-  if (typeof model !== "string" || model.length === 0) return null;
-  const bare = model.startsWith("anthropic/") ? model.slice("anthropic/".length) : model;
-  if (bare.length === 0 || bare.includes("/") || bare === AUTO_MODEL) return null;
-  const entry = (store?.virtualModels ?? []).find((vm) => vm?.name === bare);
-  if (!entry || !Array.isArray(entry.chain) || entry.chain.length === 0) return null;
-  if (entry.enabled === false) return null;
-  return entry;
-}
-
-// The chain entry for an endpoint, or null. The shape is fixed with the store
-// layer: store.routingChains is a top-level map
-// endpointId -> { chain: [{ node, model }, ...], enabled?: boolean }.
-// enabled is the per-endpoint 自动路由 switch: false keeps the chain config
-// but hides/short-circuits auto everywhere (this function is the single
-// choke point — /models exposure and every planChain* go through it).
-// Absent means enabled (存量链行为不变).
-export function resolveChain(store, endpointId) {
-  const entry = store?.routingChains?.[endpointId];
-  if (!entry || !Array.isArray(entry.chain)) return null;
-  if (entry.enabled === false) return null;
-  return entry;
-}
 
 // 链节点的唯一键：node+model 复合键。同一节点可绑定不同模型多次入链
 // （store-schema 按此键去重），所以链位置/退避状态都必须用复合键区分，
@@ -156,7 +107,7 @@ export function planChainAttempts(chain, current, now, retryUpstreamMs = RETRY_U
   return chain.slice(index);
 }
 
-// Chain-level runtime state: endpointId -> { nodeId, model, since } where
+// Fallback state: mapping name (endpointId on the wire) -> { nodeId, model, since } where
 // nodeId+model identify the chain entry that answered last (node alone is
 // not unique — one node may carry several bound models) and since is when
 // the CURRENT demotion latched (null/absent while the chain sits at home).
@@ -305,43 +256,12 @@ export function createChainState(options = {}) {
   };
 }
 
-// Build the panel-facing chain runtime payload from the store plus one or
-// more chainState snapshots. One relay process hosts several protocol
-// frontends (openai-handler / anthropic handler), each with
-// its OWN chainState closure, so the same endpoint can hold a backoff record
-// in more than one of them; the merge keeps the newest entry (max `since`)
-// per endpoint — the most recent backoff is the position the next request
-// will actually start from in the handler that fired last, and the older
-// records only matter to their own handler's next plan (which re-reads its
-// own table anyway).
-//
-// Snapshot elements: a plain array of position entries (legacy/tests) or
-// `{ positions, nodes }` where `nodes` is chainState.nodeStats() — the
-// per-startup node outcomes backing the lamp column. Node stats merge
-// across snapshots worst-case: any closure seeing the node latched-failing
-// makes it red; otherwise any recorded outcome makes it green; a node no
-// closure touched since process start stays gray.
-//
-// Payload shape per endpoint:
-//   current: { node, model } — where the chain currently sits. With no
-//     backoff record this is the chain HEAD (plans always start there), or
-//     null when the configured chain is empty.
-//   since: epochMs of the last backoff; null when nothing ever backed off
-//     (the front-end shows no countdown then: there is nothing to retry).
-//   retryIntervalMs: the upstream-retry window; the front-end derives the
-//     countdown as retryIntervalMs - (now - since).
-//   lamps: per configured chain entry, "green" (touched and not latched —
-//     可用), "red" (latched-failing — 不可用/退避), or "gray" (no data this
-//     process lifetime). Chain lamps have no yellow tier: a slow but
-//     answering node is 可用, not a third state. When every lamp is gray (fresh
-//     start, no traffic yet) the head is lit green: it is the next hop by
-//     definition, so the rail reads "第一个亮灯，后面暂时全灰".
-// Endpoints come from the union of configured routingChains and snapshot
-// state: state for a deleted chain still surfaces (it is stale but real,
-// and lazily dropped on the endpoint's next request).
+// Merge live fallback positions from both protocols and session reports.
+// The wire names "endpoints" and "endpointId" carry mapping names for
+// compatibility. Node status is green (available), red (demoted) or gray
+// (unobserved). Only configured bindings are eligible for the current hop.
 export function buildChainRuntime(store, snapshots, retryIntervalMs = RETRY_UPSTREAM_MS) {
-  const latest = new Map();
-  // Full per-endpoint position set across ALL protocol frontends, deduped by
+  // Full per-mapping position set across ALL protocol frontends, deduped by
   // node+model keeping the newest since. `current` alone collapses multi-
   // frontend state into one record (the newest backoff); `positions` surfaces
   // every remembered hop so consumers can see the whole picture.
@@ -364,8 +284,6 @@ export function buildChainRuntime(store, snapshots, retryIntervalMs = RETRY_UPST
     }
     for (const pos of Array.isArray(positions) ? positions : []) {
       if (!pos || typeof pos.endpointId !== "string") continue;
-      const existing = latest.get(pos.endpointId);
-      if (!existing || pos.since > existing.since) latest.set(pos.endpointId, pos);
       let perEndpoint = allPositions.get(pos.endpointId);
       if (!perEndpoint) {
         perEndpoint = new Map();
@@ -384,18 +302,17 @@ export function buildChainRuntime(store, snapshots, retryIntervalMs = RETRY_UPST
     return e.failures >= CHAIN_DEMOTE_AFTER_FAILURES ? "red" : "green";
   };
   const endpoints = {};
-  const configured = store?.routingChains ?? {};
-  for (const endpointId of new Set([...Object.keys(configured), ...latest.keys()])) {
-    // 启用开关关（enabled:false）的端点不进 runtime：链已停走，残留的退避
-    // 状态只是历史，监测页 Flow Rail 不应再显示该端点。
-    if (configured[endpointId]?.enabled === false) continue;
-    const chain = configured[endpointId]?.chain ?? [];
-    const state = latest.get(endpointId);
+  for (const mapping of store?.modelMappings ?? []) {
+    if (mapping.enabled === false || mapping.rule !== "fallback") continue;
+    const { name: endpointId, chain } = mapping;
     const lamps = chain.map((entry) => lampOf(entry?.node, entry?.model));
     if (lamps.length && lamps.every((l) => l === "gray")) {
       lamps[0] = "green"; // fresh start: the head is the next hop — light it
     }
-    const positionsPayload = Array.from(allPositions.get(endpointId)?.values() ?? []);
+    const positionsPayload = Array.from(allPositions.get(endpointId)?.values() ?? [])
+      .filter((pos) => chain.some(({ node, model }) => node === pos.nodeId && model === pos.model));
+    const state = positionsPayload.reduce((latest, pos) =>
+      !latest || pos.since > latest.since ? pos : latest, null);
     if (state) {
       endpoints[endpointId] = {
         current: { node: state.nodeId, model: state.model },
@@ -443,7 +360,7 @@ export function logChainDemote(logger, endpointId, hopIndex, nodes) {
   const wait = `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, "0")}`;
   const model = nodes?.[hopIndex]?.model ?? "?";
   const total = nodes?.length ?? "?";
-  logger?.warn?.(`自动路由退避：${endpointId} 改用第 ${hopIndex + 1}/${total} 跳（${model}），${wait} 后重试上游`);
+  logger?.warn?.(`顺序回退：${endpointId} 改用第 ${hopIndex + 1}/${total} 跳（${model}），${wait} 后重试上游`);
 }
 
 // Expand one chain entry ({ node, model }) into what the request handler

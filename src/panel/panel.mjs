@@ -3879,7 +3879,7 @@ export function createPanelRouter({
         }
       }
 
-      // 看板轻量端点：只下发 routingChains + 名字映射，不带全量 store payload。
+      // 看板轻量端点：只下发 modelMappings + 名字映射，不带全量 store payload。
       if (path === "/panel/api/store/board-state" && method === "GET") {
         try {
           return sendJson(res, 200, await svc.getBoardState());
@@ -4027,38 +4027,7 @@ export function createPanelRouter({
             const result = await svc.reorderProviders(body.order);
             return sendJson(res, 200, result);
           }
-          if (path === "/panel/api/store/route-chain/save") {
-            // Route layer checks shape only (endpointId string, chain array);
-            // per-element {node, model} validation lives in the service.
-            if (typeof body.endpointId !== "string" || !body.endpointId.trim()) {
-              return sendJson(res, 400, { ok: false, error: "endpointId must be a non-empty string" });
-            }
-            if (!Array.isArray(body.chain)) {
-              return sendJson(res, 400, { ok: false, error: "chain must be an array of { node, model } entries" });
-            }
-            const result = await svc.saveRouteChain(body.endpointId.trim(), body.chain);
-            return sendJson(res, 200, result);
-          }
-          if (path === "/panel/api/store/route-chain/enabled") {
-            // 自动路由 per-endpoint 启用开关：开关状态存 store.routingChains
-            // [endpointId].enabled，链路本身不动。
-            if (typeof body.endpointId !== "string" || !body.endpointId.trim()) {
-              return sendJson(res, 400, { ok: false, error: "endpointId must be a non-empty string" });
-            }
-            if (typeof body.enabled !== "boolean") {
-              return sendJson(res, 400, { ok: false, error: "enabled must be a boolean" });
-            }
-            const result = await svc.setRouteChainEnabled(body.endpointId.trim(), body.enabled);
-            return sendJson(res, 200, result);
-          }
-          if (path === "/panel/api/store/route-chain/delete") {
-            if (typeof body.endpointId !== "string" || !body.endpointId.trim()) {
-              return sendJson(res, 400, { ok: false, error: "endpointId must be a non-empty string" });
-            }
-            const result = await svc.deleteRouteChain(body.endpointId.trim());
-            return sendJson(res, 200, result);
-          }
-          if (path === "/panel/api/store/virtual-model/save") {
+          if (path === "/panel/api/store/model-mapping/save") {
             // Route layer checks shape only (name string, chain array, optional
             // previousName string); per-element {node, model} validation and
             // the rename rules live in the service.
@@ -4072,28 +4041,33 @@ export function createPanelRouter({
               && (typeof body.previousName !== "string" || !body.previousName.trim())) {
               return sendJson(res, 400, { ok: false, error: "previousName must be a non-empty string when present" });
             }
-            const result = await svc.saveVirtualModel(
+            if (body.rule !== "fallback" && body.rule !== "balance") {
+              return sendJson(res, 400, { ok: false, error: "无效的映射规则" });
+            }
+            const result = await svc.saveModelMapping(
               body.name.trim(),
               body.chain,
               body.previousName === undefined ? undefined : body.previousName.trim(),
+              body.rule,
+              body.expectedHash,
             );
             return sendJson(res, 200, result);
           }
-          if (path === "/panel/api/store/virtual-model/enabled") {
+          if (path === "/panel/api/store/model-mapping/enabled") {
             if (typeof body.name !== "string" || !body.name.trim()) {
               return sendJson(res, 400, { ok: false, error: "name must be a non-empty string" });
             }
             if (typeof body.enabled !== "boolean") {
               return sendJson(res, 400, { ok: false, error: "enabled must be a boolean" });
             }
-            const result = await svc.setVirtualModelEnabled(body.name.trim(), body.enabled);
+            const result = await svc.setModelMappingEnabled(body.name.trim(), body.enabled);
             return sendJson(res, 200, result);
           }
-          if (path === "/panel/api/store/virtual-model/delete") {
+          if (path === "/panel/api/store/model-mapping/delete") {
             if (typeof body.name !== "string" || !body.name.trim()) {
               return sendJson(res, 400, { ok: false, error: "name must be a non-empty string" });
             }
-            const result = await svc.deleteVirtualModel(body.name.trim());
+            const result = await svc.deleteModelMapping(body.name.trim());
             return sendJson(res, 200, result);
           }
           if (path === "/panel/api/store/delete") {

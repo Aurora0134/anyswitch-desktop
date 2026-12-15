@@ -2,9 +2,9 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, AUTO_CHANNEL_KEY, ANYSWITCH_CHANNEL_NAME, isAggregatePlaceholder, withAggregateChannel } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { resolveEndpointEfforts } from "../catalog/effort-catalog.mjs";
 // Single shared implementation (pool-providers.mjs) — the merge modules must
@@ -60,9 +60,7 @@ export function kimiProviderId(providerId, provider) {
 // A real channel named "auto" takes the same "_auto/<model>" namespace by the
 // ordinary rule, so once a collision moves the placeholder off the "auto" map
 // key its aliases must follow that key instead: a real model whose id also
-// sits on the placeholder (the trigger word "auto", a shared virtual model
-// name) would otherwise produce two identical [models.*] tables and kimi
-// rejects the whole file.
+// sits on the placeholder would produce duplicate TOML tables.
 export function kimiModelAlias(providerId, modelId, provider) {
   const namespace = isAggregatePlaceholder(provider) && providerId === AUTO_CHANNEL_KEY ? AUTO_CHANNEL_KEY : providerId;
   return `${prefixedProviderId(namespace)}/${modelId}`;
@@ -74,7 +72,7 @@ export function buildKimiManagedToml(managedProviders, port, token, effort = nul
 
   for (const [providerId, provider] of Object.entries(managedProviders)) {
     const pid = kimiProviderId(providerId, provider);
-    // Pseudo-channels (auto routing) name a different relay URL segment than
+    // Mapping providers name a different relay URL segment than
     // their own id; real channels never set baseUrlSegment.
     const segment = provider.baseUrlSegment ?? providerId;
     const baseUrl = `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1`;
@@ -198,11 +196,6 @@ export function stripManagedBlock(text) {
 
 export function mergeKimiConfigToml(existingText, managedProviders, port, token, autoChannel = null, effort = null) {
   const preserved = stripPrefixedTables(stripManagedBlock(existingText ?? ""));
-  // The managed block is regenerated wholesale on every merge, so appending
-  // the virtual auto-routing channel here is also its whole cleanup story:
-  // once the endpoint's chain is deleted, autoChannel derives as null and the
-  // next sync's block simply no longer contains the Anyswitch pseudo-channel
-  // provider (nor its `_auto/...` model aliases).
   const providers = withAggregateChannel(managedProviders, autoChannel);
   const { text: managedText, managed } = buildKimiManagedToml(providers, port, token, effort);
   let merged = preserved ? `${preserved.replace(/\s+$/, "")}\n\n${managedText}` : managedText;

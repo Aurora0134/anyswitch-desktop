@@ -36,7 +36,7 @@ import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { modalitiesFromStoreModel } from "../catalog/modalities-fallback.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, deriveAnyswitchChannel, withAggregateChannel } from "./merge-common.mjs";
 // Re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { extractManagedProviders } from "../channels/pool-providers.mjs";
 import { buildAgentPrefixedSegment } from "../relay/openai-path.mjs";
@@ -205,7 +205,7 @@ function buildModelEntry(modelId, model, catalog = null, provider = null, channe
 }
 
 // Build one custom-endpoint connection for a single Anyswitch provider.
-// Pseudo-channels (auto routing) name a different relay URL segment than their
+// Mapping providers name a different relay URL segment than their
 // own id; real channels never set baseUrlSegment.
 function buildConnection(providerId, provider, port, token, catalog = null) {
   const segment = provider?.baseUrlSegment ?? providerId;
@@ -252,10 +252,7 @@ export function buildQoderProviders(managedProviders, port, token, catalog = nul
 // preserved untouched, including user-created `providers` entries.
 export function mergeQoderSettings(existing, managedProviders, port, token, autoChannel = null, catalog = null) {
   const settings = typeof existing === "object" && existing !== null ? { ...existing } : {};
-  // Append the virtual auto-routing channel outside the entry-builder system:
-  // it flows through the same cleanup/inject loops as any real channel, so
-  // deleting the endpoint's chain makes the next sync drop it via the ordinary
-  // namespace cleanup.
+  // The shared provider follows the same cleanup path as every managed channel.
   const providers = withAggregateChannel(managedProviders, autoChannel);
 
   const managedMap = buildQoderProviders(providers, port, token, catalog);
@@ -335,7 +332,7 @@ export function writeQoderSettings(filePath, data) {
 // sidecar 照旧自写、离开集合的 id 在该路径照常被清）。
 function writeQoderConfigFile(store, port, token, sidecarRoot, settingsPath, catalog, effortsEnabled, preSyncManaged = null) {
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, "qoder");
+  const autoChannel = deriveAnyswitchChannel(store);
   const previousManaged = preSyncManaged ?? readSidecar(sidecarRoot).providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };

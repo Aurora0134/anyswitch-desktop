@@ -42,22 +42,11 @@ import { defaultEffortInjector, looksLikeEffortRejection, readResponseText } fro
 import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/text-models.mjs";
 import { requestHasImages, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
-import { validateStore } from "../store/store-schema.mjs";
+import { validateStore, migrateModelMappings } from "../store/store-schema.mjs";
 import { resolvePool, poolMembersWithModel, createStickyTable } from "../channels/pool-routing.mjs";
 import { createLoadBalancer } from "../channels/pool-load-routing.mjs";
-import {
-  AUTO_MODEL,
-  AUTO_MODEL_ANTHROPIC_ID,
-  resolveChain,
-  resolveVirtualModelEntry,
-  expandChainNode,
-  createChainState,
-  noteChainSuccess,
-  noteChainFailure,
-  logChainDemote,
-  chainNodeKey,
-  uniqueMemberId,
-} from "../channels/chain-routing.mjs";
+import { createChainState, logChainDemote } from "../channels/chain-routing.mjs";
+import { activeMappings, resolveModelMapping, mappingProviders, planMapping } from "../channels/model-routing.mjs";
 
 // Anthropic-shaped error body. Never carries a key, ciphertext, token or raw
 // upstream response body (secret boundary).
@@ -152,6 +141,7 @@ export function createHandler(deps) {
   // 智能分流（poolLoadBalancing）：开启后号池改用加权最小负载分流，关闭时
   // 沿用上面的粘性表。与 stickyTable 同一闭包生命周期（进程内存，重启清零）。
   const loadBalancer = createLoadBalancer();
+  const mappingBalancer = deps.mappingBalancer ?? createLoadBalancer();
 
   // 号池路由门面：按当前开关在粘性表与负载均衡器之间二选一，规划时一次性定模式。
   // 关闭时返回值与旧粘性路径逐字节一致：noteSuccess 忽略多余的 ttft 参数，
@@ -175,9 +165,7 @@ export function createHandler(deps) {
     };
   }
 
-  // Chain routing (自动路由): endpointId -> last successful chain node. Same
-  // process-memory lifetime as the sticky table. 降级锁定时经 logger 落一条
-  // 退避日志（常驻模式下经日志桥流进面板「实时输出」）。
+  // Fallback position is shared by requests for the same mapping name.
   const chainState = createChainState({
     onDemote: (ep, idx, nodes) => logChainDemote(logger, ep, idx, nodes),
   });
@@ -243,7 +231,7 @@ export function createHandler(deps) {
         body: errorBody("api_error", "the Anyswitch global store failed schema validation"),
       };
     }
-    return { ok: true, store: loaded.store };
+    return { ok: true, store: migrateModelMappings(loaded.store) };
   }
 
   // The catalog gate. `providerIds` are the channels THIS request may reach,
@@ -267,46 +255,15 @@ export function createHandler(deps) {
     };
   }
 
-  // agentId is optional: callers that can identify the requesting endpoint
-  // (per-launch relay: the launched agent; resident relay: UA detection) pass
-  // it so the catalog can offer the endpoint's route chain as the AUTO_MODEL
-  // virtual model. Unidentifiable callers get the plain wire catalog.
-  // The full model catalog one /v1/models response is built from: the wire
-  // catalog (with context windows), the requesting endpoint's "auto" virtual
-  // model, and every enabled virtual model. Shared by handleModels and the
-  // inbound alias resolution so both sides derive the SAME alias table.
-  // Throws on a wire ID collision — callers turn that into a 500.
+  // Discovery and incoming aliases must use the same list of active mappings.
   function modelCatalogEntries(loaded, agentId) {
     const entries = buildWireCatalog(loaded.store);
-
-    // 自动路由: an endpoint with a configured chain can ask for the virtual
-    // model "auto". It is deliberately not a wire id (no provider carries it)
-    // and is appended after collision checking, so it can never trip that check.
-    // The catalog advertises it under AUTO_MODEL_ANTHROPIC_ID: Claude Code's
-    // gateway discovery drops entries whose id fails /(claude|anthropic)/i,
-    // which the bare "auto" id always does (see chain-routing.mjs). 分组标签
-    // 统一 "Anyswitch"——auto 与虚拟模型同在 Anyswitch provider 列表下。
-    if (agentId !== undefined && (resolveChain(loaded.store, agentId)?.chain?.length ?? 0) > 0) {
+    for (const mapping of activeMappings(loaded.store)) {
       entries.push({
-        wireId: AUTO_MODEL_ANTHROPIC_ID,
-        providerId: agentId,
-        modelId: AUTO_MODEL,
-        displayName: "[Anyswitch] auto",
-      });
-    }
-    // 虚拟模型：不绑定端点，任何调用方（含 agentId 未知者）的目录都照列。
-    // 目录 id 沿 auto 的同一造法 "anthropic/<名字>"——前缀段内无 '/' 永不与真
-    // wire id 相撞、必过 Claude Code 的 /(claude|anthropic)/i 过滤，且
-    // planChainMessages 在 unpackWireId 之前拦截它。
-    for (const vm of Array.isArray(loaded.store.virtualModels) ? loaded.store.virtualModels : []) {
-      // 准入走 resolveVirtualModelEntry 单一收口：目录里列出的必须是请求路径真
-      // 认得的虚拟模型，判定收紧只改查链入口那一处，不再内联复制。
-      if (!resolveVirtualModelEntry(loaded.store, vm?.name)) continue;
-      entries.push({
-        wireId: `anthropic/${vm.name}`,
+        wireId: `anthropic/${mapping.name}`,
         providerId: agentId ?? "anyswitch",
-        modelId: vm.name,
-        displayName: `[Anyswitch] ${vm.name}`,
+        modelId: mapping.name,
+        displayName: `[Anyswitch] ${mapping.name}`,
       });
     }
     return entries;
@@ -636,10 +593,7 @@ export function createHandler(deps) {
   // request is opened on the tracker: it rewrites `body.model` from a Claude
   // tier entry name to the operator's configured Anyswitch model, so pool
   // fan-out, chain routing, the journal row, model stability and the model the
-  // response echoes all carry the DESTINATION and never the entry name. That is
-  // also why the rewrite is in place rather than returned: the same reason
-  // AUTO_MODEL normalizes itself here (see planChainMessages) — attribution
-  // reads `body.model` downstream.
+  // response echoes all carry the destination. Attribution reads body.model downstream.
   //
   // Only Claude's bare tier-entry names can be rewritten. A qualified ID
   // already names its destination. Unmapped tier entries keep the 400 with
@@ -662,19 +616,10 @@ export function createHandler(deps) {
       // A destination that is not itself a resolvable model name is a broken
       // row, not a channel outage: refuse here so the 400 can name the row
       // instead of 404ing on a half-rewritten request.
-      //
-      // Two destination kinds count as resolvable. A real wire id names a
-      // channel or pool model and is served by the strict path — it always
-      // wins. A virtual model is Anyswitch's own named route chain: its
-      // catalog id is the single-segment "anthropic/<name>" (the same shape
-      // auto uses, so it can never collide with a real wire id), and it is
-      // served by the chain plan, which normalises that alias back to the bare
-      // name and walks the chain. resolveVirtualModelEntry admits only an
-      // entry that is in the store, enabled and carries a non-empty chain — a
-      // deleted or disabled virtual model stays a broken row, refused here
-      // rather than silently routed somewhere else.
+      // Tier entries may target a channel or pool wire ID, or an active
+      // mapping published as anthropic/<name>. Reject stale references.
       targetResolves: (target) => unpackWireId(target, loaded.store).ok
-        || resolveVirtualModelEntry(loaded.store, target) !== null,
+        || resolveModelMapping(loaded.store, target) !== null,
     });
     if (!takeover.ok) return null;
 
@@ -751,25 +696,7 @@ export function createHandler(deps) {
     };
   }
 
-  // Chain routing pre-flight (自动路由). Same return contract as
-  // planPoolMessages:
-  //   null              — body.model is not the virtual model AUTO_MODEL (nor
-  //                       its anthropic catalog alias AUTO_MODEL_ANTHROPIC_ID),
-  //                       or the endpoint has no configured chain; the caller
-  //                       falls through to the pool/classic paths untouched
-  //   { ok: false, ...} — terminal pre-flight error (auth, body, generation
-  //                       gate, or no chain node can serve)
-  //   { ok: true, endpointId, members, noteSuccess }
-  //                     — flat, chainState.plan-ordered callable list: a
-  //                       channel node contributes ONE callable, a pool node
-  //                       contributes its sticky-ordered member callables
-  //
-  // AUTO_MODEL is a virtual model, so it is intercepted before unpackWireId.
-  // memberId is `nodeId` for a channel node and `nodeId/poolMemberId`
-  // for a pool member (provider ids never contain '/'). Each member also
-  // carries the tracker key fields: providerId (channel id, or pool id for
-  // pool members — the pool member itself rides memberId) and model (the
-  // node's bound model, which is what the upstream is actually asked for).
+  // Resolve named mappings before normal wire ID or direct pool handling.
   async function planChainMessages(headers, body, agentId, sessionKey = null) {
     const auth = authorize(headers);
     if (!auth.ok) return { ok: false, status: auth.status, body: auth.body };
@@ -778,169 +705,22 @@ export function createHandler(deps) {
       return { ok: false, status: 400, body: errorBody("invalid_request_error", "request body must be a JSON object") };
     }
 
-    // Route selection (auto vs 虚拟模型): auto rides the requesting endpoint's
-    // chain (identifiable callers only); a virtual model name rides its own
-    // endpoint-agnostic chain. The chain state table keys off the route key —
-    // endpoint id for auto, the model name for a virtual model (save-time
-    // schema forbids endpoint ids as vm names, so the two key spaces never
-    // overlap). Both shapes expose .chain, so the expansion below is shared.
-
-    // Normalize the picker-facing alias back to the canonical virtual model:
-    // both call sites (per-launch relay, resident relay) read body.model for
-    // tracker attribution only AFTER this planner runs, so stats/journals keep
-    // the "auto" key no matter which id the client sent.
-    if (body.model === AUTO_MODEL_ANTHROPIC_ID) body.model = AUTO_MODEL;
-
     const loaded = loadValidStore();
     if (!loaded.ok) return null;
-
-    let chain = null;
-    let routeKey = null;
-    if (body.model === AUTO_MODEL) {
-      chain = resolveChain(loaded.store, agentId);
-      routeKey = agentId;
-    } else {
-      chain = resolveVirtualModelEntry(loaded.store, body.model);
-      routeKey = chain?.name ?? null;
-    }
-    if (!chain || chain.chain.length === 0) return null;
-
-    // 虚拟模型的目录别名 "anthropic/<名字>" 归一为裸名：与 auto 的别名归一同一
-    // 理由——下游归属读取 body.model，journal/统计保持裸名键。
-    if (body.model !== AUTO_MODEL && body.model.startsWith("anthropic/")) {
-      const bare = body.model.slice("anthropic/".length);
-      if (bare && !bare.includes("/") && resolveVirtualModelEntry(loaded.store, bare)) {
-        body.model = bare;
-      }
-    }
-
-    // Reachable channels, derived from the CONFIGURED chain without touching
-    // chainState: plan() re-anchors the backoff probe window, and a request
-    // refused here must not spend that probe. A node that no longer resolves
-    // contributes nothing — the existing 404 path owns it.
-    const reachable = [];
-    for (const entry of chain.chain) {
-      const expanded = expandChainNode(loaded.store, entry);
-      if (!expanded) continue;
-      if (expanded.kind === "channel") reachable.push(expanded.providerId);
-      else reachable.push(...expanded.memberIds);
-    }
-    const stale = staleCatalogResult(loaded.store, reachable);
+    const mapping = resolveModelMapping(loaded.store, body.model);
+    if (!mapping) return null;
+    body.model = mapping.name;
+    const stale = staleCatalogResult(loaded.store, mappingProviders(loaded.store, mapping));
     if (stale !== null) return { ok: false, ...stale };
-
-    // plan already applies "current node first + retry from the head every
-    // RETRY_UPSTREAM_MS"; expand the entries in exactly the returned order.
-    const planned = chainState.plan(loaded.store, routeKey, chain.chain, Date.now());
-
-    const members = [];
-    const byMemberId = new Map();
-    // 本请求已计失败的节点（node+model 复合键）：noteFailure 的去重集。
-    const failedNodes = new Set();
-    // 链里任一池节点走了智能分流，整条链就暴露在途计数钩子。
-    let poolLbActive = false;
-    for (const entry of planned) {
-      const expanded = expandChainNode(loaded.store, entry);
-      if (!expanded) continue;
-
-      if (expanded.kind === "channel") {
-        const provider = loaded.store.providers[expanded.providerId];
-        const memberId = uniqueMemberId(byMemberId, expanded.providerId, expanded.model);
-        byMemberId.set(memberId, { nodeId: expanded.providerId, model: expanded.model });
-        members.push({
-          memberId,
-          nodeId: expanded.providerId,
-          providerId: expanded.providerId,
-          model: expanded.model,
-          memberNoun: "chain node",
-          call: (options = {}) => attemptMessages(expanded.providerId, provider, body, expanded.model, options),
-        });
-        continue;
-      }
-
-      // Pool node: the pool's own sticky member routing runs inside the node;
-      // the node only counts as failed when every member is exhausted.
-      const candidates = expanded.memberIds.map((poolMemberId) => ({
-        memberId: poolMemberId,
-        provider: loaded.store.providers[poolMemberId],
-      }));
-      const routing = poolRouting(expanded.poolId, expanded.model, candidates, sessionKey);
-      poolLbActive = poolLbActive || routing.useLb;
-      for (const { memberId: poolMemberId, provider } of routing.ordered) {
-        const memberId = uniqueMemberId(byMemberId, `${expanded.poolId}/${poolMemberId}`, expanded.model);
-        byMemberId.set(memberId, {
-          nodeId: expanded.poolId,
-          poolId: expanded.poolId,
-          poolMemberId,
-          model: expanded.model,
-          routing,
-        });
-        members.push({
-          memberId,
-          nodeId: expanded.poolId,
-          providerId: expanded.poolId,
-          model: expanded.model,
-          memberNoun: "pool member",
-          call: (options = {}) => attemptMessages(poolMemberId, provider, body, expanded.model, options),
-        });
-      }
+    const plan = planMapping({
+      store: loaded.store, mapping, sessionKey, chainState, balancer: mappingBalancer, poolRouting,
+      attempt: (id, provider, model, options) => attemptMessages(id, provider, body, model, options),
+    });
+    if (!plan.members.length) {
+      return { ok: false, status: 404, body: errorBody("not_found_error",
+        'no node in the route chain for "' + mapping.name + '" can serve the request') };
     }
-
-    if (members.length === 0) {
-      // auto 的报错点名端点；虚拟模型点名模型名（链不绑定端点，名字才是路由键）。
-      const subject = body.model === AUTO_MODEL ? agentId : body.model;
-      return {
-        ok: false,
-        status: 404,
-        body: errorBody("not_found_error", `no node in the route chain for "${subject}" can serve the request`),
-      };
-    }
-
-    return {
-      ok: true,
-      endpointId: agentId,
-      members,
-      // Node-level stats attribution for the tracker: memberId -> the chain
-      // node that serves it + the node's bound model. Unknown memberIds
-      // resolve to null and the tracker keeps its existing attribution.
-      // chainKey names the chain that produced this member (endpoint id for an
-      // endpoint chain, virtual model name for a virtual chain): the panel needs
-      // it to locate the hop in the right chain, since the same (channel, model)
-      // can appear in several chains.
-      attributeOf: (memberId) => {
-        const record = byMemberId.get(memberId);
-        return record ? { providerId: record.nodeId, model: record.model, chainKey: routeKey } : null;
-      },
-      // A member answered: stick the chain to its node, and when the member
-      // is a pool member also feed the pool's own sticky table.
-      noteSuccess: (memberId, ttftMs) => {
-        const record = byMemberId.get(memberId);
-        if (record === undefined) return;
-        noteChainSuccess(chainState, routeKey, record.nodeId, record.model, Date.now());
-        if (record.poolId !== undefined) {
-          record.routing.noteSuccess(record.poolMemberId, ttftMs);
-        }
-      },
-      // 一次请求级节点失败（该节点本次请求彻底失败时由 server 侧回调，
-      // 链尾末位同样计入）；per-request 去重让号池整池耗尽只计一次（请求数口径）。
-      noteFailure: (memberId) => {
-        const record = byMemberId.get(memberId);
-        if (record === undefined) return;
-        // 池成员还要进池内路由的成员级计数（失败才降级，与链同一规则）；
-        // 成员一次请求至多 failover 一次，不需要 per-request 去重。
-        if (record.poolId !== undefined) {
-          record.routing.noteFailure(record.poolMemberId);
-        }
-        const key = chainNodeKey(record.nodeId, record.model);
-        if (failedNodes.has(key)) return;
-        failedNodes.add(key);
-        noteChainFailure(chainState, routeKey, record.nodeId, record.model);
-      },
-      // 智能分流开启时（链含池节点）暴露在途计数钩子；纯渠道链或关闭时为
-      // undefined，server 侧 ?. 空操作。链成员的 memberId 是扁平 id
-      // （pool/member），在途计数须翻回池成员 id 才能与 order 的负载键对齐。
-      beginMember: poolLbActive ? (memberId) => loadBalancer.begin(byMemberId.get(memberId)?.poolMemberId ?? memberId) : undefined,
-      endMember: poolLbActive ? (memberId) => loadBalancer.end(byMemberId.get(memberId)?.poolMemberId ?? memberId) : undefined,
-    };
+    return { ok: true, endpointId: agentId, ...plan };
   }
 
   return {

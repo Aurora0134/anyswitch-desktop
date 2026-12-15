@@ -26,7 +26,7 @@ function selection(agent, text, previous) {
   const { key, section, managed } = fields[agent];
   const item = field(lines, key, section);
   const value = item?.raw.match(/^(["'])([^'"]+)\1\s*(?:#.*)?$/)?.[2];
-  // Bare Codex aliases (auto and virtual models) are managed only while our
+  // Bare Codex mapping aliases are managed only while our
   // provider/catalog is active. Never infer ownership from a bare name alone.
   const codexManaged = agent === "codex" && (
     /^["']anyswitch-/.test(field(lines, "model_provider")?.raw ?? "") ||

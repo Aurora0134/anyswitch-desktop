@@ -2,9 +2,9 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { contentHash, casWriteFile, atomicWriteFile, withFileLock, LockTimeoutError } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, ANYSWITCH_CHANNEL_NAME, isAggregatePlaceholder, isAggregatePlaceholderKey, withAggregateChannel } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 // Single shared implementation (pool-providers.mjs) — the merge modules must
 // never carry their own catalog semantics again.
 export { extractManagedProviders } from "../channels/pool-providers.mjs";
@@ -64,7 +64,7 @@ export function piManagedKeys(providerId) {
 
 export function buildPiProviderEntry(providerId, provider, port, catalog = null, token = null) {
   const prefixedId = piProviderId(providerId, provider);
-  // Pseudo-channels (auto routing) name a different relay URL segment than
+  // Mapping providers name a different relay URL segment than
   // their own id; real channels never set baseUrlSegment.
   const segment = provider.baseUrlSegment ?? providerId;
   const baseUrl = `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1`;
@@ -147,10 +147,7 @@ export function reconcilePiSelection(modelsPath, providers, remaining, previous)
 export function mergeModelsJson(existing, managedProviders, port, previousManaged = [], autoChannel = null, catalog = null, token = null) {
   const merged = { ...existing, providers: { ...(existing.providers ?? {}) } };
   const currentManaged = [];
-  // Append the virtual auto-routing channel outside the entry-builder system:
-  // it flows through the same cleanup/inject loops as any real channel, so
-  // deleting the endpoint's chain makes the next sync drop the Anyswitch
-  // pseudo-channel via the ordinary previousManaged path.
+  // The shared provider follows the same cleanup path as every managed channel.
   const providers = withAggregateChannel(managedProviders, autoChannel);
   // A map ID can change from a real channel to the aggregate (or back).
   // Compare disk keys so the old entry is still retired when that happens.

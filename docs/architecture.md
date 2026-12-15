@@ -5,7 +5,7 @@
 Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 OpenAI 兼容上游（以及经由协议转换的 Anthropic 客户端）统一收口到本地 relay 进行凭据隔离、渠道路由、终端托管与面板监控。核心目标：
 
 - **凭据不出本机**：上游 API Key 用 Windows DPAPI（CurrentUser 作用域，单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`）按提供方封存，relay 仅在请求时即时解密，**从不落盘明文**。解密结果是否在本进程内保留由设置项「缓存上游密钥」决定（`credentialCacheEnabled`，默认开）：关闭时用后即焚、每个请求重新解密；开启时按**凭据密文哈希**复用已解出的值，密文一变（轮换密钥／改 `credentialFile`／换 store）立即失效，开关关掉的当下即清空内存中的明文。
-- **store 即唯一真相源**：一份 `store.json` 描述全部 provider、模型目录、路由链与号池元数据，relay 路由纯靠它，管理面（panel）写、relay 与各端点配置写手读。
+- **store 即唯一真相源**：一份 `store.json` 描述全部 provider、模型目录、模型映射与号池元数据，relay 路由纯靠它，管理面（panel）写、relay 与各端点配置写手读。
 - **无感多地址退避 + 协议透传**：主地址失败自动按序重试备用地址（180s 生成预算、5xx 透传）；Anthropic 客户端经 relay 无缝对接 OpenAI 兼容上游。
 - **桌面独立运行与受控生命周期**：由 Electron 主壳（`desktop/main.cjs` / `desktop/runtime.cjs`）托管 `panel`（`47920`）、`relay`（`47921`）与 `terminal`（`47923`）三个环回服务进程，面板与托盘菜单分离管理各进程生命周期；支持免管理员权限开机自启（登录任务 **Anyswitch Desktop Panel**）。
 
@@ -82,7 +82,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 ### store / 真相源层
 - `src/store/store-core.mjs` — store 管理的纯函数：渠道注册、模型发现结果的分类与合并、刷新语义、错误面判定，全部无 IO；面板写侧与诊断共用这一份判定，避免两处各自解释 store 形状。
-- `src/store/store-service.mjs` — 面板写侧的 store 服务：把 `store-core` 的纯函数接到 `store-io`/DPAPI/catalog 上，承载注册、刷新、删除事务（先落删除日志、再动 store、最后动密文，任一步失败可判定该继续还是保留凭据）与路由链/号池写入。
+- `src/store/store-service.mjs` — 面板写侧的 store 服务：把 `store-core` 的纯函数接到 `store-io`/DPAPI/catalog 上，承载注册、刷新、删除事务（先落删除日志、再动 store、最后动密文，任一步失败可判定该继续还是保留凭据）与模型映射和号池写入。
 - `src/store/store-io.mjs` — 存储 IO 层：加载校验 `store.json`（返回内容哈希供 CAS），在固定 `credentials` 根下解析 `credentialFile`、读取密文；`writeStore` 支持 CAS 乐观并发。
 - `src/store/store-schema.mjs` — store 纯函数校验器：强制“store 不含秘密”不变量，校验 providers/models/`credentialFile` 引用/`fallbackURLs`/`contextWindow`/`maxOutputTokens`/`reasoningVariants`。
 - `src/store/credential-ref.mjs` — `credentialFile` 引用纯函数校验器：拒绝绝对路径/盘符/UNC/父级穿越/分隔符/Windows 保留设备名，确保引用无法逃出 credentials 目录。
@@ -158,7 +158,20 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 ### 路由决策层
 - `src/channels/pool-providers.mjs` — 可见渠道派生的唯一源头（`deriveVisibleChannels`）：算出端点应当看到哪些渠道与模型（号池吸收其成员、按池展示），运行时 wire 目录与各客户端配置合并模块都从这里取数，避免多处各自实现导致口径漂移。
 - `src/channels/pool-routing.mjs` — 号池路由原语（纯函数＋一张进程内存粘性表）：号池把 2–5 个 provider 收在自己的 id 下，请求命中池 id 时按粘性成员分发，成员失败则退避到下一档。无 IO，store 由调用方传入。
-- `src/channels/chain-routing.mjs` — 自动路由链与虚拟模型路由原语：多跳渠道/号池顺序退避与链粘性状态管理。
+- `src/channels/model-routing.mjs` 统一解析映射名称，并把选中的节点展开为可调用的渠道与模型。
+- `src/channels/chain-routing.mjs` 管理顺序回退的位置与重试时间。
+- `src/channels/pool-load-routing.mjs` 为映射和号池提供分流算法。两层分别记录负载、质量和会话归属。
+
+#### 模型路由映射
+
+在「设置 → 模型路由映射」新建映射，在右侧渠道或号池行选择模型并点击添加。一个名称可绑定 1 到 8 个节点，同一来源可以绑定不同模型。启用后，各客户端都能在 Anyswitch 下选择这个名称。OpenAI 请求使用映射名，Anthropic 目录以 `anthropic/<名称>` 发布。改名后需在客户端重新选择。
+
+- **顺序回退**　拖动左侧节点指定优先级。请求失败时依次尝试后续节点。前面的节点连续失败两次且后续节点成功后，中继记住可用位置，五分钟后从头重试。
+- **负载分流**　每次请求按在途数量和最近五分钟的响应质量选择节点。质量取成功且首个令牌在 15 秒内返回的比例，未满五次采样时采用中性权重。能识别会话时优先复用健康节点，连续失败两次的节点排到最后。切换规则保留编辑顺序，运行时分流不修改配置。
+
+号池在映射中只占一个节点。选中它后，再按号池自身的策略选择支持该模型的账号。看板显示实际渠道或号池及模型，悬停「映射」标记可查看映射名和规则，顺序回退还会标明位置。
+
+`store.json` 的 `modelMappings` 按名称保存 `rule`（`fallback` 或 `balance`）、`enabled` 和有序 `chain`。读取旧配置或导入旧包时，虚拟模型保留原名、启停状态和顺序，采用顺序回退。原自动路由按端点转为默认停用的 `auto-<端点>`，重名时追加 `-2` 等序号。原 `auto` 模型入口已撤下，需手动启用目标映射并在客户端选择新名称。旧文件在下次保存时才写入新结构。
 
 ### 会话与终端管理层
 - `src/agents/session-scan.mjs` / `src/agents/session-scan-worker.mjs` — 各端点本地会话历史只读扫描。

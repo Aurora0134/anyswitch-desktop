@@ -29,9 +29,9 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, withAggregateChannel } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 import { resolveEndpointEfforts, effortWireValue } from "../catalog/effort-catalog.mjs";
 import { getTokenPath } from "./pi-relay-token.mjs";
 
@@ -60,7 +60,7 @@ export function relayTokenFileRef(root) {
 }
 
 export function buildOpencodeProviderEntry(providerId, provider, port, tokenFileRef, catalog = null) {
-  // Pseudo-channels (auto routing) name a different relay URL segment than
+  // Mapping providers name a different relay URL segment than
   // their own id; real channels never set baseUrlSegment.
   const segment = provider.baseUrlSegment ?? providerId;
   const baseURL = `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1`;
@@ -110,9 +110,7 @@ export function buildOpencodeProviderEntry(providerId, provider, port, tokenFile
 export function mergeOpencodeConfig(existing, managedProviders, port, tokenFileRef, previousManaged = [], autoChannel = null, catalog = null) {
   const merged = { ...existing, provider: { ...(existing.provider ?? {}) } };
   const currentManaged = [];
-  // The virtual auto-routing channel flows through the same cleanup/inject
-  // loops as any real channel: deleting the endpoint's chain (or disabling
-  // it) makes the next sync drop "auto" via the ordinary previousManaged path.
+  // The shared provider follows the same cleanup path as every managed channel.
   const providers = withAggregateChannel(managedProviders, autoChannel);
 
   for (const prevId of previousManaged) {

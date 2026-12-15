@@ -285,15 +285,8 @@ function validatePools(store, errors) {
   }
 }
 
-// Routing chains (自动路由). Each coding-agent endpoint may carry one route
-// chain: an ordered array of { node, model } entries. node names a provider
-// OR a pool (resolution checks pools before providers — the pool-routing.mjs
-// resolvePool convention); model is the concrete upstream model the node is
-// asked for when the chain routes to it. The relay walks the chain in order
-// and backs off to the next node on failure. An entry may also carry an
-// optional boolean `enabled` — the per-endpoint 自动路由 switch: false keeps
-// the chain config but stops exposing/serving the virtual model "auto"
-// (absent = enabled, so existing chains keep working).
+// Validate legacy endpoint chains before converting them to disabled
+// mappings. Keep their IDs reserved for imports and old client configs.
 // ROUTING_ENDPOINT_IDS must be kept in sync with ENDPOINT_DEFS in
 // agent-skills.mjs; it is re-declared here because importing agent-skills
 // would pull its relay-settings/atomic-write dependency chain into this
@@ -319,29 +312,18 @@ export const ROUTING_ENDPOINT_IDS = Object.freeze([
   "workbuddy",
   "mcode",
 ]);
-// Exported so the service layer (store-service.saveRouteChain) enforces the
-// same chain length limit instead of carrying its own magic number.
+// Both rules use the same node limit.
 export const MAX_CHAIN_NODES = 8;
 
-// Virtual models (虚拟模型)：用户自建、不绑定端点的命名路由链。store.virtualModels
-// 是顶层数组，元素形如 { name, chain: [{ node, model }, ...], enabled?: boolean }：
-// name 是端点可见的虚拟模型 id（字母开头、大小写均可，[A-Za-z0-9._-]；仅大小写
-// 不同的两个名字视为重名），chain 与 routingChains
-// 的节点完全同构（池优先解析、node+model 复合键去重），enabled 语义同端点链开关
-// （absent = 启用）。虚拟模型不绑定端点：任何端点请求这个名字都走同一条链，
-// 并与 auto 一起出现在各端点模型列表的 Anyswitch 分组下。save 按名字 upsert（只换链
-// 不动名）；带 previousName 时按原名原位换名（位次与启用开关保留）——名字就是对外
-// 模型 id，改名后旧名的调用随即失效。名字禁用端点 id 与 "auto"——它们分别是端点链
-// 路由键与链路由触发词，撞名会让请求被拦截到错误的目标；保留名判定不区分大小写
-// （"Auto" 这类仿名变体一并拦下）。与可见渠道的真实模型 id 同名同样禁用（精确匹配，
-// 线上模型 id 区分大小写）：撞名会让该真实模型的请求被劫到这条链上；可见口径与目录
-// 下发同源（deriveVisibleChannels，号池吸收成员、按并集上屏），手写 store 在此一并被拦。
-export const VIRTUAL_MODEL_ID = /^[A-Za-z][A-Za-z0-9._-]*$/;
-export const VIRTUAL_MODEL_MAX = 64;
+// Legacy virtualModels and modelMappings use the same public ID and ordered
+// {node, model} pairs. Rule changes must preserve this order.
+export const MAPPING_RULES = Object.freeze(["fallback", "balance"]);
+export const MAPPING_ID = /^[A-Za-z][A-Za-z0-9._-]*$/;
+export const MAPPING_NAME_MAX = 64;
 // 成员全部小写（endpoint ids 均为小写），查成员请先把候选名转小写再比对。
-export const RESERVED_VIRTUAL_MODEL_NAMES = new Set(["auto", ...ROUTING_ENDPOINT_IDS]);
+export const RESERVED_MAPPING_NAMES = new Set(["auto", ...ROUTING_ENDPOINT_IDS]);
 
-// 端点链与虚拟模型共用的节点序列校验：节点存在性（池优先由运行时解析，这里
+// 端点链与映射模型共用的节点序列校验：节点存在性（池优先由运行时解析，这里
 // 只查 id）、id 字符集、node+model 复合键去重、model 非空。model 故意不对
 // 节点目录硬校验（目录随发现刷新漂移，硬校验会让存好的链在下次刷新后失效），
 // 无法服务的模型在上游请求时自拒。where 是报错前缀，nodeIds 是当前可解析节点。
@@ -384,64 +366,66 @@ function validateChainNodeList(chain, where, nodeIds, errors) {
   });
 }
 
-function validateVirtualModels(store, errors) {
-  const vms = store.virtualModels;
-  if (vms === undefined) return;
-  if (!Array.isArray(vms)) {
-    errors.push(`virtualModels: must be an array when present`);
+function validateMappings(store, errors, field, names) {
+  const mappings = store[field];
+  if (mappings === undefined) return;
+  if (!Array.isArray(mappings)) {
+    errors.push(`${field}: must be an array when present`);
     return;
   }
   const nodeIds = new Set([
     ...Object.keys(store.providers ?? {}),
     ...Object.keys(store.pools ?? {}),
   ]);
-  const names = new Set();
-  // 可见渠道的真实模型 id：虚拟模型名与之一撞即拒（name 就是端点可见的模型 id，
-  // 撞名会把该真实模型的请求劫到虚拟模型的链上）。精确匹配——线上模型 id 区分
+  // 可见渠道的真实模型 id：映射模型名与之一撞即拒（name 就是端点可见的模型 id，
+  // 撞名会把该真实模型的请求劫到映射模型的链上）。精确匹配——线上模型 id 区分
   // 大小写；仅在有条目要查时才推导一次，可见口径与目录下发同源。
   const realModelIds = new Set();
-  if (vms.length > 0) {
+  if (mappings.length > 0) {
     for (const channel of Object.values(deriveVisibleChannels(store))) {
       for (const modelId of Object.keys(channel?.models ?? {})) realModelIds.add(modelId);
     }
   }
-  for (const [index, vm] of vms.entries()) {
-    const where = `virtualModels[${index}]`;
-    if (vm === null || typeof vm !== "object" || Array.isArray(vm)) {
+  for (const [index, mapping] of mappings.entries()) {
+    const where = `${field}[${index}]`;
+    if (mapping === null || typeof mapping !== "object" || Array.isArray(mapping)) {
       errors.push(`${where}: must be an object`);
       continue;
     }
-    if (typeof vm.name !== "string" || !VIRTUAL_MODEL_ID.test(vm.name)) {
+    if (field === "modelMappings" && !MAPPING_RULES.includes(mapping.rule)) {
+      errors.push(where + ".rule: expected fallback or balance");
+    }
+    if (typeof mapping.name !== "string" || !MAPPING_ID.test(mapping.name)) {
       errors.push(`${where}.name: must start with a letter and use only [A-Za-z0-9._-]`);
       continue;
     }
-    if (vm.name.length > VIRTUAL_MODEL_MAX) {
-      errors.push(`${where}.name: must be at most ${VIRTUAL_MODEL_MAX} characters`);
+    if (mapping.name.length > MAPPING_NAME_MAX) {
+      errors.push(`${where}.name: must be at most ${MAPPING_NAME_MAX} characters`);
     }
-    const lowered = vm.name.toLowerCase();
+    const lowered = mapping.name.toLowerCase();
     if (names.has(lowered)) {
       errors.push(`${where}.name: duplicate virtual model name differing only by case`);
     } else {
       names.add(lowered);
     }
-    if (RESERVED_VIRTUAL_MODEL_NAMES.has(vm.name.toLowerCase())) {
-      errors.push(`${where}.name: "${vm.name}" is reserved`);
+    if (RESERVED_MAPPING_NAMES.has(mapping.name.toLowerCase())) {
+      errors.push(`${where}.name: "${mapping.name}" is reserved`);
     }
-    if (realModelIds.has(vm.name)) {
-      errors.push(`${where}.name: "${vm.name}" collides with a visible channel's model id`);
+    if (realModelIds.has(mapping.name)) {
+      errors.push(`${where}.name: "${mapping.name}" collides with a visible channel's model id`);
     }
-    // enabled: 虚拟模型启用开关（可选；缺省 = 开，与端点链开关同语义）。
-    if ("enabled" in vm && typeof vm.enabled !== "boolean") {
+    // enabled: 映射模型启用开关（可选；缺省 = 开，与端点链开关同语义）。
+    if ("enabled" in mapping && typeof mapping.enabled !== "boolean") {
       errors.push(`${where}.enabled: must be a boolean when present`);
     }
-    if (!Array.isArray(vm.chain) || vm.chain.length === 0) {
+    if (!Array.isArray(mapping.chain) || mapping.chain.length === 0) {
       errors.push(`${where}.chain: must be a non-empty array of node ids`);
       continue;
     }
-    if (vm.chain.length > MAX_CHAIN_NODES) {
+    if (mapping.chain.length > MAX_CHAIN_NODES) {
       errors.push(`${where}.chain: must contain 1-${MAX_CHAIN_NODES} node ids`);
     }
-    validateChainNodeList(vm.chain, where, nodeIds, errors);
+    validateChainNodeList(mapping.chain, where, nodeIds, errors);
   }
 }
 
@@ -527,7 +511,10 @@ export function validateStore(store) {
   }
   validatePools(store, errors);
   validateRoutingChains(store, errors);
-  validateVirtualModels(store, errors);
+  const mappingNames = new Set();
+  validateMappings(store, errors, "virtualModels", mappingNames);
+  validateMappings(store, errors, "modelMappings", mappingNames);
+  if (store.modelMappings !== undefined) findSecretKeys(store.modelMappings, "modelMappings", errors);
   findSecretKeys(store.providers ?? {}, "providers", errors);
   if (store.pools !== undefined) {
     findSecretKeys(store.pools, "pools", errors);
@@ -539,4 +526,30 @@ export function validateStore(store) {
     findSecretKeys(store.virtualModels, "virtualModels", errors);
   }
   return { valid: errors.length === 0, errors };
+}
+
+// Convert only validated input. Keep the original bytes for CAS until the next
+// store write. No legacy endpoint alias remains active after this conversion.
+export function migrateModelMappings(store) {
+  if (!store.routingChains && !store.virtualModels) return store;
+  const { routingChains, virtualModels, ...next } = store;
+  const mappings = [...(store.modelMappings ?? [])];
+  for (const { name, chain, enabled } of virtualModels ?? []) {
+    mappings.push({ name, rule: "fallback", chain, enabled: enabled !== false });
+  }
+  if (routingChains) {
+    const taken = new Set(mappings.map(({ name }) => name.toLowerCase()));
+    for (const channel of Object.values(deriveVisibleChannels(store))) {
+      for (const id of Object.keys(channel.models ?? {})) taken.add(id.toLowerCase());
+    }
+    for (const [endpoint, { chain }] of Object.entries(routingChains)) {
+      const base = "auto-" + endpoint;
+      let name = base;
+      for (let i = 2; taken.has(name); i++) name = base + "-" + i;
+      taken.add(name);
+      mappings.push({ name, rule: "fallback", chain, enabled: false });
+    }
+  }
+  if (mappings.length) next.modelMappings = mappings;
+  return next;
 }

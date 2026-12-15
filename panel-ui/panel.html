@@ -615,9 +615,9 @@ if (window.panelStartupController) panelStartupPlay();
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
       <span class="rail-tab-label">高级选项</span>
     </button>
-    <button class="rail-tab" id="railDirRoute" role="tab" aria-selected="false" aria-controls="settingsPanelRoute" title="自动路由" tabindex="-1">
+    <button class="rail-tab" id="railDirRoute" role="tab" aria-selected="false" aria-controls="settingsPanelRoute" title="模型路由映射" tabindex="-1">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>
-      <span class="rail-tab-label">自动路由</span>
+      <span class="rail-tab-label">模型路由映射</span>
     </button>
     <button class="rail-tab" id="railDirTheme" role="tab" aria-selected="false" aria-controls="settingsPanelTheme" title="主题" tabindex="-1">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.6" cy="10.4" r="1.25"/><circle cx="11.2" cy="6.6" r="1.25"/><circle cx="15.6" cy="8.6" r="1.25"/></svg>
@@ -732,22 +732,6 @@ if (window.panelStartupController) panelStartupPlay();
           <div class="card-body" style="padding:14px 18px;">
             <div class="ms-list" id="msList"></div>
             <p class="ms-empty" id="msEmpty">近 8h 暂无调用记录</p>
-          </div>
-        </div>
-
-        <!-- 路由链状态卡：当前搁置不在屏上——panel.js 的 ROUTE_SIDE_CARD_ENABLED 为 false，
-             渲染入口 renderRouteChainBoard 首行即返回，整卡恒保持 hidden。行渲染/hover 浮层/
-             点击跳转逻辑均保留，把该开关置 true 即恢复；恢复后的显隐规则是「存在已启用链才
-             上屏，否则整卡隐藏」。 -->
-        <div class="panel-card" id="routeRailCard" hidden>
-          <div class="card-header">
-            <h2 class="card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/><line x1="7.5" y1="12" x2="9.5" y2="12"/><line x1="14.5" y1="12" x2="16.5" y2="12"/></svg>
-              路由链
-            </h2>
-          </div>
-          <div class="card-body" style="padding:10px 18px;">
-            <div class="rc-side-list" id="routeRailList"></div>
           </div>
         </div>
 
@@ -1729,7 +1713,7 @@ if (window.panelStartupController) panelStartupPlay();
           </div>
         </div>
 
-        <!-- 卡片 B：渠道列表（单击选中，驱动右侧详情卡）。自动路由配置已迁至设置页「自动路由」子 tab -->
+        <!-- 卡片 B：渠道列表（单击选中，驱动右侧详情卡）。模型路由映射配置已迁至设置页「模型路由映射」子 tab -->
         <div class="panel-card">
           <div class="card-header">
             <h2 class="card-title">
@@ -2316,10 +2300,10 @@ if (window.panelStartupController) panelStartupPlay();
            总开关，关时收起下方四行、映射暂停生效但已填的值保留。四行是下拉选择
            （select），值 = anyswitch 托管模型的完整模型名（anthropic/渠道/模型），
            首项「不接管」= 该档位不接管；卡面只显示「[渠道名] 模型显示名」与
-           「[Anyswitch] 虚拟模型名」，wire
+           「[Anyswitch] 映射模型名」，wire
            前缀不进用户可读文本。选项由 panel.js 从 store
-           state 生成：先是 Anyswitch 自建的虚拟模型（启用中且链非空），其后是
-           渠道与号池模型（与「自动路由」同源，号池取成员并集）。控件沿用 modal-item /
+           state 生成：先是 Anyswitch 自建的映射模型（启用中且链非空），其后是
+           渠道与号池模型（与「模型路由映射」同源，号池取成员并集）。控件沿用 modal-item /
            modal-number 既有类，新增类只管宽度与文字对齐、不带任何颜色取值，因此
            三套主题与亮暗无需特化。 -->
       <div class="panel-card">
@@ -2439,37 +2423,19 @@ if (window.panelStartupController) panelStartupPlay();
       </div>
     </div>
 
-    <!-- 「自动路由」：上卡 = 虚拟模型（用户自建、不绑定端点的命名路由链，与 auto 一起
-         出现在各端点模型列表的 Anyswitch 分组下；auto 的链在下方端点卡逐端点配置）；
-         下卡 = 端点路由链瓦片墙（3 列网格；质感取卡内小块那一档——内陷底色、瓦片自身
-         无投影，各枚同面同影、与配置状态解耦，状态只由徽标/按钮/文字明暗表达），瓦片图标是
-         看板 .agent-avatar 的克隆（与抗截断端点钮同源）；链编辑器弹窗为全站件，端点链与
-         虚拟模型共用，控件 id 与保存/删除/启用语义同迁移前 -->
+    <!-- 设置 · 模型路由映射 -->
     <div class="settings-panel" id="settingsPanelRoute" hidden role="tabpanel" aria-labelledby="railDirRoute">
       <div class="panel-card">
         <div class="card-header">
           <h2 class="card-title">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 17l9 5 9-5"/></svg>
-            虚拟模型
+            映射模型 <span class="badge badge-neutral" id="mappingCount">0</span>
           </h2>
-          <span class="badge badge-neutral" id="virtualModelBadge">0</span>
+          <button class="btn btn-primary" id="mappingAddBtn" disabled>＋ 新建映射</button>
         </div>
         <div class="card-body">
-          <div style="font-size:11.5px; color:var(--text-3); margin-bottom:8px;">端点请求虚拟模型时按链顺序路由，失败自动退避下一节点。</div>
-          <div class="route-ep-grid" id="virtualModelGrid"></div>
-        </div>
-      </div>
-      <div class="panel-card">
-        <div class="card-header">
-          <h2 class="card-title">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 12h4l2.5-5h2.5"/><path d="M11.5 12l2.5 5h2.5"/></svg>
-            自动路由
-          </h2>
-          <span class="badge badge-neutral" id="routeChainBadge">0</span>
-        </div>
-        <div class="card-body">
-          <div style="font-size:11.5px; color:var(--text-3); margin-bottom:8px;">端点请求模型 <span style="font-family:var(--font-mono);">auto</span> 时按链顺序路由，失败自动退避下一节点。</div>
-          <div class="route-ep-grid" id="routeChainGrid"></div>
+          <div class="mapping-intro">启用后，可在客户端的 Anyswitch 分组中选择映射名称。</div>
+          <div id="mappingList"></div>
         </div>
       </div>
     </div>
@@ -2626,7 +2592,7 @@ if (window.panelStartupController) panelStartupPlay();
               <div class="modal-item-title">导出配置包</div>
               <div class="data-bundle-status" id="dataExportStatus" role="status" aria-live="polite" hidden></div>
               <div class="data-bundle-meta" id="dataExportMeta"></div>
-              <div class="data-bundle-note">包内含渠道、号池、路由链、提示词预设、Skills 目录与 API 密钥；用量统计不在包内。</div>
+              <div class="data-bundle-note">包内含渠道、号池、模型映射、提示词预设、Skills 目录与 API 密钥；用量统计不在包内。</div>
               <div class="data-bundle-note" data-tone="warn">zip 未加密，包内是明文 API 密钥，等同于把密钥带在手上；导入完成后请删除该文件。</div>
             </div>
             <button type="button" class="btn btn-mini" id="dataExportBtn">选择位置并导出</button>
@@ -3077,17 +3043,16 @@ if (window.panelStartupController) panelStartupPlay();
   </div>
 </div>
 
-<!-- 路由链编辑器弹窗（端点链与虚拟模型共用）：左=纵向链舞台（入口 = auto 或虚拟模型名 → 逐跳退避，拖拽调序/右键移除），右=候选渠道/号池（点击接入链尾），不走 showSkillsModal 单例 -->
-<div class="modal-overlay route-modal-overlay" id="routeChainModal">
+<div class="modal-overlay route-modal-overlay" id="routeChainModal" role="dialog" aria-modal="true" aria-labelledby="routeChainTitle">
   <div class="modal-card">
     <div class="modal-head">
-      <h3 id="routeChainTitle">编辑路由链</h3>
+      <h3 id="routeChainTitle">编辑映射</h3>
       <button class="modal-close-btn" id="routeChainCloseBtn" aria-label="关闭">✕</button>
     </div>
     <div class="modal-body" id="routeChainBody" style="font-size:13px; color:var(--text-2); line-height:1.6;"></div>
     <div class="modal-foot">
       <button class="btn" id="routeChainCancelBtn">取消</button>
-      <button class="btn btn-primary" id="routeChainConfirmBtn">保存路由链</button>
+      <button class="btn btn-primary" id="routeChainConfirmBtn">保存映射</button>
     </div>
   </div>
 </div>

@@ -29,7 +29,7 @@ import {
 } from "./store-io.mjs";
 import { protect as defaultProtect, unprotect as defaultUnprotect } from "../ops/dpapi.mjs";
 import { atomicWriteFile as defaultAtomicWriteFile } from "./atomic-write.mjs";
-import { MAX_CHAIN_NODES, RESERVED_VIRTUAL_MODEL_NAMES, ROUTING_ENDPOINT_IDS, VIRTUAL_MODEL_ID, VIRTUAL_MODEL_MAX } from "./store-schema.mjs";
+import { MAX_CHAIN_NODES, RESERVED_MAPPING_NAMES, MAPPING_RULES, MAPPING_ID, MAPPING_NAME_MAX } from "./store-schema.mjs";
 import { chainNodeExists, chainNodeKey } from "../channels/chain-routing.mjs";
 import { deriveVisibleChannels } from "../channels/pool-providers.mjs";
 import {
@@ -126,65 +126,46 @@ function findCompleted(journalPath, providerId) {
   return readJournal(journalPath).completed.find((entry) => entry.providerId === providerId);
 }
 
-// Drop every route-chain entry whose node no longer resolves — the node just
-// deleted (or whose pool was just dissolved / lost this member). The chain
-// schema requires every node to exist, so a dangling reference would make
-// every later write (starting with the delete transaction's own store write)
-// fail validation; the relay already skips dead nodes lazily at request time
-// (chainNodeExists), so pruning here just makes the persisted chain match the
-// live plan. A node may reappear through a pool that still contains it (a
-// provider absorbed into a pool is resolved pool-first), which is what
-// chainNodeExists reports — only truly dead references are removed. A chain
-// stripped to zero entries is dropped whole (the schema forbids an empty
-// chain). Returns [{ endpointId, remaining }] for every chain that lost at
-// least one entry (remaining = hops left, 0 = the whole chain); 虚拟模型链
-// 同口径修剪，条目以 { virtualModel: name, remaining } 报告，链空则整个虚拟
-// 模型一并移除（无链的虚拟模型无存在意义）。
+function mappingState(store) {
+  return (store.modelMappings ?? []).map(({ name, chain, rule, enabled }) => ({
+    name, chain, rule, enabled: enabled !== false,
+  }));
+}
+
+// A mapping loses only the removed nodes. Drop it when the last node goes.
 function pruneRouteChainNodes(store, shouldGo) {
-  const chains = store.routingChains;
   const pruned = [];
-  if (chains && typeof chains === "object") {
-    for (const [endpointId, entry] of Object.entries(chains)) {
-      if (!entry || !Array.isArray(entry.chain)) continue;
-      const remaining = entry.chain.filter((item) => !shouldGo(item?.node));
-      if (remaining.length === entry.chain.length) continue;
-      if (remaining.length === 0) delete chains[endpointId];
-      else entry.chain = remaining;
-      pruned.push({ endpointId, remaining: remaining.length });
-    }
-    if (Object.keys(chains).length === 0) delete store.routingChains;
-  }
-  const vms = store.virtualModels;
-  if (Array.isArray(vms)) {
+  const mappings = store.modelMappings;
+  if (Array.isArray(mappings)) {
     const kept = [];
-    for (const vm of vms) {
-      if (!vm || typeof vm !== "object" || !Array.isArray(vm.chain)) {
-        kept.push(vm);
+    for (const mapping of mappings) {
+      if (!mapping || typeof mapping !== "object" || !Array.isArray(mapping.chain)) {
+        kept.push(mapping);
         continue;
       }
-      const remaining = vm.chain.filter((item) => !shouldGo(item?.node));
-      if (remaining.length === vm.chain.length) {
-        kept.push(vm);
+      const remaining = mapping.chain.filter((item) => !shouldGo(item?.node));
+      if (remaining.length === mapping.chain.length) {
+        kept.push(mapping);
         continue;
       }
-      pruned.push({ virtualModel: vm.name, remaining: remaining.length });
+      pruned.push({ mapping: mapping.name, remaining: remaining.length });
       if (remaining.length === 0) continue;
-      kept.push({ ...vm, chain: remaining });
+      kept.push({ ...mapping, chain: remaining });
     }
-    if (kept.length === 0) delete store.virtualModels;
-    else store.virtualModels = kept;
+    if (kept.length === 0) delete store.modelMappings;
+    else store.modelMappings = kept;
   }
   return pruned;
 }
 
-// 入池迁移（absorb-migration）：把路由链与虚拟模型链上指向 `poolId` 成员的
+// 入池迁移（absorb-migration）：把映射上指向 `poolId` 成员的
 // 节点改写为指向池本身。号池语义（pool-providers.mjs）规定成员在渠道清单面
 // 被吸收、绝不单独露面；链是同一语义下的第三张消费面——不迁移的话，入池前
 // 配好的链会永远直连成员渠道，静默绕过池扇出（改组号池想给的成员容灾从未
 // 生效，面板还照旧显示成员渠道名）。node+model 是链的去重键：改写后与既有
 // 池节点撞车时弃掉撞车的那一项（两条语义相同，留一条即可），链至少剩一跳，
 // 不会剪空。成员移出池不在此反向改（成员恢复独立可解析，链指它语义仍成立）。
-// 返回 [{ endpointId | virtualModel, migrated }]，只列真正改写过的链，
+// 返回 [{ mapping, migrated }]，只列真正改写过的链，
 // migrated = 被改写的节点数（含撞车被弃的那条——引用同样并进了池）。
 function migrateChainNodesToPool(store, poolId, memberIds) {
   const memberSet = new Set(memberIds);
@@ -206,30 +187,20 @@ function migrateChainNodesToPool(store, poolId, memberIds) {
     }
     return count === 0 ? null : { next, count };
   };
-  const chains = store.routingChains;
-  if (chains && typeof chains === "object") {
-    for (const [endpointId, entry] of Object.entries(chains)) {
-      if (!entry || !Array.isArray(entry.chain)) continue;
-      const result = rewrite(entry.chain);
+  const mappings = store.modelMappings;
+  if (Array.isArray(mappings)) {
+    for (const mapping of mappings) {
+      if (!mapping || typeof mapping !== "object" || !Array.isArray(mapping.chain)) continue;
+      const result = rewrite(mapping.chain);
       if (!result) continue;
-      entry.chain = result.next;
-      migrated.push({ endpointId, migrated: result.count });
-    }
-  }
-  const vms = store.virtualModels;
-  if (Array.isArray(vms)) {
-    for (const vm of vms) {
-      if (!vm || typeof vm !== "object" || !Array.isArray(vm.chain)) continue;
-      const result = rewrite(vm.chain);
-      if (!result) continue;
-      vm.chain = result.next;
-      migrated.push({ virtualModel: vm.name, migrated: result.count });
+      mapping.chain = result.next;
+      migrated.push({ mapping: mapping.name, migrated: result.count });
     }
   }
   return migrated;
 }
 
-// 链条目逐项校验（saveRouteChain / saveVirtualModel 共用）：返回错误文案或
+// 链条目逐项校验（saveModelMapping）：返回错误文案或
 // null，逐条短路——第一条错即返回。与 store-schema 一致按 node+model 复合键
 // 去重：同节点不同模型可多次入链。
 function validateChainEntries(chain) {
@@ -335,9 +306,7 @@ export function createStoreService({
   // caller (deleteProvider / resumeDeletions) converts to a result object.
   async function deleteProviderOnce(providerId) {
     validateProviderId(providerId);
-    // Endpoint ids whose route chains lost an entry to this deletion (the
-    // entry's node no longer resolves). Reported to the caller so the panel
-    // can say what was adjusted along with the deletion.
+    // Report affected mappings so the panel can describe the removed nodes.
     let resultPrunedChains = [];
 
     // Membership comes from the store. A load failure is fail-closed.
@@ -506,7 +475,7 @@ export function createStoreService({
     discoverModels,
 
     /**
-     * Lightweight read for the board view's route-chain rail: routingChains
+     * Lightweight read for the board model badges: modelMappings
      * (same enabled 口径 as getState — absent means enabled) + provider/pool
      * id→displayName maps only; no models/discovered/modelFilter payloads.
      * Always ok:true, with a degraded shape when the store is unreadable.
@@ -518,14 +487,9 @@ export function createStoreService({
       void Promise.resolve(scheduleResume(() => resumeDeletions())).catch(() => {}); // fire-and-forget, 不进响应
       const loaded = load();
       if (!loaded.ok) {
-        return { ok: true, storeOk: false, storeError: loaded.reason, routingChains: [], providerNames: {}, poolNames: {} };
+        return { ok: true, storeOk: false, storeError: loaded.reason, modelMappings: [], providerNames: {}, poolNames: {} };
       }
-      const routingChains = Object.entries(loaded.store.routingChains ?? {}).map(([endpointId, entry]) => ({
-        endpointId,
-        chain: Array.isArray(entry?.chain) ? entry.chain : [],
-        // 与 getState 同口径：store 里 absent = 开，向后兼容存量链。
-        enabled: entry?.enabled !== false,
-      }));
+      const modelMappings = mappingState(loaded.store);
       const providerNames = {};
       for (const [id, entry] of Object.entries(loaded.store.providers ?? {})) {
         providerNames[id] = entry.displayName ?? id;
@@ -534,7 +498,7 @@ export function createStoreService({
       for (const [id, pool] of Object.entries(loaded.store.pools ?? {})) {
         poolNames[id] = pool.displayName ?? id;
       }
-      return { ok: true, storeOk: true, hash: loaded.hash, routingChains, providerNames, poolNames };
+      return { ok: true, storeOk: true, hash: loaded.hash, modelMappings, providerNames, poolNames };
     },
 
     /** Aggregate everything the store tab renders; resumes pending deletions. */
@@ -547,7 +511,7 @@ export function createStoreService({
       }
       const loaded = load();
       if (!loaded.ok) {
-        return { ok: true, storeOk: false, hash: null, storeError: loaded.reason, providers: [], pools: [], routingChains: [], virtualModels: [], resumeResult };
+        return { ok: true, storeOk: false, hash: null, storeError: loaded.reason, providers: [], pools: [], modelMappings: [], resumeResult };
       }
       const rawPools = loaded.store.pools ?? {};
       // providerId -> poolId, for the panel's pool tag / delete gate.
@@ -579,23 +543,8 @@ export function createStoreService({
         displayName: pool.displayName ?? id,
         members: Array.isArray(pool.members) ? pool.members : [],
       }));
-      const routingChains = Object.entries(loaded.store.routingChains ?? {}).map(([endpointId, entry]) => ({
-        endpointId,
-        chain: Array.isArray(entry?.chain) ? entry.chain : [],
-        // per-endpoint 自动路由启用开关：显式下发布尔，前端不用猜缺省
-        //（store 里 absent = 开，向后兼容存量链）。
-        enabled: entry?.enabled !== false,
-      }));
-      // 虚拟模型：与端点链同口径（enabled 缺省 = 开），不绑定端点，链节点
-      // 与 routingChains 同构。前端据此渲染虚拟模型瓦片墙与入口桩。
-      const virtualModels = (Array.isArray(loaded.store.virtualModels) ? loaded.store.virtualModels : [])
-        .filter((vm) => vm && typeof vm === "object" && typeof vm.name === "string")
-        .map((vm) => ({
-          name: vm.name,
-          chain: Array.isArray(vm.chain) ? vm.chain : [],
-          enabled: vm?.enabled !== false,
-        }));
-      return { ok: true, storeOk: true, hash: loaded.hash, providers, pools, routingChains, virtualModels, resumeResult };
+      const modelMappings = mappingState(loaded.store);
+      return { ok: true, storeOk: true, hash: loaded.hash, providers, pools, modelMappings, resumeResult };
     },
 
     /** Verify a managed provider's credential against its live /models. */
@@ -1147,140 +1096,19 @@ export function createStoreService({
       return { ok: true, poolId, prunedChains };
     },
 
-    /**
-     * Save an endpoint's route chain (自动路由): `chain` is the full ordered
-     * replacement — an array of { node, model } entries where node names a
-     * provider OR a pool (resolution checks pools first, same as the relay)
-     * and model is the concrete upstream model that node is asked for. The
-     * bound model is NOT validated against the node's catalog: catalogs shift
-     * with discovered refreshes, so a hard check would break saved chains.
-     * Pure bookkeeping like the pool methods: validate input before loading,
-     * then structuredClone → CAS write; a lost race reports "cas-conflict".
-     */
-    async saveRouteChain(endpointId, chain) {
-      if (!ROUTING_ENDPOINT_IDS.includes(endpointId)) {
-        return { ok: false, error: `unknown endpoint id "${endpointId}" (known: ${ROUTING_ENDPOINT_IDS.join(", ")})` };
+    // Rename, rule and member order are committed together. Keep an existing
+    // mapping's enabled state, including disabled mappings created by import.
+    async saveModelMapping(name, chain, previousName, rule = "fallback", expectedHash) {
+      if (!MAPPING_RULES.includes(rule)) return { ok: false, error: "未知的映射规则" };
+      if (typeof name !== "string" || !MAPPING_ID.test(name)) {
+        return { ok: false, error: "映射模型名必须以字母开头，只能使用字母、数字与 . _ -" };
       }
-      if (!Array.isArray(chain) || chain.length === 0) {
-        return { ok: false, error: "route chain must be a non-empty array of { node, model } entries" };
+      if (name.length > MAPPING_NAME_MAX) {
+        return { ok: false, error: `映射模型名最多 ${MAPPING_NAME_MAX} 个字符` };
       }
-      if (chain.length > MAX_CHAIN_NODES) {
-        return { ok: false, error: `一条路由链最多 ${MAX_CHAIN_NODES} 个节点；当前 ${chain.length} 个` };
-      }
-      const chainError = validateChainEntries(chain);
-      if (chainError) return { ok: false, error: chainError };
-      const loaded = load();
-      if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
-      const providers = loaded.store.providers ?? {};
-      const pools = loaded.store.pools ?? {};
-      for (const item of chain) {
-        if (!Object.hasOwn(providers, item.node) && !Object.hasOwn(pools, item.node)) {
-          return { ok: false, error: `route chain node "${item.node}" is neither a managed provider nor a pool` };
-        }
-      }
-      const nextStore = structuredClone(loaded.store);
-      // 保留既有 enabled 开关标志：重存链（编辑器保存）不把开关弹回开。
-      const prevEnabled = loaded.store.routingChains?.[endpointId]?.enabled;
-      nextStore.routingChains = {
-        ...(loaded.store.routingChains ?? {}),
-        [endpointId]: {
-          chain: chain.map((item) => ({ node: item.node, model: item.model })),
-          ...(typeof prevEnabled === "boolean" ? { enabled: prevEnabled } : {}),
-        },
-      };
-      const written = write(nextStore, { expectedHash: loaded.hash });
-      if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
-      return { ok: true, endpointId };
-    },
-
-    /**
-     * Flip an endpoint's 自动路由 switch (per-endpoint enabled flag on the
-     * routingChains entry). Off keeps the chain config but stops exposing and
-     * serving the virtual model "auto" (resolveChain short-circuits, the
-     * `_auto` pseudo-channel leaves the synced agent configs, and the panel's
-     * Flow Rail runtime view drops the endpoint). Requires an existing chain:
-     * the toggle lives on the chain card, not on unconfigured endpoints.
-     */
-    async setRouteChainEnabled(endpointId, enabled) {
-      if (!ROUTING_ENDPOINT_IDS.includes(endpointId)) {
-        return { ok: false, error: `unknown endpoint id "${endpointId}" (known: ${ROUTING_ENDPOINT_IDS.join(", ")})` };
-      }
-      if (typeof enabled !== "boolean") {
-        return { ok: false, error: "enabled must be a boolean" };
-      }
-      const loaded = load();
-      if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
-      const entry = loaded.store.routingChains?.[endpointId];
-      if (!entry || !Array.isArray(entry.chain)) {
-        return { ok: false, error: `route chain for endpoint "${endpointId}" does not exist` };
-      }
-      const nextStore = structuredClone(loaded.store);
-      nextStore.routingChains[endpointId] = { ...entry, enabled };
-      const written = write(nextStore, { expectedHash: loaded.hash });
-      if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
-      return { ok: true, endpointId, enabled };
-    },
-
-    /**
-     * Remove an endpoint's route chain: drop the routingChains entry only;
-     * providers and pools are untouched. No journal — there is no credential
-     * or other irreversible step involved.
-     */
-    async deleteRouteChain(endpointId) {
-      if (!ROUTING_ENDPOINT_IDS.includes(endpointId)) {
-        return { ok: false, error: `unknown endpoint id "${endpointId}" (known: ${ROUTING_ENDPOINT_IDS.join(", ")})` };
-      }
-      const loaded = load();
-      if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
-      const routingChains = loaded.store.routingChains ?? {};
-      if (!Object.hasOwn(routingChains, endpointId)) {
-        return { ok: false, error: `route chain for endpoint "${endpointId}" does not exist` };
-      }
-      const nextStore = structuredClone(loaded.store);
-      delete nextStore.routingChains[endpointId];
-      if (Object.keys(nextStore.routingChains).length === 0) delete nextStore.routingChains;
-      const written = write(nextStore, { expectedHash: loaded.hash });
-      if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
-      return { ok: true, endpointId };
-    },
-
-    /**
-     * Save a virtual model (虚拟模型): an endpoint-agnostic named route chain.
-     * `name` is the wire-facing model id: it must start with an ASCII letter,
-     * followed by letters, digits, ".", "_" or "-" only, at most 64 chars.
-     * Case is not normalized — mixed case ("MyChain") is legal and is stored
-     * verbatim as the model id clients will send. "auto" and endpoint ids are
-     * reserved and refused case-insensitively (they are the chain-routing
-     * trigger word and the per-endpoint routing keys; a name collision would
-     * intercept requests to the wrong target). A name exactly matching a model
-     * id any visible channel offers is refused for the same reason — the
-     * virtual model would shadow that real model on the wire (visible view per
-     * deriveVisibleChannels, pool unions included; wire model matching is
-     * case-sensitive, so a case-only difference is not a collision). `chain`
-     * is the exact saveRouteChain shape.
-     *
-     * `previousName` (optional) turns the write into a rename: the entry
-     * stored under previousName moves to `name` in place — its array position
-     * and its enabled flag survive, and the chain is replaced in the same CAS
-     * write (a rename can never land half-applied). Renaming onto a name
-     * another virtual model already holds is refused rather than overwriting
-     * that entry. Without previousName this is the plain upsert by name
-     * (either replaces the existing entry's chain, keeping its enabled flag —
-     * same rule as saveRouteChain, 重存链不把开关弹回开 — or appends a new
-     * one). Pure bookkeeping: validate before load, then structuredClone →
-     * CAS write.
-     */
-    async saveVirtualModel(name, chain, previousName) {
-      if (typeof name !== "string" || !VIRTUAL_MODEL_ID.test(name)) {
-        return { ok: false, error: "虚拟模型名必须以字母开头，只能使用字母、数字与 . _ -" };
-      }
-      if (name.length > VIRTUAL_MODEL_MAX) {
-        return { ok: false, error: `虚拟模型名最多 ${VIRTUAL_MODEL_MAX} 个字符` };
-      }
-      // 保留名不区分大小写（名单成员全小写）：auto 是链路由触发词、端点 id 是
-      // 路由键，"Auto" 这类仿名变体一并拦下。
-      if (RESERVED_VIRTUAL_MODEL_NAMES.has(name.toLowerCase())) {
-        return { ok: false, error: `"${name}" 是保留名（自动路由与端点 id），虚拟模型不能用` };
+      // 保留旧客户端入口与端点 ID，比较时忽略大小写。
+      if (RESERVED_MAPPING_NAMES.has(name.toLowerCase())) {
+        return { ok: false, error: `"${name}" 是保留名（auto 与端点 ID），映射模型不能用` };
       }
       if (previousName !== undefined && (typeof previousName !== "string" || previousName.length === 0)) {
         return { ok: false, error: "previousName must be a non-empty string when present" };
@@ -1290,12 +1118,16 @@ export function createStoreService({
         return { ok: false, error: "route chain must be a non-empty array of { node, model } entries" };
       }
       if (chain.length > MAX_CHAIN_NODES) {
-        return { ok: false, error: `一条路由链最多 ${MAX_CHAIN_NODES} 个节点；当前 ${chain.length} 个` };
+        return { ok: false, error: `一个映射最多 ${MAX_CHAIN_NODES} 个节点；当前 ${chain.length} 个` };
       }
       const chainError = validateChainEntries(chain);
       if (chainError) return { ok: false, error: chainError };
       const loaded = load();
       if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
+      // Guard the time spent in the editor as well as the final disk write.
+      if (expectedHash !== undefined && expectedHash !== loaded.hash) {
+        return { ok: false, error: CAS_CONFLICT };
+      }
       const providers = loaded.store.providers ?? {};
       const pools = loaded.store.pools ?? {};
       for (const item of chain) {
@@ -1303,63 +1135,64 @@ export function createStoreService({
           return { ok: false, error: `route chain node "${item.node}" is neither a managed provider nor a pool` };
         }
       }
-      // 与可见渠道的真实模型同名一律拒：虚拟模型名就是端点可见的模型 id，撞名会把
+      // 与可见渠道的真实模型同名一律拒：映射模型名就是端点可见的模型 id，撞名会把
       // 该模型的请求劫到这条链上。可见口径与目录下发同源（deriveVisibleChannels：
       // 号池吸收成员、按并集上屏）；精确匹配——线上模型 id 区分大小写，"M1" 不撞
       // "m1"。新建与改名同过这一拦（此处的 name 已是目标名）。
       for (const [channelId, channel] of Object.entries(deriveVisibleChannels(loaded.store))) {
         if (Object.hasOwn(channel?.models ?? {}, name)) {
           const label = channel?.channelName ?? channel?.displayName ?? channelId;
-          return { ok: false, error: `"${name}" 已是渠道「${label}」的模型，虚拟模型不能用` };
+          return { ok: false, error: `"${name}" 已是渠道「${label}」的模型，映射模型不能用` };
         }
       }
       const nextStore = structuredClone(loaded.store);
-      const list = Array.isArray(nextStore.virtualModels) ? nextStore.virtualModels : [];
+      const list = Array.isArray(nextStore.modelMappings) ? nextStore.modelMappings : [];
       // 目标位次：同名条目（普通 upsert）或改名来源条目（原位换名，位次不变）。
-      let target = list.findIndex((vm) => vm?.name === name);
+      let target = list.findIndex((mapping) => mapping?.name === name);
       if (renaming) {
-        const source = list.findIndex((vm) => vm?.name === previousName);
+        const source = list.findIndex((mapping) => mapping?.name === previousName);
         if (source === -1) {
-          return { ok: false, error: `虚拟模型 "${previousName}" 不存在` };
+          return { ok: false, error: `映射模型 "${previousName}" 不存在` };
         }
         if (target >= 0) {
-          return { ok: false, error: `虚拟模型名 "${name}" 已被占用` };
+          return { ok: false, error: `映射模型名 "${name}" 已被占用` };
         }
         target = source;
       }
       // 仅大小写不同的名字一律视为占用（schema 的 case-dup 校验同口径）：新建或改名
       // 撞上都拦在写盘前，免得 writeStore 的整体校验以英文报错拒绝整次写入。精确
       // 同名不算冲突——upsert 是合法替换，改名的精确撞名已在上面单独拦过。
-      const clash = list.findIndex((vm) => {
-        if (!vm || typeof vm.name !== "string") return false;
-        if (vm.name === name) return false;
-        if (renaming && vm.name === previousName) return false;
-        return vm.name.toLowerCase() === name.toLowerCase();
+      const clash = list.findIndex((mapping) => {
+        if (!mapping || typeof mapping.name !== "string") return false;
+        if (mapping.name === name) return false;
+        if (renaming && mapping.name === previousName) return false;
+        return mapping.name.toLowerCase() === name.toLowerCase();
       });
       if (clash >= 0) {
-        return { ok: false, error: `虚拟模型名 "${name}" 与已有的 "${list[clash].name}" 仅大小写不同` };
+        return { ok: false, error: `映射模型名 "${name}" 与已有的 "${list[clash].name}" 仅大小写不同` };
       }
       const prevEnabled = target >= 0 ? list[target].enabled : undefined;
       const entry = {
         name,
+        rule,
         chain: chain.map((item) => ({ node: item.node, model: item.model })),
         ...(typeof prevEnabled === "boolean" ? { enabled: prevEnabled } : {}),
       };
       if (target >= 0) list[target] = entry;
       else list.push(entry);
-      nextStore.virtualModels = list;
+      nextStore.modelMappings = list;
       const written = write(nextStore, { expectedHash: loaded.hash });
       if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
       return { ok: true, name };
     },
 
     /**
-     * Flip a virtual model's enabled switch. Off keeps the chain config but
-     * stops exposing and serving the model everywhere (resolveVirtualModelEntry
+     * Flip a model mapping's enabled switch. Off keeps the chain config but
+     * stops exposing and serving the model everywhere (resolveModelMapping
      * short-circuits, the Anyswitch channel drops it from the synced agent
      * configs, and the catalogs no longer list it).
      */
-    async setVirtualModelEnabled(name, enabled) {
+    async setModelMappingEnabled(name, enabled) {
       if (typeof name !== "string" || name.length === 0) {
         return { ok: false, error: "name must be a non-empty string" };
       }
@@ -1368,37 +1201,37 @@ export function createStoreService({
       }
       const loaded = load();
       if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
-      const list = Array.isArray(loaded.store.virtualModels) ? loaded.store.virtualModels : [];
-      const index = list.findIndex((vm) => vm?.name === name);
+      const list = Array.isArray(loaded.store.modelMappings) ? loaded.store.modelMappings : [];
+      const index = list.findIndex((mapping) => mapping?.name === name);
       if (index === -1) {
-        return { ok: false, error: `virtual model "${name}" does not exist` };
+        return { ok: false, error: `model mapping "${name}" does not exist` };
       }
       const nextStore = structuredClone(loaded.store);
-      nextStore.virtualModels[index] = { ...nextStore.virtualModels[index], enabled };
+      nextStore.modelMappings[index] = { ...nextStore.modelMappings[index], enabled };
       const written = write(nextStore, { expectedHash: loaded.hash });
       if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
       return { ok: true, name, enabled };
     },
 
     /**
-     * Remove a virtual model: drop the virtualModels entry only; providers
+     * Remove a model mapping: drop the modelMappings entry only; providers
      * and pools are untouched. No journal — there is no credential or other
      * irreversible step involved. Requests for the name start failing with
      * the ordinary "not registered" answer (the delete dialog says so).
      */
-    async deleteVirtualModel(name) {
+    async deleteModelMapping(name) {
       if (typeof name !== "string" || name.length === 0) {
         return { ok: false, error: "name must be a non-empty string" };
       }
       const loaded = load();
       if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
-      const list = Array.isArray(loaded.store.virtualModels) ? loaded.store.virtualModels : [];
-      if (!list.some((vm) => vm?.name === name)) {
-        return { ok: false, error: `virtual model "${name}" does not exist` };
+      const list = Array.isArray(loaded.store.modelMappings) ? loaded.store.modelMappings : [];
+      if (!list.some((mapping) => mapping?.name === name)) {
+        return { ok: false, error: `model mapping "${name}" does not exist` };
       }
       const nextStore = structuredClone(loaded.store);
-      nextStore.virtualModels = nextStore.virtualModels.filter((vm) => vm?.name !== name);
-      if (nextStore.virtualModels.length === 0) delete nextStore.virtualModels;
+      nextStore.modelMappings = nextStore.modelMappings.filter((mapping) => mapping?.name !== name);
+      if (nextStore.modelMappings.length === 0) delete nextStore.modelMappings;
       const written = write(nextStore, { expectedHash: loaded.hash });
       if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
       return { ok: true, name };
@@ -1489,7 +1322,7 @@ export function createStoreService({
      * then the transaction runs ungated. Route-chain entries left pointing at
      * a dead node (the provider, or a pool dissolved by the detach) are
      * pruned in the same write and reported back as prunedChains, so the
-     * caller can say which endpoints were adjusted. Business failures (store
+     * caller can say which mappings were adjusted. Business failures (store
      * unavailable, unmanaged provider, unsafe credential path) come back as
      * { ok:false, error }; the credential is retained in every failure path.
      */
@@ -1498,13 +1331,10 @@ export function createStoreService({
         const detach = await detachFromPool(id);
         if (!detach.ok) return detach;
         const result = await deleteProviderOnce(id);
-        // The detach write and the transaction write each pruned what their
-        // own snapshot made dead; merge per identity (endpoint chain 或虚拟模型，
-        // 身份键不同:端点 id 与虚拟模型名),取最后一次上报的形状原样返回。
+        // The later write has the final size when both steps touch a mapping.
         const merged = new Map();
         for (const item of [...detach.prunedChains, ...(result.prunedChains ?? [])]) {
-          const key = item.virtualModel !== undefined ? `vm:${item.virtualModel}` : `ep:${item.endpointId}`;
-          merged.set(key, item);
+          merged.set(item.mapping, item);
         }
         return { ok: true, ...result, prunedChains: [...merged.values()] };
       } catch (error) {

@@ -48,9 +48,9 @@ import {
   isAggregatePlaceholder,
   withAggregateChannel,
 } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { modalitiesFromStoreModel } from "../catalog/modalities-fallback.mjs";
 import { catalogForRoot, resolveDeclaredEfforts, effortSupplementEnabled } from "../catalog/effort-catalog.mjs";
@@ -150,7 +150,7 @@ export function readMcodeCustomProviders(filePath) {
 // 不写 options.headers：运行时透传未实测，身份走 URL 段前缀已闭环
 // （buildAgentPrefixedSegment 的 mcode~<段>）。
 export function buildMcodeProviderEntry(mapKey, provider, port, token, catalog = null) {
-  // Pseudo-channels (auto routing) name a different relay URL segment than
+  // Mapping providers name a different relay URL segment than
   // their own id; real channels never set baseUrlSegment.
   const segment = provider?.baseUrlSegment ?? mapKey;
   const options = {
@@ -338,10 +338,7 @@ function entryBlockLines(key, entry) {
 }
 
 // ── defaultModel 指针 ───────────────────────────────────────────────────────
-// 改指/锚定目标：一律 qualified 形态；模型段取目标条目 models 首键而非固定
-// 'auto'——vms-only 聚合形态（auto 链未配而虚拟模型存在）下聚合 models 无
-// 'auto' 键，固定写法会指向不存在的模型键且每轮改指结果与现值相同、unchanged
-// 短路永不自愈。
+// 锚定聚合条目中的首个映射，使用客户端实际写入的完整键。
 function aggregateManagedEntryKey(managedEntries, explicitKey) {
   if (typeof explicitKey === "string" && Object.hasOwn(managedEntries, explicitKey)) return explicitKey;
   // 2 参直调（测试主入口）的兜底：聚合伪渠道的条目名是共享渠道名「Anyswitch」。
@@ -693,7 +690,7 @@ export function writeMcodeConfig(store, port, token, sidecarRoot, cfgPath, catal
     };
   }
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, MCODE_AGENT_ID);
+  const autoChannel = deriveAnyswitchChannel(store);
   const previous = readSidecar(sidecarRoot);
   const previousManaged = previous.providers;
   // 空库早退（早退不动 sidecar）。

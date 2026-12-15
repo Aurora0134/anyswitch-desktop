@@ -7,15 +7,14 @@ import {
   writeSidecar as writeSidecarFile,
   AUTO_CHANNEL_KEY,
   ANYSWITCH_CHANNEL_NAME,
-  deriveAutoRouteChannel,
   deriveAnyswitchChannel,
   isAggregatePlaceholder,
   isAggregatePlaceholderKey,
   withAggregateChannel,
 } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel, AUTO_CHANNEL_KEY, ANYSWITCH_CHANNEL_NAME };
+export { deriveAnyswitchChannel, AUTO_CHANNEL_KEY, ANYSWITCH_CHANNEL_NAME };
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { loadPiAiReasoningIndex, resolveKnowledgeReasoning } from "../catalog/reasoning-fallback.mjs";
 import { resolveModelEfforts, effortWireValue, intersectEffortVocabulary } from "../catalog/effort-catalog.mjs";
@@ -183,7 +182,7 @@ function rejectsDeveloperRole(modelId) {
 
 export function buildDshProviderEntry(providerId, provider, port, token, knowledge, catalog = null, includeEfforts = true) {
   const providerKey = dshProviderKey(providerId, provider);
-  // Pseudo-channels (auto routing) name a different relay URL segment than
+  // Mapping providers name a different relay URL segment than
   // their own id; real channels never set baseUrlSegment.
   const segment = provider.baseUrlSegment ?? providerId;
   const baseURL = `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1`;
@@ -387,7 +386,7 @@ export function writeDshProfilePatches(store, port, token, sidecarRoot, dshHome,
 async function writeDshProfilePatchesWithYaml(store, port, token, sidecarRoot, dshHome, catalog, effortsEnabled, knowledge) {
   const yaml = await getYamlModule();
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, "dsh");
+  const autoChannel = deriveAnyswitchChannel(store);
   const previousManaged = readSidecar(sidecarRoot).providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
     return { ok: true, unchanged: true, reason: "no Anyswitch providers with models" };

@@ -58,7 +58,7 @@ Note: ZCode CLI requires your own CLI distribution with `ZCODE_CLI_EXECUTABLE` p
 Key capabilities:
 
 - **Multi-URL failover and protocol translation**: Supports ordered retries across `fallbackURLs` and bidirectional translation between Anthropic Messages API and OpenAI Chat Completions / Responses.
-- **Pools and auto-routing**: Group multiple upstream channels into a pool or define multi-hop routing chains for custom virtual models.
+- **Pools and model routing** — Expose models from several channels or pools under one name. Choose ordered fallback or load balancing based on active requests and response quality.
 - **Usage statistics and local sessions**: Tracks request counts, token usage, time to first token (TTFT), tokens per second (TPS), and a 90-day heatmap, alongside read-only browsing of local client session histories.
 - **Integrated terminal, Skills, and presets**: Run PowerShell or installed CLI clients in the virtual terminal, sync shared prompt presets, and deploy Skills from a local repository via NTFS junctions.
 

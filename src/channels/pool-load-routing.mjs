@@ -22,8 +22,8 @@
 //     consecutive request-level failures latch a member to the back of the
 //     order (still tried as a last resort), mirroring the sticky demotion gate.
 //
-// This module is consulted only when the operator enables poolLoadBalancing;
-// with the setting off the relays keep using the sticky table untouched.
+// Account pools opt in via poolLoadBalancing. Balanced model mappings use
+// a separate instance keyed by (source, model), independent of that option.
 
 // A request is "quality" when it succeeded and its first token arrived within
 // this many milliseconds. Non-streaming requests proxy first-token latency

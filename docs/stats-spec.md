@@ -63,12 +63,10 @@ journal 行归到**实际应答节点+绑定模型**；虚拟 auto 与中间失�
 - 锚点：panel.js 热力图 level 计算
 - ⚠️ 无独立测试钉档位函数，改动时人工核对
 
-### R-09 路由链灯无黄档（仅链灯；他处红黄绿不变）
-链灯三态：绿=可用 / 红=不可用退避 / 灰=无数据（进程生命周期内）。"慢但可用"不构成黄档。
-红档的锁死判据是连续失败达到阈值（`CHAIN_DEMOTE_AFTER_FAILURES`）。计数口径是"该成员本次请求彻底失败"，链尾一跳与单成员池同样计入（此前只有被越过的那一跳计数，链尾因此永不亮红）。
-- 锚点：chain-routing.mjs lamps 的三态定义与不设黄档的说明（约 :299）
-- 钉住：panel.test.mjs「链路状态区不含 TTFT 黄档判定」
-- 边界：仅路由链点阵；监测页 TTFT 灯、模型稳定性灯仍是红/黄/绿三档——**这是有意差分，不是不一致**。
+### R-09 映射请求的展示与回退状态
+
+看板沿用实际来源与模型胶囊，映射请求附带「映射」标记。顺序回退显示节点位置，负载分流只显示名称和规则。同一个来源绑定多个模型时，按来源和模型一起定位。
+内部顺序回退快照仍保留可用、退避和无数据三态。连续失败两次才退避，慢响应单独计入质量。监测页 TTFT 灯和模型稳定性灯仍使用红黄绿三档。
 
 ### R-11 主题双份维护契约 + 逐字校验
 style-lab/*.css 是源文件，改动必须同步嵌入 panel.css 对应横幅块；漂移方向以现行生效侧为准回写。
@@ -113,7 +111,7 @@ codex 卡的实例行只对应 codex.exe 引擎进程（桌面 GUI 每会话拉�
 - 拍板：2026-09-12（全家桶口径下一个桌面会话恒列 GUI+引擎两行、command-runner 闪现再加行，收窄）
 
 ### R-20 状态检测/渠道可用性/Flow Rail 覆盖一次性 relay 流量
-看板「状态检测」卡、渠道管理页行尾可用性灯/TTFT 均值、路由链运行时（Flow Rail）的唯一数据源是常驻 relay 进程内的 stability 追踪器与链状态；一次性 relay（claude/kimi 的 per-launch relay，随机端口、面板够不到）的流量必须经 session-report 通道捎带，由常驻 relay 代记代并：reporter 随快照捎带 `stabilityBatch`（终态 + 尝试级失败各一条，归因与 TTFT 规则同 R-06/R-07 与 journal 行，monotonic `seq`，POST 成功才清缓冲、失败重发）与 `chainRuntime`（链位置 + 节点成败全量覆盖）；常驻 `reportSession` 按会话游标去重后喂本进程 stability 追踪器，`/api/internal/route-chain-runtime` 把各存活会话的链 dump 并入 `buildChainRuntime`（同端点取最新 since）。禁止在一次性 relay 内自建 stability 追踪器（瞬态进程落盘即竞态）。
+看板「状态检测」卡、渠道管理页行尾可用性灯/TTFT 均值、顺序回退快照的唯一数据源是常驻 relay 进程内的 stability 追踪器与链状态；一次性 relay（claude/kimi 的 per-launch relay，随机端口、面板够不到）的流量必须经 session-report 通道捎带，由常驻 relay 代记代并：reporter 随快照捎带 `stabilityBatch`（终态 + 尝试级失败各一条，归因与 TTFT 规则同 R-06/R-07 与 journal 行，monotonic `seq`，POST 成功才清缓冲、失败重发）与 `chainRuntime`（链位置 + 节点成败全量覆盖）；常驻 `reportSession` 按会话游标去重后喂本进程 stability 追踪器，`/api/internal/route-chain-runtime` 把各存活会话的链 dump 并入 `buildChainRuntime`（同映射取最新 since）。禁止在一次性 relay 内自建 stability 追踪器（瞬态进程落盘即竞态）。
 - 锚点：agent-metrics.mjs `createSessionReporter`（stabilityPending / recordRetryCtx / setChainState）+ `reportSession`（sessionStabilitySeq 去重 / reportedChainStates / getReportedChainRuntime）；server.mjs `tracker?.setChainState?.(handler.chainState)`；openai-server.mjs route-chain-runtime 合并处
 - 钉住：agent-metrics.test.mjs「per-launch stability batch + chain runtime relay」组；anthropic-server-chain.test.mjs「稳定性批量随快照捎带」「链运行时随快照捎带」；openai-server-chain.test.mjs「一次性 relay 捎带的链状态并入 runtime」
 - 拍板：2026-09-15（claude 流量长期不进状态检测/渠道灯，用户拍板修复）

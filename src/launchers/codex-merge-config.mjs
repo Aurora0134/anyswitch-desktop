@@ -81,9 +81,9 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, AUTO_CHANNEL_KEY, deriveAnyswitchChannel, isAggregatePlaceholder, withAggregateChannel } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 // Single shared implementation (pool-providers.mjs) — the merge modules must
 // never carry their own catalog semantics again.
 export { extractManagedProviders } from "../channels/pool-providers.mjs";
@@ -179,7 +179,7 @@ export function hasOfficialLoginShape(authPath) {
 // 配置漂移并指错方向，裸模型还会静默按碰巧的链头路由。存量渠道/号池撞名
 // auto 时回落链头段——relay 对同判据退场，两侧不会分叉。
 export function deriveCodexAggregateChannel(store) {
-  const channel = deriveAnyswitchChannel(store, "codex");
+  const channel = deriveAnyswitchChannel(store);
   if (!channel) return null;
   if (store?.providers?.[AGGREGATE_ENTRY_SEGMENT] !== undefined || resolvePool(store, AGGREGATE_ENTRY_SEGMENT)) return channel;
   return { ...channel, baseUrlSegment: AGGREGATE_ENTRY_SEGMENT };
@@ -218,15 +218,9 @@ export function loadCodexCatalogTemplate() {
 // Flatten the endpoint-visible channels into the catalog's entry list: one
 // entry per (channel, model) pair, keyed by the channel-qualified slug so a
 // model id offered by several channels shows up once per channel instead of
-// collapsing onto the first. The auto pseudo-channel's entries keep their bare
-// slug: "auto" is the chain-routing trigger word (body.model === "auto" walks
-// the chain) and virtual models are the request names, so neither takes the
-// channel prefix. Their display names still carry the Anyswitch channel label,
-// exactly like every real channel's rows. The pseudo-channel is recognized by
-// its aggregatePlaceholder mark, not its map key: when a real channel already
-// holds the "auto" key the placeholder rides a fallback key, and a key check
-// would mis-slug its rows ("anyswitch~auto") while stripping the real
-// channel's rows of their "auto~" prefix.
+// collapsing onto the first. Mapping names remain bare on the wire. Use
+// aggregatePlaceholder to identify these rows even when a real provider
+// owns the legacy "auto" key and the shared provider uses a fallback key.
 export function collectCodexCatalogModels(providers) {
   const models = new Map();
   for (const [providerId, provider] of Object.entries(providers ?? {})) {
@@ -622,7 +616,7 @@ export function protectModelProvider(text, managed, aggregateKey = AUTO_CHANNEL_
 
 // model 键保护，与 protectModelProvider 同语义：只在值无法解析时改指。渠道
 // 限定 slug（本轮起目录的形态）不在现役目录里 = 悬空（渠道删除/改名、模型
-// 下架、桌面 App 重写后配置漂移），改指 auto（有链时）或目录首条；裸模型
+// 下架、桌面 App 重写后配置漂移），改指目录首条。裸模型
 // id（无 "~"）一律不动——它可能是用户手写、经 URL 段回落路由的合法选择，
 // 托管块无权替用户收回。指针指向用户自己的 catalog 或目录为空时不插手。
 export function protectModelKey(text, catalogModels, catalogPointer) {
@@ -635,9 +629,7 @@ export function protectModelKey(text, catalogModels, catalogPointer) {
     const value = kv[3];
     if (!value.includes(CHANNEL_MODEL_SEPARATOR)) return text;
     if (catalogModels.has(value)) return text;
-    const fallback = catalogModels.has(AUTO_CHANNEL_KEY)
-      ? AUTO_CHANNEL_KEY
-      : catalogModels.keys().next().value;
+    const fallback = catalogModels.keys().next().value;
     lines[index] = `${kv[1]}${tomlString(fallback)}${kv[4]}`;
     return lines.join("\n");
   }
@@ -683,10 +675,7 @@ export function mergeCodexConfigToml(existingText, managedProviders, port, token
   // legacy openai_base_url residue must stay visible to the detector.
   const official = detectCodexOfficialMode(existingText ?? "");
   const preserved = dropLegacyKeys(stripManagedTables(stripManagedBlock(existingText ?? "")));
-  // The managed block is regenerated wholesale on every merge, so appending
-  // the virtual auto-routing channel here is also its whole cleanup story:
-  // once the endpoint's chain is deleted, autoChannel derives as null and the
-  // next sync's block simply no longer contains the placeholder's table.
+  // Rebuilding the block drops the shared provider after the last active mapping is removed.
   const providers = withAggregateChannel(managedProviders, autoChannel);
   // The placeholder's providers-map key (null when absent): under a collision
   // it does not sit on "auto", and the anchor/protect passes below locate its

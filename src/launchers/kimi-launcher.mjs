@@ -44,7 +44,7 @@ export function kimiConfigPath(base = process.env) {
 
 export async function writeKimiConfig(store, port, token, sidecarRoot, configPath = kimiConfigPath(), effort = null) {
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, "kimi");
+  const autoChannel = deriveAnyswitchChannel(store);
   // 最后一个渠道被删空时也要走完合并：上一轮写进 config.toml 的托管块只能
   // 靠 sidecar 记住——它记录的是上一轮托管了哪些渠道，为空才说明确实没有
   // 残留需要清理，这时早退才是安全的。
@@ -123,8 +123,7 @@ export function buildKimiLauncherEnv({ port, token, base = {}, instanceId = null
   // request headers (env layer is the base; provider customHeaders from
   // config.toml would override it, so the managed block must not carry
   // x-agent-id either — writing it there shadows the env value). x-agent-id
-  // stays load-bearing: the relay's agent-id
-  // whitelist and auto-chain lookup key on it. x-agent-instance feeds the
+  // identifies the agent for metrics. x-agent-instance feeds the
   // panel's per-instance buckets (agent-metrics.mjs instanceBuckets).
   const headers = ["x-agent-id: kimi"];
   if (instanceId) headers.push(`x-agent-instance: ${instanceId}`);
@@ -237,7 +236,7 @@ export async function runKimiLauncher({
 // ——缺省路径的行为与注入前逐字节相同。
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runKimiLauncher({
-    // agentId "kimi"：per-launch relay 的 auto 路由、usage journal 行与
+    // agentId "kimi"：per-launch relay 的 usage journal 行与
     // session 上报都归到 kimi 端点，不再落进 claude 桶。
     startRelay: deps.startRelay ?? connectResidentRelay,
     buildEnv: deps.buildEnv ?? buildKimiLauncherEnv,

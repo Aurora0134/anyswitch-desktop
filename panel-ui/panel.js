@@ -388,10 +388,7 @@ async function api(method, path, body, signal) {
     // 环境真跑，桩里只有固定名单上的函数。
     if (typeof bindMsBarResize === "function") bindMsBarResize();
     loadAutostartState();
-    // 首刷预加载：链配置 + 路由链运行时必须在第一次 agents 渲染（1s 轮询）
-    // 之前落地，否则胶囊标记只能靠 loading 守卫抑制（直连样式一帧）。
-    // 并行拉取，二者互不阻塞；失败各自走下一轮轮询重试。
-    await Promise.allSettled([refreshRouteChainsCache(), refreshRouteRuntimeCache()]);
+    await refreshRouteChainsCache();
     const firstStatus = startStatusPolling();
     // 自动同步失败上屏：3s 轮询，独立启动不阻塞开屏 ready。
     startSyncStatusPolling();
@@ -803,7 +800,7 @@ async function api(method, path, body, signal) {
   // 「Agent 装在本机」由环境检测判定（与关于页、终端「+」菜单同一真值源）：
   // 任一形态（CLI/桌面）检测到即算在，全部形态都未找到才算不在，任一形态检测
   // 出错按在（fail-open——宁可多显示，也不能把真实存在的 Agent 藏掉）。
-  // 看板卡、设置-抗截断端点钮、设置-自动路由瓦片、会话筛选都从这里取数；
+  // 看板卡、设置-抗截断端点钮、设置-模型映射、会话筛选都从这里取数；
   // skills / presets 两页的端点清单由服务端按同一判定过滤下发，不在这里管。
   // 快照写一份进 localStorage，供 panel.html 的 panelHiddenAgentsPrepaint
   // 在首绘前把未安装的看板卡直接画没（否则每次刷新都先闪 9 张再收）。
@@ -1020,7 +1017,6 @@ async function api(method, path, body, signal) {
     writeInstalledAgentsSnapshot(ids);
     applyAgentCardVisibility(ids);
     if (rebuildKeepAliveButtons) rebuildKeepAliveButtons(); // 设置-抗截断端点钮（幂等重建）
-    renderRouteChains();                // 设置-自动路由瓦片墙
     sessEpOptionsKey = "";              // 会话筛选下拉按新可见集重算
     refreshSessEndpointOptions();
     renderSessErrBanner();              // 会话页端点错误横幅同口径重算
@@ -1052,9 +1048,9 @@ async function api(method, path, body, signal) {
   loadInstalledAgentIds();
 
   // ── B1 卡片渲染指纹：数据没变就整卡跳过，不碰 DOM ──
-  // 指纹 = routeChainsVer/msModelsCacheVer/routeRuntimeVer/sparkWindowPoints
+  // 指纹 = routeChainsVer/msModelsCacheVer/sparkWindowPoints
   // + JSON.stringify(agent)。routeChainsVer 由链配置引用变化驱动（R9：Store tab
-  // 改链后 storeState.routingChains 换引用即失配，切回看板另有清表+补刷兜底）。
+  // 改链后 storeState.modelMappings 换引用即失配，切回看板另有清表+补刷兜底）。
   const agentRenderFp = {};
   // 最近一次 /api/agents 的 payload：看板侧活跃真值流（boardActivityApplyFrame）按它
   // 定位要改的端点/实例行。随每次轮询整体换引用；SSE 渲染只改字段、不换引用，
@@ -1062,7 +1058,6 @@ async function api(method, path, body, signal) {
   let lastBoardAgents = [];
   let routeChainsVer = 0;
   let msModelsCacheVer = 0;
-  let routeRuntimeVer = 0;
   let lastBoardChainsRef = null;
 
   // 端点 id ↔ 卡内折叠前缀：zc/cc 是历史简称，其余端点同 id。
@@ -1086,8 +1081,7 @@ async function api(method, path, body, signal) {
   };
 
   function syncRouteChainsVer() {
-    const chains = (storeState && Array.isArray(storeState.routingChains))
-      ? storeState.routingChains : routeChainsCache;
+    const chains = boardMappings();
     if (chains !== lastBoardChainsRef) { lastBoardChainsRef = chains; routeChainsVer += 1; }
   }
 
@@ -1148,7 +1142,7 @@ async function api(method, path, body, signal) {
   }
 
   function renderIfChanged(id, agent, render) {
-    const fp = routeChainsVer + "/" + msModelsCacheVer + "/" + routeRuntimeVer
+    const fp = routeChainsVer + "/" + msModelsCacheVer
       + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "|" + JSON.stringify(agent);
     if (agentRenderFp[id] === fp) return;
     agentRenderFp[id] = fp;
@@ -1245,8 +1239,6 @@ async function api(method, path, body, signal) {
         if (grok) renderIfChanged("grok", grok, () => renderGrok(grok));
         if (workbuddy) renderIfChanged("workbuddy", workbuddy, () => renderWorkbuddy(workbuddy));
         if (mcode) renderIfChanged("mcode", mcode, () => renderMcode(mcode));
-        // 左栏路由链卡：随 1s 轮询刷退避倒计时，结构指纹闸控 DOM 重建
-        renderRouteChainBoard();
         // 看板内容已真实：通知设置页主题镜像补拍恢复路径下那张空壳快照（一次性）
         notifyBoardRendered();
         // 落数据重播入屏揭示：无开屏层遮挡时（普通刷新、关开屏、开屏兜底超时已退场）
@@ -1842,122 +1834,38 @@ async function api(method, path, body, signal) {
     return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : Math.round(ms) + "ms";
   }
 
-  // ── 看板路由链状态的数据缓存 ──
-  // msModelsCache = 最近一次 stability 行（节点灯色的数据源，随 15s 轮询刷新）；
-  // routeChainsCache/routeNodeInfoCache = 端点链配置与节点显示名映射（60s TTL：
-  // 链配置低频变化，避免每 15s 全量重拉 store；Store tab 编辑链后经
-  // boardRoutingChains 的 storeState 优先读取立即生效，不等 TTL）。
-  let msModelsCache = [];
-  let routeChainsCache = null;
-  let routeVirtualModelsCache = null;
-  let routeChainsFetchedAt = 0;
-  let routeNodeInfoCache = null; // { providers: Map<id,name>, pools: Map<id,name> }
-  const ROUTE_CHAINS_CACHE_TTL_MS = 60000;
-
+  // 看板只需映射和来源名称。设置修改完成后优先使用同一笔本地状态。
+  let mappingCache = [];
+  let routeNodeInfoCache = null;
+  let mappingsFetchedAt = 0;
   async function refreshRouteChainsCache() {
-    const now = Date.now();
-    if (routeChainsCache !== null && now - routeChainsFetchedAt < ROUTE_CHAINS_CACHE_TTL_MS) return;
+    if (Date.now() - mappingsFetchedAt < 60000) return;
     try {
-      const res = await api("GET", "/api/store/state");
-      routeChainsCache = Array.isArray(res.routingChains) ? res.routingChains : [];
-      routeVirtualModelsCache = Array.isArray(res.virtualModels) ? res.virtualModels : [];
+      const res = await api("GET", "/api/store/board-state");
+      if (!res.storeOk) return;
+      mappingCache = res.modelMappings || [];
       routeNodeInfoCache = {
-        providers: new Map(((res && res.providers) || []).map((p) => [p.id, p.displayName || p.id])),
-        pools: new Map(((res && res.pools) || []).map((pl) => [pl.id, pl.displayName || pl.id])),
+        providers: new Map(Object.entries(res.providerNames || {})),
+        pools: new Map(Object.entries(res.poolNames || {})),
       };
-      routeChainsFetchedAt = now;
-    } catch { /* 保留旧缓存，下轮再试 */ }
+      mappingsFetchedAt = Date.now();
+    } catch { /* 下轮轮询重试 */ }
   }
 
-  // 路由链运行时态（链粘性位置 node+model / 退避起始点 since / 重试间隔），
-  // 供左栏路由链卡定位当前跳与倒计时。15s TTL 跟随监测页轮询节奏（fetchedAt
-  // 先行置位，失败也节流）。
-  //
-  // 端点卡胶囊的 auto 标记不读本缓存（按 rt.current 匹配=「下一跳位置」，会把
-  // 行走服务中的模型漏标、把直连同 model 误标）。胶囊改用条目自身的服务归因
-  //（activeTargets.autoCount / lastViaAuto，与胶囊模型名同源），见
-  // autoRouteMarkForTarget。本缓存只剩路由链卡一个消费者。
-  let routeRuntimeCache = null;
-  let routeRuntimeState = "loading";
-  let routeRuntimeFetchedAt = 0;
-  const ROUTE_RUNTIME_CACHE_TTL_MS = 15000;
-
-  async function refreshRouteRuntimeCache() {
-    const now = Date.now();
-    if (now - routeRuntimeFetchedAt < ROUTE_RUNTIME_CACHE_TTL_MS) return;
-    routeRuntimeFetchedAt = now;
-    try {
-      const res = await api("GET", "/api/route-chain/runtime");
-      routeRuntimeCache = (res && res.endpoints) || null;
-      routeRuntimeState = "ok";
-      routeRuntimeVer += 1; // B1：成功刷新
-    } catch {
-      routeRuntimeCache = null;
-      routeRuntimeState = "absent"; // 端点 404 / 拉取失败：按旧版退化口径
-      routeRuntimeVer += 1; // B1：置 null 也是状态变化，同样须失配
-    }
+  function boardMappings() {
+    return mappingCache;
   }
 
-  // 链配置读取：Store tab 已拉过 storeState 时优先（编辑后即时生效），否则用看板 60s 缓存
-  function boardRoutingChains() {
-    if (storeState && Array.isArray(storeState.routingChains)) return storeState.routingChains;
-    return routeChainsCache || [];
+  function mappingMarkForTarget(target) {
+    if (!target.viaAuto || !target.chainKey) return "";
+    const mapping = boardMappings().find((m) => m.name === target.chainKey);
+    if (!mapping) return target.chainKey + " · 模型映射";
+    if (mapping.rule === "balance") return mapping.name + " · 负载分流";
+    const index = mapping.chain.findIndex((m) => m.node === target.providerId && m.model === target.model);
+    return mapping.name + " · 顺序回退" + (index < 0 ? "" : ` · 第 ${index + 1}/${mapping.chain.length} 个节点`);
   }
 
-  function boardVirtualModels() {
-    if (storeState && Array.isArray(storeState.virtualModels)) return storeState.virtualModels;
-    return routeVirtualModelsCache || [];
-  }
-
-  // 按链身份取链配置：端点链的键是端点 id（routingChains[].endpointId），虚拟模型链
-  // 的键是模型名（virtualModels[].name）——两者同一个命名空间，服务归因的 chainKey
-  // 报的就是这个键。同一（渠道,模型）可同时出现在端点链和虚拟模型链里（例如
-  // demo-pool/kimi-k3），所以位次必须按「服务它的那条链」数，不能按端点猜。
-  function boardChainByKey(chainKey) {
-    if (typeof chainKey !== "string" || !chainKey) return null;
-    const endpointChain = boardRoutingChains().find((c) => c && c.endpointId === chainKey);
-    if (endpointChain && Array.isArray(endpointChain.chain) && endpointChain.chain.length > 0) {
-      return endpointChain.chain;
-    }
-    const virtualModel = boardVirtualModels().find((m) => m && m.name === chainKey);
-    if (virtualModel && Array.isArray(virtualModel.chain) && virtualModel.chain.length > 0) {
-      return virtualModel.chain;
-    }
-    return null;
-  }
-
-  // 「启用自动路由」判定（语义=该端点正在用 auto 工作）：端点配了链 且 启用
-  // 开关开（entry.enabled !== false；getState 显式下发布尔，缺省=开）且端点
-  // 进程在运行（status === "running"）。开关本身就是「正在用 auto 工作」的
-  // 声明，不再看活跃/最近模型；命中返回链，供胶囊 auto 标记（renderModelBadges）
-  // 判定流量来源，否则返回 null，胶囊保持直连样式。
-  //
-  // 只作旧 relay 的退化来源：新 relay 在归因里直接给 chainKey（服务它的那条链，
-  // 虚拟模型链也算），胶囊按 chainKey 定位，不靠端点自己的链去猜。
-  function agentUsingAutoRoute(agentId, st) {
-    const entry = boardRoutingChains().find((c) => c.endpointId === agentId);
-    const chain = entry && Array.isArray(entry.chain) ? entry.chain : null;
-    if (!chain || !chain.length) return null;
-    if (entry.enabled === false) return null;
-    if (!st || st.status !== "running") return null;
-    return chain;
-  }
-
-  // 胶囊 auto 标记判定（按服务归因，不读链位置快照）：
-  // viaAuto 由胶囊条目自身的归因字段给出（activeTargets.autoCount / lastViaAuto，
-  // 与胶囊模型名同源——都来自成员宣布时的服务归因），表示「这个模型正在/最近
-  // 经 auto 链服务」。位次按（渠道,模型）在链配置里精确定位；链已重编辑找不到
-  // 配位时返回 cur:-1（仍挂标，title 不带位次）。runtime 的 current 是链粘性
-  // 位置（下一跳起点），与「正在服务什么」是两回事，那是左栏路由链卡的职责。
-  function autoRouteMarkForTarget(chain, providerId, modelName, viaAuto) {
-    if (!viaAuto || !chain || !modelName) return null;
-    const cur = chain.findIndex((it) => it.node === providerId && it.model === modelName);
-    return { cur, total: chain.length };
-  }
-
-  // 虚拟模型 "auto" 是自动路由的路由胶水，不是任何渠道上的真实模型。没有渠道
-  // 配对的 auto 条目没有可展示身份，不该上屏：旧 relay（未重启的 per-launch 中
-  // 继）与预检失败的请求都会送来这种条目，胶囊必须丢弃它而不是把 auto 当模型名。
+  // 未重启的旧 relay 可能上报无渠道的 auto 占位符，展示时过滤掉。
   function hasDisplayIdentity(providerId, model) {
     if (typeof model !== "string" || !model) return false;
     return !(model === "auto" && !providerId);
@@ -1966,7 +1874,7 @@ async function api(method, path, body, signal) {
   // 胶囊数据整形：新 relay 快照带 activeTargets（渠道×模型复合账本）→ 逐条出
   // 双段胶囊（同名模型跨渠道不再坍缩为一颗）；活跃账本为空但 lastModel 在 →
   // 最近灰胶囊携带 lastProvider/lastViaAuto 来源。旧 relay 无该字段时退化为
-  // 旧 activeModels/currentModel 名单（单段、无 auto 标记）——panel.html 热读
+  // 旧 activeModels/currentModel 名单（单段、无映射标记）——panel.html 热读
   // 而 relay 未重启的窗口期按旧口径渲染，不报错不误标。
   //
   // chainKey 随条目透传（与 viaAuto 同源）：它是「服务这条请求的链」的键，位次要按
@@ -2002,7 +1910,7 @@ async function api(method, path, body, signal) {
   }
 
   // 胶囊文案：渠道显示名经 routeNodeName（池 id 先 pools 后 providers）；
-  // 虚拟 auto 与无渠道维度的条目保持单段，绝不出现「渠道/auto」伪配对。
+  // 旧 auto 占位符与无渠道维度的条目保持单段，绝不出现「渠道/auto」伪配对。
   function capsuleLabel(providerId, model) {
     if (!providerId || model === "auto") return model;
     return `${routeNodeName(providerId)}/${model}`;
@@ -2010,28 +1918,21 @@ async function api(method, path, body, signal) {
 
   // 端点卡胶囊区：永远渲染真实模型胶囊（活跃绿 / 最近灰），按（渠道,模型）复合
   // 键去重并双段上屏（A/a 与 B/a 各一颗）；条目自身的服务归因（viaAuto）命中时
-  // 改挂 badge-auto（紫色相 + auto 角标 + title 位次），直连胶囊保持原样。
-  //
-  // 位次按条目自带的 chainKey 去对应链里数（端点链与虚拟模型链同口径）；旧 relay
-  // 没有 chainKey 时退回端点自己的链（原口径），两条路径都取不到链就不挂标。
+  // 映射角标只取实际请求归属，分流不显示位次。
   function renderModelBadges(listEl, agentId, st) {
     listEl.innerHTML = "";
-    const fallbackChain = agentUsingAutoRoute(agentId, st);
     const running = Boolean(st && st.status === "running");
     const seen = new Set();
     for (const t of capsuleTargetList(st)) {
       const key = (t.providerId || "") + "\u0000" + t.model;
       if (seen.has(key)) continue;
       seen.add(key);
-      const chain = boardChainByKey(t.chainKey) || fallbackChain;
-      // 端点在跑才挂 auto 标（与旧口径一致）：停掉的卡只剩「最近」灰胶囊，不把
-      // 历史链服务说成正在使用。
-      const mark = running ? autoRouteMarkForTarget(chain, t.providerId, t.model, t.viaAuto) : null;
+      const mark = running && mappingMarkForTarget(t);
       const b = document.createElement("span");
       b.className = "badge " + (mark ? "badge-auto" : t.active ? "badge-accent" : "badge-neutral");
       b.innerHTML = (t.active ? `<i class="lamp lamp-green"></i> 活跃: ` : "最近: ")
-        + escapeHtml(capsuleLabel(t.providerId, t.model)) + (mark ? ` <em class="badge-auto-tag">auto</em>` : "");
-      if (mark) b.title = mark.cur >= 0 ? `自动路由链 · 第 ${mark.cur + 1}/${mark.total} 跳` : "自动路由链";
+        + escapeHtml(capsuleLabel(t.providerId, t.model)) + (mark ? ` <em class="badge-auto-tag">映射</em>` : "");
+      if (mark) b.title = mark;
       listEl.appendChild(b);
     }
   }
@@ -2043,12 +1944,10 @@ async function api(method, path, body, signal) {
     const list = $("msList");
     const emptyEl = $("msEmpty");
     if (!list) return;
-    refreshRouteChainsCache(); // 顺带维持链配置缓存（TTL 闸控实际请求，fire-and-forget）
-    refreshRouteRuntimeCache(); // 同上：路由链运行时态（路由链卡当前跳/倒计时数据源）
+    refreshRouteChainsCache(); // 顺带维持映射缓存（TTL 闸控实际请求，fire-and-forget）
     try {
       const res = await api("GET", "/api/model-stability");
       const models = res && Array.isArray(res.models) ? res.models : [];
-      msModelsCache = models;
       msModelsCacheVer += 1; // B1：灯色数据源变了，卡片指纹须失配
       renderModelStability(models, res && res.generatedAt);
     } catch {
@@ -2325,7 +2224,7 @@ async function api(method, path, body, signal) {
       $("ccActiveTag").hidden = !isGenerating;
 
       const ccLastModelTag = $("ccLastModelTag");
-      // 卡头与胶囊同源：胶囊能显示什么，卡头就显示什么（虚拟模型 auto 已被
+      // 卡头与胶囊同源：胶囊能显示什么，卡头就显示什么（旧中继的 auto 占位符已被
       // capsuleTargetList 过滤掉），两者不会各说各话。没有可展示身份时按既有
       // 语义显示「待命」。
       const capsuleLabels = capsuleTargetList(c).map((t) => capsuleLabel(t.providerId, t.model));
@@ -3770,7 +3669,7 @@ async function api(method, path, body, signal) {
 
     const baseName = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || "";
     const COUNT_LABELS = [
-      ["providers", "渠道"], ["pools", "号池"], ["routingChains", "路由链"],
+      ["providers", "渠道"], ["pools", "号池"], ["modelMappings", "模型映射"],
       ["presets", "预设"], ["skillDirs", "Skills"], ["credentials", "密钥"],
     ];
     const countsText = (counts = {}) =>
@@ -5766,7 +5665,7 @@ async function api(method, path, body, signal) {
 
   // 主题预览 = 真实看板镜像：克隆看板页当前 DOM（导航 + telemetry-view），剥 id
   // 防重复 id 被全局 $() 命中；看板本体的 hidden 只是被设置视图顶掉，须从克隆根上
-  // 去掉，元素级 hidden（路由链卡/错误横幅等）是真实显隐态，保留。快照随进主题子页
+  // 去掉，元素级 hidden（错误横幅等）是真实显隐态，保留。快照随进主题子页
   // 抓一次即冻结——预览看样式不看数据；主题/亮暗切换经全局 token 即时作用于镜像。
   // 「自定义主题」窗口的窗内预览复用同一构造（captureMirrorInto），token 改注预览
   // 容器作用域。两个调用方（设置页的 captureSettingsMirror 与 initWallpaper 的预览
@@ -5983,7 +5882,7 @@ async function api(method, path, body, signal) {
       switchView("settings");
     };
 
-    // 子 tab：通用 / 自动路由 / 主题 / 关于；主动进入设置固定落「通用」，刷新恢复回到离开前那一个。
+    // 子 tab：通用 / 模型路由映射 / 主题 / 关于；主动进入设置固定落「通用」，刷新恢复回到离开前那一个。
     const about = createAboutController({ request: api, doc: document, notify: toast });
     // 观察者接线：关于页在跟踪自更新 run 时，完成提示与换装接管归它，观察者让位。
     selfUpdateWatcher.setAboutProbe(about.selfUpdateTracking);
@@ -6029,7 +5928,7 @@ async function api(method, path, body, signal) {
         captureSettingsMirror();
         mirrorAwaitRender = true;
       }
-      // 「自动路由」的配置数据与渠道页同源（store state），进 tab 即刷新一次，
+      // 「模型路由映射」的配置数据与渠道页同源（store state），进 tab 即刷新一次，
       // 与渠道页每次切入都刷新同语义；渲染在 doRefreshStoreState 内统一完成。
       if (which === "route") refreshStoreState();
       // 「通用」的档位映射下拉同样以 store state 为源：进子页即刷新并在数据落地后
@@ -6313,23 +6212,11 @@ async function api(method, path, body, signal) {
       }
     }
 
-    // 下拉选项 = 中继此刻真的认得的模型全集 + 首项「不接管」：先是 Anyswitch
-    // 自建的虚拟模型（它们不在渠道目录里，却是中继真认得的模型），其后是与
-    // 「自动路由」同源的 storeRows()（号池按合并行出、成员行不重复出现），成员
-    // 并集即该池的可见目录；值就是中继的完整模型名，卡面上只见「[渠道名] 模型
-    // 显示名」与「[Anyswitch] 虚拟模型名」——anthropic/ 前缀只是骗过 Claude Code
-    // 目录过滤的线上身份，不进任何用户可读文本（统计页剥前缀是同一口径）。渠道
-    // 增删后重进「通用」即随 store state 一起刷新。已存的值不在候选集时（渠道已删/
-    // 模型下架/虚拟模型已删或已停用）补一项「已失效」如实显示——与链编辑器「已保存
-    // 但目录里消失的模型补入选项」同一口径。
+    // 目录与中继使用相同的映射名称。已失效的档位仍显示原选择。
     function renderClaudeTierOptions() {
       const seen = new Set();
       const base = [`<option value="">不接管</option>`];
-      // 虚拟模型（Anyswitch 自建的命名路由链）：目录 id 与 auto 同造法
-      // 「anthropic/<名字>」——前缀段内无 '/'，永不与真 wire id 相撞，中继按它
-      // 自己的链路由。准入口径与中继同源：启用中且链非空——停用或空链的模型不在
-      // 中继目录里，选中它必然失败。
-      for (const vm of storeVirtualModels()) {
+      for (const vm of storeMappings()) {
         const name = vm && typeof vm.name === "string" ? vm.name : "";
         if (!name) continue;
         if (vm.enabled === false) continue;
@@ -8125,7 +8012,7 @@ async function api(method, path, body, signal) {
       ...terminalWorkTime(inst.activeDurationMs),
       requestCount: typeof inst.requests === "number" ? inst.requests : 0,
       // 实例身份（reporter 快照的 model/providerId，null 直至上报）：实况行
-      // 「谁在服务」的首选数据源，auto 链缺位时回落路由当前跳。聚合端点的
+      // 「谁在服务」的首选数据源，按实际响应归属显示。聚合端点的
       // <endpoint>-global 汇总行用 currentModel/currentProvider 命名同一份
       // 身份，实例行的字段名优先；请求间隙 current* 归 null 时再回落 last*，
       // 「最近由谁服务」仍说得出话；三者都缺才留空。
@@ -8142,55 +8029,11 @@ async function api(method, path, body, signal) {
     };
   }
 
-  // 「当前确实在自动路由」vs「只配了链」：runtime 对每条启用链都下发条目
-  //（current 缺省为链首、lamps 全灰时把链首强制点亮），所以「有条目」只证明
-  // 配了链。真实走过链的证据只有两样——positions = 本 process 里链机制记过的
-  // 粘性位置（首个请求走完 noteSuccess 就记下），红灯 = 节点已被降级退避
-  //（CHAIN_DEMOTE_AFTER_FAILURES 次连续失败）。一样都没有 = 本次启动没人走
-  // 过这条链：视为「不在自动路由」，不拿配置链冒充态。
-  function terminalAutoRouteLive(rt) {
-    if (!rt) return false;
-    if (Array.isArray(rt.positions) && rt.positions.length > 0) return true;
-    return Array.isArray(rt.lamps) && rt.lamps.includes("red");
-  }
-
-  // 路由链运行态：链配置给节点序列（含各跳属性），运行快照给当前跳与不可用
-  // 节点。证据收口在这里——端点未配启用链、runtime 缺位、或只有配置没有本次
-  // 运行的路由证据（terminalAutoRouteLive）一律空链；实况行归属
-  //（terminalServingLabel）只在实例身份缺位（auto 链）时取当前跳作后备，
-  // 普通终端无 agent 归属在 enrich 处就已给空链。
-  function terminalRouteForEndpoint(endpointId, chains, runtimeCache) {
-    const entry = (Array.isArray(chains) ? chains : []).find(
-      (item) => item && item.endpointId === endpointId && Array.isArray(item.chain) && item.chain.length > 0 && item.enabled !== false,
-    );
-    if (!entry) return { route: [], routeCurrent: 0 };
-    const rt = runtimeCache && typeof runtimeCache === "object" ? runtimeCache[endpointId] : null;
-    if (!terminalAutoRouteLive(rt)) return { route: [], routeCurrent: 0 };
-    const route = entry.chain.map((node, index) => ({
-      node: node.node,
-      model: node.model,
-      ...(Array.isArray(rt?.lamps) && rt.lamps[index] === "red" ? { state: "failed" } : {}),
-    }));
-    let routeCurrent = 0;
-    if (rt?.current) {
-      const idx = entry.chain.findIndex((node) => node.node === rt.current.node && node.model === rt.current.model);
-      if (idx >= 0) routeCurrent = idx;
-    }
-    return { route, routeCurrent };
-  }
-
-  // 实况行「谁在服务」标签：优先实例身份（metrics.model/providerId，看板胶囊
-  // 同一口径 routeNodeName/模型名），缺位或虚拟 auto 时回落路由当前跳——auto
-  // 链的真实服务方只在路由运行态里。两头都没有 = 没有可说的服务方，归空串。
+  // 终端显示实际服务的模型，避免用下次将尝试的节点冒充本次结果。
   function terminalServingLabel(session) {
     const usable = (providerId, model) => hasDisplayIdentity(providerId, model) && model !== "auto";
     const metrics = session?.metrics;
     if (metrics && usable(metrics.providerId, metrics.model)) return capsuleLabel(metrics.providerId, metrics.model);
-    const route = Array.isArray(session?.route) ? session.route : [];
-    if (route.length > 0) {
-      const hop = route[Math.max(0, Math.min(session.routeCurrent ?? 0, route.length - 1))];
-      if (hop && usable(hop.node, hop.model)) return capsuleLabel(hop.node, hop.model);
-    }
     return "";
   }
 
@@ -11331,8 +11174,6 @@ async function api(method, path, body, signal) {
   const TERMINAL_AGGREGATE_ONLY_ENDPOINTS = new Set(["zcode"]);
 
   function enrichTerminalSessions(agentsPayload) {
-    const chains = boardRoutingChains();
-    const runtime = routeRuntimeState === "ok" ? routeRuntimeCache : null;
     for (const session of Object.values(terminalBackendSessions)) {
       if (!session?.backend) continue;
       const agent = session.agent || null;
@@ -11369,12 +11210,6 @@ async function api(method, path, body, signal) {
       session.memberInstanceIds = instance && agent && Array.isArray(instance.memberPids) && instance.memberPids.length > 0
         ? instance.memberPids.map((pid) => `${agent.endpointId}-${pid}`)
         : null;
-      const endpointId = agent ? agent.endpointId : aggregateSource?.endpointId;
-      const { route, routeCurrent } = endpointId
-        ? terminalRouteForEndpoint(endpointId, chains, runtime)
-        : { route: [], routeCurrent: 0 };
-      session.route = route;
-      session.routeCurrent = routeCurrent;
     }
   }
 
@@ -11417,7 +11252,6 @@ async function api(method, path, body, signal) {
       //（渲染层口径见 maybeAutoReviveTerminalSession），读数渲染随后照常跟进。
       rearmTerminalAutoRevive();
       maybeAutoReviveTerminalSession();
-      await refreshRouteRuntimeCache();
       const agentsData = await api("GET", "/api/agents").catch(() => null);
       terminalAgentsPayload = agentsData?.agents ?? null;
       enrichTerminalSessions(agentsData?.agents ?? null);
@@ -17759,7 +17593,7 @@ async function api(method, path, body, signal) {
 
   // 看板变体入场：容器整体淡入
   // 上浮 10px 立即开始；可见 .panel-card 按视觉顺序逐张阶梯——首卡（服务状态）用 scale
-  // 变奏、延迟 100ms，其余淡入+上浮、延迟 150ms+i×40ms。隐藏卡（如无链时的路由链卡）
+  // 变奏、延迟 100ms，其余淡入+上浮、延迟 150ms+i×40ms。隐藏卡
   // 跳过不占延迟位；播完即清，1s 轮询只更新卡片内容不重建节点，不会打断动画。
   function playBoardEnter(view) {
     view.classList.remove("board-enter");
@@ -20644,6 +20478,7 @@ async function api(method, path, body, signal) {
   function applyStoreState(res) {
     const firstLoad = storeState === null;
     storeState = res;
+    mappingCache = res.modelMappings ?? [];
     if (firstLoad && !storeSelection.size) {
       const first = storeRows()[0];
       if (first) {
@@ -20677,7 +20512,7 @@ async function api(method, path, body, signal) {
       if (stab) storeAvailability = buildStoreAvailability(stab.models);
       applyStoreState(res);
       renderStoreOverview();
-      renderRouteChains();
+      renderModelMappings();
       renderStoreList();
       renderStoreDetail();
     } catch (e) {
@@ -20686,7 +20521,7 @@ async function api(method, path, body, signal) {
   }
 
   // 逐渠道刷完即时上屏：只取渠道状态，只重渲与模型缓存有关的两处（总览计数、
-  // 详情卡模型列表）。列表行只含显示名/凭据徽标/可用性与 TTFT、路由链与模型缓存
+  // 详情卡模型列表）。列表行只含显示名/凭据徽标/可用性与 TTFT、模型映射与模型缓存
   // 无关，都不重渲——省掉整列表重建和一次用不上的稳定性拉取。仍走同一条串行链，
   // 免得与整轮全量重渲交错时旧响应盖新状态。
   function refreshStoreModelsView() {
@@ -21917,7 +21752,7 @@ async function api(method, path, body, signal) {
         lastTail = `${resHtml}${prog}`;
         if (!wholeLabel) setStoreRefreshStatus("正在刷新..", "busy", lastTail);
       }
-      // 收尾：先撤在途标记，这次全量重渲负责消费本轮新增高光，并让列表行/路由链归位
+      // 收尾：先撤在途标记，这次全量重渲负责消费本轮新增高光，并让列表行和模型映射归位
       storeRefreshInFlight = false;
       await refreshStoreState();
       // 本轮确有增减才挂「查看差异」小字：联动两个出口（状态小字与离页 toast）。失败
@@ -22463,7 +22298,7 @@ async function api(method, path, body, signal) {
   }
 
   function confirmDeleteProvider(p) {
-    const routed = endpointsRoutingThroughNodes(p.id);
+    const routed = mappingsUsingNodes(p.id);
     showSkillsModal({
       title: `删除渠道 ${p.displayName}`,
       danger: true,
@@ -22471,7 +22306,7 @@ async function api(method, path, body, signal) {
       bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
         将从渠道管理删除渠道 <b>${escapeHtml(p.id)}</b>（${p.modelCount} 个有效模型），
         并删除它在主机上的加密凭据。<br>
-        ${routed.length ? `以下端点的自动路由包含该渠道：${escapeHtml(routed.join("、"))}。删除后会从这些自动路由中移除对应节点。<br>` : ""}
+        ${routed.length ? `以下映射包含该渠道：${escapeHtml(routed.join("、"))}。删除后会从这些映射中移除对应节点。<br>` : ""}
         凭据删除是唯一不可恢复的步骤；渠道删除失败时凭据会原样保留。</div>`,
       onConfirm: async () => {
         await storeAction("/api/store/delete", { id: p.id },
@@ -22491,7 +22326,7 @@ async function api(method, path, body, signal) {
     const pool = storePools().find((pl) => pl.id === p.poolId);
     const poolName = pool?.displayName || p.poolId;
     const dissolving = (pool?.members?.length ?? 2) <= 2;
-    const routed = endpointsRoutingThroughNodes(dissolving ? [p.id, p.poolId] : [p.id]);
+    const routed = mappingsUsingNodes(dissolving ? [p.id, p.poolId] : [p.id]);
     showSkillsModal({
       title: `删除渠道 ${p.displayName}`,
       danger: true,
@@ -22500,7 +22335,7 @@ async function api(method, path, body, signal) {
         将从渠道管理删除渠道 <b>${escapeHtml(p.id)}</b>（${p.modelCount} 个有效模型），
         并删除它在主机上的加密凭据。<br>
         该渠道属于号池 <b>${escapeHtml(poolName)}</b>，删除后会自动移出号池${dissolving ? "；号池只剩 1 个成员，将一并解除" : ""}。<br>
-        ${routed.length ? `以下端点的自动路由包含${dissolving ? "该渠道与所在号池" : "该渠道"}：${escapeHtml(routed.join("、"))}。删除后会从这些自动路由中移除对应节点。<br>` : ""}
+        ${routed.length ? `以下映射包含${dissolving ? "该渠道与所在号池" : "该渠道"}：${escapeHtml(routed.join("、"))}。删除后会从这些映射中移除对应节点。<br>` : ""}
         凭据删除是唯一不可恢复的步骤；渠道删除失败时凭据会原样保留。</div>`,
       onConfirm: async () => {
         await storeAction("/api/store/delete", { id: p.id },
@@ -22555,14 +22390,14 @@ async function api(method, path, body, signal) {
 
   // 解除号池：仅删 pools 条目，成员渠道与凭据原样保留
   function confirmDissolvePool(row) {
-    const routed = endpointsRoutingThroughNodes(row.id);
+    const routed = mappingsUsingNodes(row.id);
     showSkillsModal({
       title: `解除号池 ${row.displayName}`,
       confirmText: "解除号池",
       bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
         号池 <b>${escapeHtml(row.id)}</b> 解除后，成员渠道 ${row.members.map((m) => `<b>${escapeHtml(m.id)}</b>`).join("、")}
         退回各自独立渠道状态；渠道、模型与凭据均保留。<br>
-        ${routed.length ? `以下端点的自动路由包含该号池：${escapeHtml(routed.join("、"))}。解除后会从这些自动路由中移除该号池节点。` : ""}</div>`,
+        ${routed.length ? `以下映射包含该号池：${escapeHtml(routed.join("、"))}。解除后会从这些映射中移除该号池节点。` : ""}</div>`,
       onConfirm: async () => {
         await storeAction("/api/store/pool/delete", { poolId: row.id },
           (r) => `已解除号池：${row.displayName}${routeChainPrunedNote(r.prunedChains)}`);
@@ -22572,7 +22407,7 @@ async function api(method, path, body, signal) {
 
   // 删除号池（两步语义）：先解除号池，再逐个删除成员渠道及凭据
   function confirmDeletePool(row) {
-    const routed = endpointsRoutingThroughNodes([row.id, ...row.members.map((m) => m.id)]);
+    const routed = mappingsUsingNodes([row.id, ...row.members.map((m) => m.id)]);
     showSkillsModal({
       title: `删除号池 ${row.displayName}`,
       danger: true,
@@ -22580,7 +22415,7 @@ async function api(method, path, body, signal) {
       bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
         将<b>先解除号池</b> ${escapeHtml(row.id)}，再逐个删除 ${row.members.length} 个成员渠道及其凭据文件：<br>
         ${row.members.map((m) => `· ${escapeHtml(m.id)}（${m.modelCount} 个有效模型）`).join("<br>")}<br>
-        ${routed.length ? `以下端点的自动路由包含其中的渠道或号池：${escapeHtml(routed.join("、"))}。删除后会从这些自动路由中移除对应节点。<br>` : ""}
+        ${routed.length ? `以下映射包含其中的渠道或号池：${escapeHtml(routed.join("、"))}。删除后会从这些映射中移除对应节点。<br>` : ""}
         凭据删除是唯一不可恢复的步骤。</div>`,
       onConfirm: async () => {
         await deletePoolAndMembers(row);
@@ -22621,7 +22456,7 @@ async function api(method, path, body, signal) {
     const rows = [...storeSelection].map((id) => storeRows().find((r) => r.id === id)).filter(Boolean);
     const poolRows = rows.filter((r) => r.kind === "pool");
     const providerIds = storeSelectionProviders();
-    const routed = endpointsRoutingThroughNodes([...new Set(rows.flatMap((r) => r.kind === "pool" ? [r.id, ...r.members.map((m) => m.id)] : [r.id]))]);
+    const routed = mappingsUsingNodes([...new Set(rows.flatMap((r) => r.kind === "pool" ? [r.id, ...r.members.map((m) => m.id)] : [r.id]))]);
     const lines = rows.map((r) => r.kind === "pool"
       ? `· 号池 ${escapeHtml(r.displayName)}（${r.members.length} 个成员渠道将一并删除）`
       : `· 渠道 ${escapeHtml(r.id)}`);
@@ -22632,7 +22467,7 @@ async function api(method, path, body, signal) {
       bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
         ${lines.join("<br>")}<br>
         ${poolRows.length ? "号池将先解除再逐个删除成员渠道；" : ""}共删除 ${providerIds.length} 个渠道及其凭据文件，
-        ${routed.length ? `<br>以下端点的自动路由包含其中的渠道或号池：${escapeHtml(routed.join("、"))}。删除后会从这些自动路由中移除对应节点。` : ""}
+        ${routed.length ? `<br>以下映射包含其中的渠道或号池：${escapeHtml(routed.join("、"))}。删除后会从这些映射中移除对应节点。` : ""}
         凭据删除是唯一不可恢复的步骤。</div>`,
       onConfirm: async () => {
         const failed = [];
@@ -22967,90 +22802,60 @@ async function api(method, path, body, signal) {
     }
   }
 
-  // ── 路由链（自动路由）：设置页「自动路由」子 tab 瓦片墙 + 链编辑器弹窗 ──
-  // 数据 = getState 下发的 routingChains: [{endpointId, chain:[{node,model}...]}]；
-  // node 为渠道或号池 id（池优先），model 为绑定上游模型。保存/删除走
-  // /api/store/route-chain/save|delete，校验口径与 store-schema 对齐（1-8 节点、
-  // node+model 组合不重复——同节点可绑定不同模型分别入链）。
-  const ROUTE_CHAIN_ENDPOINTS = ["claude", "zcode", "opencode", "pi", "kimi", "dsh", "qoder", "codex", "grok", "workbuddy", "mcode"];
+  // ── 设置 · 模型路由映射 ──
   const ROUTE_CHAIN_MAX_NODES = 8;
-  const routeChainEndpointLabel = (id) => STATS_ENDPOINT_LABELS[id] || id;
+  const mappingRules = { fallback: "顺序回退", balance: "负载分流" };
 
-  // 删除渠道 / 解散号池会顺势剪掉指向它们的路由链节点（服务端在同一笔写入里完成），
-  // 删除结果带回 prunedChains: [{endpointId, remaining}] / [{virtualModel, remaining}]
-  // （虚拟模型链同口径修剪）。删除成功提示据此附一句「已从自动路由移除对应节点」；
-  // remaining = 0（整条链被剪空）时不带括号，只报端点名或虚拟模型名。
+  function storeMappings() {
+    return storeState?.modelMappings ?? [];
+  }
+
   function routeChainPrunedNote(prunedChains) {
     if (!Array.isArray(prunedChains) || !prunedChains.length) return "";
     const labels = prunedChains.map((item) => {
-      const name = routeChainEndpointLabel(item.endpointId ?? item.virtualModel);
-      return item.remaining > 0 ? `${name}（剩 ${item.remaining} 个节点）` : name;
+      return item.remaining ? `${item.mapping}（剩 ${item.remaining} 个节点）` : `${item.mapping}（已移除）`;
     });
-    return `；已从自动路由移除对应节点：${labels.join("、")}`;
+    return `，已更新映射 ${labels.join("、")}`;
   }
 
-  // 入池迁移回报（组建/改组号池的结果带 migratedChains）：与剪除回报同一句式、
-  // 同一命名口径（端点显示名 / 虚拟模型名），migrated = 该链改写到号池的节点数。
-  // 文案已按 PANEL-COPY-SPEC 流程报批。
   function routeChainMigratedNote(migratedChains) {
     if (!Array.isArray(migratedChains) || !migratedChains.length) return "";
     const labels = migratedChains.map((item) =>
-      `${routeChainEndpointLabel(item.endpointId ?? item.virtualModel)}（${item.migrated} 处）`);
-    return `；已把自动路由中指向成员渠道的节点改为该号池：${labels.join("、")}`;
+      `${item.mapping}（${item.migrated} 处）`);
+    return `，映射节点已转入号池 ${labels.join("、")}`;
   }
 
-  // 哪些端点的自动路由链引用了给定节点（渠道/号池 id）。删除前预告与删除确认
-  // 共用：只列真正会被剪到的端点，未被引用的不出现。
-  function endpointsRoutingThroughNodes(nodeIds) {
+  function mappingsUsingNodes(nodeIds) {
     const set = new Set(Array.isArray(nodeIds) ? nodeIds : [nodeIds]);
-    return storeRoutingChains()
-      .filter((c) => Array.isArray(c.chain) && c.chain.some((it) => set.has(it.node)))
-      .map((c) => routeChainEndpointLabel(c.endpointId));
+    return storeMappings()
+      .filter((m) => m.chain.some((item) => set.has(item.node)))
+      .map((m) => m.chain.every((item) => set.has(item.node)) ? m.name + "（将移除整个映射）" : m.name);
   }
 
-  // 批量删除会把多次删除结果的 prunedChains 汇总；同一端点（或同一虚拟模型）
-  // 可能被剪多次（成员逐个删），取各次里剩余最少的一条作为最终跳数。
   function dedupePrunedChains(items) {
     const byKey = new Map();
     for (const item of items || []) {
       if (!item) continue;
-      const key = item.endpointId ?? item.virtualModel;
+      const key = item.mapping;
       const prev = byKey.get(key);
       if (prev === undefined || item.remaining < prev.remaining) byKey.set(key, item);
     }
     return [...byKey.values()];
   }
 
-  // 编辑器目标：{kind:"endpoint", id} = 端点自动路由链；{kind:"virtual", id} = 虚拟模型。
-  // 两种目标共用同一弹窗与同一份草稿，差别只在标题/入口桩标签/保存去向。
-  let routeChainTarget = null;
-  let routeChainDraft = [];          // 编辑中的链 [{node, model}]
-  let routeChainCandModels = {};     // 候选区模型下拉选择（nodeId -> modelId），重渲染后保留
+  let editingMapping = null;
+  let mappingDraftHash;
+  let mappingRule = "fallback";
+  let mappingNameDraft = "";
+  let routeChainDraft = [];
+  let routeChainCandModels = Object.create(null);
   let routeChainBusy = false;
-  let virtualModelCreating = false;  // 编辑器处于「新建虚拟模型」流（目标 kind:"virtual" 且 id 未定）
-  let virtualModelNameDraft = "";    // 名字草稿（新建流起始为空、编辑流起始为当前名）
+  let mappingOpener = null;
 
-  // 虚拟模型名取值口径：草稿是唯一来源——新建流由输入驱动，编辑流打开即填入当前名。
-  // 桩标签、编辑器标题、链路标签、名字校验、保存去向五处共用这一个取值，
-  // 避免再出现「编辑流读目标名、校验读草稿」这种两套口径对不上的情况。
-  function virtualModelNameValue() {
-    return virtualModelNameDraft.trim();
+  function mappingNameValue() {
+    return mappingNameDraft.trim();
   }
 
-  function storeRoutingChains() {
-    return (storeState && storeState.routingChains) || [];
-  }
-  function storeRoutingChainFor(endpointId) {
-    const entry = storeRoutingChains().find((c) => c.endpointId === endpointId);
-    return entry && Array.isArray(entry.chain) ? entry.chain : null;
-  }
-  function storeVirtualModels() {
-    return (storeState && storeState.virtualModels) || [];
-  }
-  function storeVirtualModelFor(name) {
-    const entry = storeVirtualModels().find((v) => v.name === name);
-    return entry && Array.isArray(entry.chain) ? entry.chain : null;
-  }
   function routeNodeIsPool(nodeId) {
     if (storePools().some((pl) => pl.id === nodeId)) return true;
     // 看板侧无 storeState：退回链配置缓存携带的节点信息映射
@@ -23067,13 +22872,9 @@ async function api(method, path, body, signal) {
     }
     return nodeId;
   }
-  // 节点可绑定的模型清单：渠道 = 其 models 键（空则退回 discovered 键）；
-  // 号池 = 成员并集（同口径）。已保存但目录里消失的模型由调用方另行补入选项。
+  // 号池只提供可路由的成员模型。已保存但目录失效的绑定仍显示在左侧。
   function routeNodeModels(nodeId) {
-    const keysOf = (p) => {
-      const a = Object.keys((p && p.models) || {});
-      return a.length ? a : Object.keys((p && p.discovered) || {});
-    };
+    const keysOf = (provider) => Object.keys(provider?.models ?? {});
     const pool = storePools().find((pl) => pl.id === nodeId);
     if (pool) {
       const union = new Set();
@@ -23092,370 +22893,96 @@ async function api(method, path, body, signal) {
       : { id: row.id, name: row.p.displayName || row.id, isPool: false });
   }
 
-  // ── 看板路由链状态（只服务左栏「路由链」卡） ──
-  // 端点卡胶囊的 auto 标记不读 runtime.lamps，走 autoRouteMarkForTarget（见上方
-  // routeRuntimeCache 的声明注释），本文件里 routeRailLights 也只有路由链卡一个调用点。
-  // 节点灯色判定：数据 = relay 进程内链状态（runtime API 的 lamps 字段，每次
-  // 启动重新统计，与 model-stability 的持久 8h 口径刻意拆开）——green=可用 /
-  // red=不可用（连续失败已降级退避）/ gray=本次启动尚无数据。不设基于 TTFT 的
-  // 警示档：慢但能应答的节点仍算可用。runtime 缺失（relay 停机/旧码）
-  // 时退化为同款默认：链首绿（它是下一跳）、其余灰。
-  function routeRailLights(items, rt) {
-    if (rt && Array.isArray(rt.lamps) && rt.lamps.length === items.length) return rt.lamps;
-    return items.map((_, i) => (i === 0 ? "green" : "gray"));
-  }
-
-  // 当前服务跳定位：runtime 的 current.node+current.model 匹配链中第几跳；
-  // 匹配不到（runtime 未覆盖该端点/链配置已改）默认首跳
-  function routeRailCurrentIndex(chain, rt) {
-    if (rt && rt.current) {
-      const i = chain.findIndex((it) => it.node === rt.current.node && it.model === rt.current.model);
-      if (i >= 0) return i;
-    }
-    return 0;
-  }
-
-  // 共享可变 st / 悬浮层重建入口，均按端点记忆（链行结构指纹命中时每秒改写
-  // st，悬浮层闭包引用同一对象，重开即读到新鲜 remainMs/状态）
-  const routeRailState = {};
-  const routeRailShowPop = {};
-
-  // ── 左栏「路由链」状态卡 ──
-  // 每行 = 一条已启用链：端点名 + 缩略灯串（纯圆点，复用 lamp 色，无连接线/动画）
-  // + 位次 N/M + 当前跳模型名；退避时行尾小倒计时（runtime since/retryIntervalMs，
-  // 随 1s 轮询按秒刷新）。hover 行复用 .route-rail-pop 整链概览，点击行跳
-  // 「渠道管理」开该链编辑器。数据复用 boardRoutingChains()/routeRuntimeCache
-  // 现有 60s/15s 缓存，不新增请求。仅当存在已启用链时整卡显示，否则隐藏不占位。
-  // 行态口径：runtime 缺失（relay 停机/旧码）退化为纯灯色串（位次落首跳、无倒计时）；
-  // 退避 = 有退避起始点且当前跳不在链首。结构指纹刻意不含倒计时秒数（否则活跃
-  // 退避时每秒重建 DOM、悬浮层随 hover 目标销毁而闪断）；命中时只刷倒计时文本、
-  // 改写共享可变 st、刷新打开中的悬浮层。
-  let routeSideFp = "";
-
-  // 左栏「路由链」卡暂缓展示：false 时渲染入口直接返回，卡片
-  // HTML 保持 hidden；下方行渲染/hover 浮层/点击跳转逻辑全部保留，置 true
-  // 即一键恢复。
-  const ROUTE_SIDE_CARD_ENABLED = false;
-
-  function renderRouteChainBoard() {
-    if (!ROUTE_SIDE_CARD_ENABLED) return;
-    const card = $("routeRailCard");
-    const list = $("routeRailList");
-    if (!card || !list) return;
-    const entries = boardRoutingChains().filter((e) =>
-      e && Array.isArray(e.chain) && e.chain.length && e.enabled !== false);
-    card.hidden = entries.length === 0;
-    if (!entries.length) {
-      routeSideFp = "";
-      list.innerHTML = "";
-      hideRouteRailPop();
+  function renderModelMappings() {
+    const list = $("mappingList");
+    const mappings = storeMappings();
+    $("mappingCount").textContent = String(mappings.length);
+    $("mappingAddBtn").disabled = !storeState?.storeOk;
+    if (!mappings.length) {
+      list.innerHTML = `<div class="mapping-empty">${storeState?.storeOk
+        ? "还没有映射。新建一个映射，让多个模型共用一个名称。"
+        : "配置暂时不可用，请检查渠道配置。"}</div>`;
       return;
     }
-    const rows = entries.map((entry) => {
-      const items = entry.chain;
-      const rt = routeRuntimeCache ? routeRuntimeCache[entry.endpointId] : null;
-      const live = !!(rt && rt.current);
-      const lights = routeRailLights(items, rt);
-      const allRed = lights.every((l) => l === "red"); // 全链炸：位次显示 ✕/M
-      const cur = routeRailCurrentIndex(items, rt);
-      const interval = (rt && rt.retryIntervalMs) || 300000;
-      const backoff = live && rt.since != null && cur > 0;
-      const remainMs = backoff ? Math.max(0, interval - (Date.now() - rt.since)) : 0;
-      return { ep: entry.endpointId, items, lights, st: { cur, live, backoff, remainMs, allRed } };
-    });
-    const fp = rows.map((r) =>
-      r.ep + ":" + r.items.map((it) => it.node + " " + it.model).join(">")
-      + "|" + r.lights.join(",") + "|" + r.st.cur + "|" + r.st.live + "|" + r.st.backoff + "|" + r.st.allRed
-    ).join(";");
-    if (fp === routeSideFp && list.childElementCount === rows.length) {
-      // 结构不变 → 只刷倒计时文本/共享 st/打开中的悬浮层，不重建 DOM
-      rows.forEach((r, i) => {
-        const rowEl = list.children[i];
-        const cdEl = rowEl.querySelector(".rc-side-cd");
-        if (cdEl) cdEl.textContent = r.st.backoff ? fmtMinSec(r.st.remainMs) : "";
-        const st = routeRailState[r.ep];
-        if (st) {
-          st.cur = r.st.cur;
-          st.live = r.st.live;
-          st.backoff = r.st.backoff;
-          st.remainMs = r.st.remainMs;
-          st.allRed = r.st.allRed;
-        }
-        if (routeRailPop && routeRailPopEp === r.ep) {
-          const show = routeRailShowPop[r.ep];
-          if (show && rowEl.matches(":hover")) show(); else hideRouteRailPop();
-        }
-      });
-      return;
-    }
-    routeSideFp = fp;
-    list.innerHTML = "";
-    rows.forEach((r) => {
-      const rowEl = document.createElement("div");
-      rowEl.className = "rc-side-row";
-      const lamps = r.lights.map((l) => `<i class="lamp lamp-${l}"></i>`).join("");
-      const curModel = (r.items[r.st.cur] && r.items[r.st.cur].model) || "";
-      rowEl.innerHTML =
-        `<span class="rc-side-ep">${escapeHtml(routeChainEndpointLabel(r.ep))}</span>`
-        + `<span class="rc-side-lamps" aria-hidden="true">${lamps}</span>`
-        + `<span class="rc-side-pos">${r.st.allRed ? `✕/${r.items.length}` : `${r.st.cur + 1}/${r.items.length}`}</span>`
-        + `<span class="rc-side-model" title="${escapeHtml(curModel)}">${escapeHtml(curModel)}</span>`
-        + `<span class="rc-side-cd">${r.st.backoff ? fmtMinSec(r.st.remainMs) : ""}</span>`;
-      rowEl.addEventListener("click", () => openRouteChainFromBoard(r.ep));
-      routeRailState[r.ep] = r.st; // 共享可变 st：结构指纹命中时每秒改写，悬浮层闭包引用同对象
-      bindRouteRailPop(rowEl, r.ep, r.items, r.lights, r.st);
-      list.appendChild(rowEl);
-    });
-  }
-
-  // 左栏链行点击：跳「渠道管理」并打开该端点的链编辑器；storeState 未拉过时
-  // 先等首刷（openRouteChainModal 要求 storeState.storeOk，否则 toast 拒绝）
-  function openRouteChainFromBoard(ep) {
-    hideRouteRailPop();
-    switchView("store");
-    refreshStoreState().then(() => openRouteChainModal(ep));
-  }
-
-  function fmtMinSec(ms) {
-    const t = Math.max(0, Math.round(ms / 1000));
-    return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
-  }
-
-  // 链行悬浮层（整链概览）：hover 左栏路由链卡的链行弹出，点击其他处 / Esc / 移出关闭。
-  // 面板风格对齐 .skills-ctx-menu；全局关闭监听在弹出时挂载、关闭时摘除。
-  let routeRailPop = null;
-  let routeRailPopEp = null; // 悬浮层归属的端点（重建时只刷自己那份）
-
-  function hideRouteRailPop() {
-    if (routeRailPop) { routeRailPop.remove(); routeRailPop = null; routeRailPopEp = null; }
-    document.removeEventListener("click", onRouteRailPopDoc, true);
-    document.removeEventListener("keydown", onRouteRailPopKey, true);
-  }
-  function onRouteRailPopDoc(e) { if (routeRailPop && !routeRailPop.contains(e.target)) hideRouteRailPop(); }
-  function onRouteRailPopKey(e) { if (e.key === "Escape") hideRouteRailPop(); }
-
-  function bindRouteRailPop(rail, ep, items, lights, st) {
-    if (!rail) return;
-    const showPop = () => {
-      hideRouteRailPop();
-      const pop = document.createElement("div");
-      pop.className = "route-rail-pop";
-      const stateText = st.allRed ? "全链不可用" : (st.backoff ? "退避中" : "服务中");
-      const rows = items.map((it, i) => {
-        const isCur = !st.allRed && i === st.cur;
-        const sym = `<i class="route-rail-dot lamp-${lights[i]}${isCur ? " is-current is-stale" : ""}"></i>`;
-        // 行首已有灯色图形，文字只说状态语义，不复述灯色名称；
-        // TTFT 亦随 stability 口径拆开，不在此展示。
-        const statusText = isCur
-          ? (st.backoff ? "冷却中" : "服务中")
-          : lights[i] === "red" ? "不可用" : (lights[i] === "gray" ? "无数据" : "可用");
-        return `<div class="route-rail-pop-row"><span class="route-rail-pop-sym">${sym}</span><span class="route-rail-pop-model" title="${escapeHtml(it.model || "")}">${escapeHtml(it.model || "")}</span><span class="route-rail-pop-provider">${escapeHtml(routeNodeName(it.node))}</span><span class="route-rail-pop-status">${statusText}</span></div>`;
-      }).join("");
-      pop.innerHTML = `<div class="route-rail-pop-title"><span>自动路由 · ${stateText}</span>${st.backoff ? `<span class="route-rail-pop-cd">${fmtMinSec(st.remainMs)}</span>` : ""}</div>${rows}`;
-      document.body.appendChild(pop);
-      const r = rail.getBoundingClientRect();
-      pop.style.left = Math.min(r.left, window.innerWidth - pop.offsetWidth - 8) + "px";
-      pop.style.top = Math.min(r.bottom + 6, window.innerHeight - pop.offsetHeight - 8) + "px";
-      routeRailPop = pop;
-      routeRailPopEp = ep;
-      document.addEventListener("click", onRouteRailPopDoc, true);
-      document.addEventListener("keydown", onRouteRailPopKey, true);
-    };
-    if (ep) routeRailShowPop[ep] = showPop; // R10：轻量分支重建打开中悬浮层的入口
-    rail.addEventListener("mouseenter", showPop);
-    rail.addEventListener("mouseleave", hideRouteRailPop);
-    // 链行随 1s 轮询重建：悬浮层属于本端点且指针仍悬停时刷新内容，否则关掉
-    if (routeRailPop && routeRailPopEp === ep) {
-      if (rail.matches(":hover")) showPop(); else hideRouteRailPop();
-    }
-  }
-
-  // ── 设置「自动路由」tab：Agent 瓦片墙（每个已安装的 Agent 一枚瓦片，三列网格）──
-  // 未安装的 Agent 不出瓦片（其链配置在服务端原样保留，装回来即恢复显示与生效，
-  // 与瓦片上「停用=链配置保留」同一哲学）；installedAgentIds 为 null（检测未知/
-  // 失败）时全部照画（fail-open）。
-  function renderRouteChains() {
-    const grid = $("routeChainGrid");
-    if (!grid) return;
-    const byEp = new Map(storeRoutingChains().map((c) => [c.endpointId, c]));
-    const visibleEndpoints = ROUTE_CHAIN_ENDPOINTS.filter(
-      (ep) => installedAgentIds === null || installedAgentIds.has(ep),
-    );
-    let configured = 0;
-    grid.innerHTML = visibleEndpoints.map((ep) => {
-      const entry = byEp.get(ep);
-      const chain = (entry && Array.isArray(entry.chain)) ? entry.chain : [];
-      const label = routeChainEndpointLabel(ep);
-      if (chain.length) {
-        configured++;
-        // per-endpoint 启用开关（getState 显式下发布尔，缺省=开）：开 = 暴露
-        // auto 模型 + 监测页路由链卡显示；关 = 链配置保留但 auto 不暴露。
-        const enabled = !entry || entry.enabled !== false;
-        return `<div class="route-ep-tile" data-agent-id="${ep}">
-          <div class="route-ep-tile-top"><div class="route-ep-id"><span class="route-ep-avatar" data-route-avatar="${ep}"></span><span class="route-ep-name">${escapeHtml(label)}</span></div><span class="badge ${enabled ? "badge-accent" : "badge-neutral"}">${enabled ? `${chain.length} 节点` : "已停用"}</span></div>
-          <div class="route-ep-tile-actions">
-            <label class="toggle" title="启用自动路由：开 = 该 Agent 暴露虚拟模型 auto 并按链退避；关 = 链配置保留但 auto 不暴露"><input type="checkbox" data-route-enabled="${ep}"${enabled ? " checked" : ""}><span class="slider"></span></label>
-            <button class="btn" data-route-edit="${ep}">编辑</button>
-            <button class="btn btn-danger" data-route-del-chain="${ep}">删除</button>
+    list.innerHTML = mappings.map(({ name, rule, chain, enabled }) => {
+      const key = escapeHtml(name);
+      const balance = rule === "balance";
+      const disabled = enabled === false;
+      const parts = chain.map(({ node, model }) => `${model} @ ${routeNodeName(node)}`);
+      const summary = parts.join(balance ? "  ·  " : "  →  ");
+      const preview = chain.map(({ node, model }) =>
+        `<span class="mapping-pair">${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span></span>`
+      ).join(`<span class="mapping-link">${balance ? "·" : "→"}</span>`);
+      return `<div class="mapping-row${disabled ? " is-disabled" : ""}">
+        <div class="mapping-info">
+          <div class="mapping-identity">
+            <strong title="${key}">${key}</strong>
+            <span class="badge ${disabled ? "badge-neutral" : balance ? "badge-pool" : "badge-accent"}">${mappingRules[rule]}</span>
+            <span class="mapping-size">${chain.length} 节点${disabled ? " · 已停用" : ""}</span>
           </div>
-        </div>`;
-      }
-      return `<div class="route-ep-tile route-ep-tile--empty" data-agent-id="${ep}">
-        <div class="route-ep-tile-top"><div class="route-ep-id"><span class="route-ep-avatar" data-route-avatar="${ep}"></span><span class="route-ep-name">${escapeHtml(label)}</span></div><span class="badge badge-neutral">未配置</span></div>
-        <div class="route-ep-tile-actions">
-          <button class="btn" data-route-edit="${ep}">配置路由链</button>
+          <div class="mapping-summary" title="${escapeHtml(summary)}">${preview}</div>
+        </div>
+        <div class="mapping-actions">
+          <label class="toggle" title="${disabled ? "启用" : "停用"} ${key}"><input aria-label="启用 ${key}" type="checkbox" data-map-toggle="${key}"${disabled ? "" : " checked"}><span class="slider"></span></label>
+          <button class="btn" data-map-edit="${key}">编辑</button>
+          <button class="btn btn-danger" data-map-delete="${key}">删除</button>
         </div>
       </div>`;
     }).join("");
-    $("routeChainBadge").textContent = String(configured);
-    // 瓦片图标 = 看板 .agent-avatar 的克隆（与抗截断端点钮、关于页同一来源；
-    // 克隆在三处间保持一致，亮暗/主题 token 自动跟随）
-    grid.querySelectorAll("[data-route-avatar]").forEach((slot) => {
-      const avatar = document.querySelector(`.agent-cards-container .panel-card[data-agent-id="${slot.getAttribute("data-route-avatar")}"] .agent-avatar`);
-      if (avatar) slot.appendChild(avatar.cloneNode(true));
-    });
-    grid.querySelectorAll("[data-route-edit]").forEach((btn) => {
-      btn.onclick = () => openRouteChainModal(btn.getAttribute("data-route-edit"));
-    });
-    grid.querySelectorAll("[data-route-del-chain]").forEach((btn) => {
-      btn.onclick = () => confirmRouteChainDelete(btn.getAttribute("data-route-del-chain"));
-    });
-    grid.querySelectorAll("[data-route-enabled]").forEach((input) => {
-      input.onchange = () => {
-        const ep = input.getAttribute("data-route-enabled");
-        const label = routeChainEndpointLabel(ep);
-        storeAction("/api/store/route-chain/enabled", { endpointId: ep, enabled: input.checked },
-          input.checked ? `已启用自动路由：${label}` : `已停用自动路由：${label}（链配置保留）`);
+    list.querySelectorAll("[data-map-toggle]").forEach((input) => {
+      input.onchange = async () => {
+        const name = input.dataset.mapToggle;
+        const enabled = input.checked;
+        input.disabled = true;
+        const result = await storeAction("/api/store/model-mapping/enabled", { name, enabled },
+          `已${enabled ? "启用" : "停用"}映射 ${name}`);
+        if (!result) input.checked = !enabled;
+        input.disabled = false;
       };
     });
-    renderVirtualModels();
-  }
-
-  // ── 虚拟模型瓦片墙：与端点瓦片同一套 route-ep-tile 质感/网格，头部是模型名
-  // （即客户端模型选择器里看到的名字）而非端点图标；徽标/编辑/删除/启用与端点瓦片同语义。
-  // 「新建虚拟模型」瓦片固定在网格末位，打开编辑器的新建流（输入模型名 + 配链一起保存）。
-  function renderVirtualModels() {
-    const grid = $("virtualModelGrid");
-    if (!grid) return;
-    const list = storeVirtualModels();
-    let configured = 0;
-    grid.innerHTML = list.map((v) => {
-      const chain = Array.isArray(v.chain) ? v.chain : [];
-      if (!chain.length) return "";
-      configured++;
-      const enabled = v.enabled !== false;
-      return `<div class="route-ep-tile" data-virtual-model="${escapeHtml(v.name)}">
-        <div class="route-ep-tile-top"><div class="route-ep-id"><span class="route-ep-name" style="font-family:var(--font-mono);">${escapeHtml(v.name)}</span></div><span class="badge ${enabled ? "badge-accent" : "badge-neutral"}">${enabled ? `${chain.length} 节点` : "已停用"}</span></div>
-        <div class="route-ep-tile-actions">
-          <label class="toggle" title="启用虚拟模型：开 = 该模型出现在各 Agent 的 Anyswitch 分组下并按链路由；关 = 链配置保留但模型不再出现"><input type="checkbox" data-vm-enabled="${escapeHtml(v.name)}"${enabled ? " checked" : ""}><span class="slider"></span></label>
-          <button class="btn" data-vm-edit="${escapeHtml(v.name)}">编辑</button>
-          <button class="btn btn-danger" data-vm-del="${escapeHtml(v.name)}">删除</button>
-        </div>
-      </div>`;
-    }).join("") + `<div class="route-ep-tile route-ep-tile--empty">
-      <div class="route-ep-tile-top"><div class="route-ep-id"><span class="route-ep-name">新建虚拟模型</span></div><span class="badge badge-neutral">一条命名路由链</span></div>
-      <div class="route-ep-tile-actions">
-        <button class="btn" id="virtualModelAddBtn">＋ 新建</button>
-      </div>
-    </div>`;
-    $("virtualModelBadge").textContent = String(configured);
-    grid.querySelectorAll("[data-vm-edit]").forEach((btn) => {
-      btn.onclick = () => openVirtualModelModal(btn.getAttribute("data-vm-edit"));
+    list.querySelectorAll("[data-map-edit]").forEach((btn) => {
+      btn.onclick = () => openMappingEditor(btn.dataset.mapEdit);
     });
-    grid.querySelectorAll("[data-vm-del]").forEach((btn) => {
-      btn.onclick = () => confirmVirtualModelDelete(btn.getAttribute("data-vm-del"));
-    });
-    grid.querySelectorAll("[data-vm-enabled]").forEach((input) => {
-      input.onchange = () => {
-        const name = input.getAttribute("data-vm-enabled");
-        storeAction("/api/store/virtual-model/enabled", { name, enabled: input.checked },
-          input.checked ? `已启用虚拟模型：${name}` : `已停用虚拟模型：${name}（链配置保留）`);
-      };
-    });
-    const addBtn = $("virtualModelAddBtn");
-    if (addBtn) addBtn.onclick = () => openVirtualModelModal(null);
-  }
-
-  function confirmVirtualModelDelete(name) {
-    showSkillsModal({
-      title: `删除虚拟模型 — ${name}`,
-      danger: true,
-      confirmText: "确认删除",
-      bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
-        删除后模型 <b>${escapeHtml(name)}</b> 将从各 Agent 的 Anyswitch 分组中移除，请求它的调用会失败；渠道与号池本身不受影响。</div>`,
-      onConfirm: async () => {
-        await storeAction("/api/store/virtual-model/delete", { name }, `已删除虚拟模型：${name}`);
-      },
+    list.querySelectorAll("[data-map-delete]").forEach((btn) => {
+      const name = btn.dataset.mapDelete;
+      btn.onclick = () => showSkillsModal({
+        title: "删除映射 " + name,
+        bodyHtml: `删除后客户端将无法再使用 <b>${escapeHtml(name)}</b>。原有渠道、号池和模型会保留。`,
+        danger: true,
+        confirmText: "确认删除",
+        onConfirm: () => storeAction("/api/store/model-mapping/delete", { name }, "已删除映射 " + name),
+      });
     });
   }
 
-  function confirmRouteChainDelete(endpointId) {
-    const label = routeChainEndpointLabel(endpointId);
-    showSkillsModal({
-      title: `删除路由链 — ${label}`,
-      danger: true,
-      confirmText: "确认删除",
-      bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
-        删除后 Agent <b>${escapeHtml(label)}</b> 请求模型 <b>auto</b> 将不再走链式路由（回退到常规渠道解析）；渠道与号池本身不受影响。</div>`,
-      onConfirm: async () => {
-        await storeAction("/api/store/route-chain/delete", { endpointId }, `已删除路由链：${label}`);
-      },
-    });
-  }
-
-  // ── 链编辑器弹窗 ──
-  function openRouteChainModal(endpointId) {
-    if (!storeState || !storeState.storeOk) {
-      toast("store 不可用，无法编辑路由链", true);
-      return;
-    }
-    routeChainTarget = { kind: "endpoint", id: endpointId };
-    virtualModelCreating = false;
-    virtualModelNameDraft = "";
-    const saved = storeRoutingChainFor(endpointId);
-    routeChainDraft = saved ? saved.map((it) => ({ node: it.node, model: it.model })) : [];
-    routeChainCandModels = {};
-    renderRouteChainBody();
+  function openMappingEditor(name = null) {
+    if (!storeState?.storeOk || routeChainBusy) return;
+    const current = storeMappings().find((m) => m.name === name);
+    if (name && !current) return;
+    mappingOpener = document.activeElement;
+    editingMapping = name;
+    mappingDraftHash = storeState.hash;
+    mappingNameDraft = name || "";
+    mappingRule = current?.rule ?? "fallback";
+    routeChainDraft = (current?.chain ?? []).map(({ node, model }) => ({ node, model }));
+    routeChainCandModels = Object.create(null);
+    $("routeChainTitle").textContent = name ? "编辑映射" : "新建映射";
+    renderRouteChainBody({ reset: true });
     $("routeChainModal").classList.add("show");
-  }
-
-  // 虚拟模型：name 为 null 时进入新建流——目标先占位 kind:"virtual"、id 未定，
-  // 模型名输入框放在编辑器正文顶部（初始聚焦），入口桩标签随输入即时更新；
-  // 名字与链一起在保存时提交。名字可改：编辑流把当前名填进草稿（输入框可编辑），
-  // 保存时带原名走改名分支；改名换掉的是对外模型 id，故保存前过一次确认。
-  function openVirtualModelModal(name) {
-    if (!storeState || !storeState.storeOk) {
-      toast("store 不可用，无法编辑虚拟模型", true);
-      return;
-    }
-    if (name != null) {
-      routeChainTarget = { kind: "virtual", id: name };
-      virtualModelCreating = false;
-      virtualModelNameDraft = name;   // 草稿 = 当前名：名字可编辑，校验/保存都读它
-      const saved = storeVirtualModelFor(name);
-      routeChainDraft = saved ? saved.map((it) => ({ node: it.node, model: it.model })) : [];
-    } else {
-      routeChainTarget = { kind: "virtual", id: null };
-      virtualModelCreating = true;
-      virtualModelNameDraft = "";
-      routeChainDraft = [];
-    }
-    routeChainCandModels = {};
-    renderRouteChainBody();
-    $("routeChainModal").classList.add("show");
-    const nameInput = $("virtualModelNameInput");
-    if (nameInput) nameInput.focus();
+    $("mappingNameInput").focus();
   }
 
   function hideRouteChainModal() {
     if (routeChainBusy) return;
+    hideSkillsContextMenu();
     $("routeChainModal").classList.remove("show");
+    mappingOpener?.focus();
   }
 
   // 与 store-schema 同口径的前端先行校验（行内报错，不打到后端才失败）
   function routeChainValidate(chain) {
-    if (!chain.length) return "路由链为空：请先从右侧候选列表添加至少 1 个渠道或号池";
-    if (chain.length > ROUTE_CHAIN_MAX_NODES) return `一条路由链最多 ${ROUTE_CHAIN_MAX_NODES} 个节点`;
+    if (!chain.length) return "请至少添加一个模型节点";
+    if (chain.length > ROUTE_CHAIN_MAX_NODES) return `一个映射最多 ${ROUTE_CHAIN_MAX_NODES} 个节点`;
     const seen = new Set();
     for (const it of chain) {
       const key = `${it.node} ${it.model}`;
@@ -23466,26 +22993,11 @@ async function api(method, path, body, signal) {
     return null;
   }
 
-  // 位次标签：首跳「主力」，其后「退避N」（与底部摘要 E10 共用口径）
-  function routeHopLabel(i) {
-    return i === 0 ? "主力" : `退避${i}`;
-  }
-
-  // 底部一行文本摘要（E10）：`主力: 模型A · provider甲 → 退避1: 模型B · provider乙 → …`
-  function routeChainSummaryText() {
-    if (!routeChainDraft.length) return "尚未配置：从右侧候选列表选择渠道或号池接入";
-    return routeChainDraft.map((it, i) => `${routeHopLabel(i)}: ${it.model} · ${routeNodeName(it.node)}`).join(" → ");
-  }
-
-  // 链舞台 HTML（E1 纵向阶梯，自上而下 = 降级方向；编辑器无运行时状态数据，
-  // 连接线一律按「冷备」基态渲染，is-active/is-down 等状态类为监测页预备）。
-  // opts.enterAnim = 末跳「从链尾生长」入场动画标记（E5 添加成功时传入）
-  // 入口桩标签 = 编辑目标：端点链恒为 auto；虚拟模型 = 名字草稿（新建与编辑同一口径）。
   function renderRouteStageHtml(opts) {
-    const enterAnim = !!(opts && opts.enterAnim);
+    const balanceStage = mappingRule === "balance";
+    const enterAnim = !!opts?.enterAnim;
     const items = routeChainDraft;
-    const isVirtual = !!routeChainTarget && routeChainTarget.kind === "virtual";
-    const entryTag = isVirtual ? (virtualModelNameValue() || "模型名") : "auto";
+    const entryTag = mappingNameValue() || "映射名称";
     const parts = [`<div class="route-entry" aria-hidden="true"><span class="route-entry-tag">${escapeHtml(entryTag)}</span></div>`];
     if (!items.length) {
       // 空链：入口桩下垂虚线 → 虚线空槽
@@ -23498,10 +23010,11 @@ async function api(method, path, body, signal) {
       const enter = enterAnim && last ? " enter" : "";
       parts.push(`<div class="route-seg${enter}" style="--i:${i}" aria-hidden="true"></div>`);
       parts.push(`
-      <div class="route-node-card${enter}" style="--k:${i}" draggable="true" data-route-node="${i}"
-        data-route-key="${escapeHtml(it.node)} ${escapeHtml(it.model)}" title="拖拽调序 · 右键删除">
+      <div class="route-node-card${enter}" style="--k:${i}" draggable="${!balanceStage}" data-route-node="${i}"
+        data-route-key="${escapeHtml(it.node)} ${escapeHtml(it.model)}" title="${escapeHtml(it.model)} @ ${escapeHtml(routeNodeName(it.node))}${balanceStage ? "" : " · 拖拽调序"} · 右键移除">
         <div class="route-node-card-model">${escapeHtml(it.model || "")}</div>
-        <div class="route-node-card-sub">${escapeHtml(routeNodeName(it.node))}${routeNodeIsPool(it.node) ? ` <span class="badge badge-pool">号池</span>` : ""} · ${escapeHtml(it.node)}</div>
+        <div class="route-node-card-sub">${escapeHtml(routeNodeName(it.node))}${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}</div>
+        <button type="button" class="mapping-remove" data-remove="${i}" aria-label="移除 ${escapeHtml(it.model)}" title="移除节点">×</button>
       </div>`);
     });
     return parts.join("");
@@ -23560,36 +23073,21 @@ async function api(method, path, body, signal) {
     });
   }
 
-  // 删除（E8）：节点溶解（~200ms WAAPI）→ splice 重渲 → 缺口两侧吸合（~250ms FLIP）
-  function routeChainRemoveNode(i, card) {
+  function routeChainRemoveNode(i) {
+    if (routeChainBusy) return;
     const rects = routeChainStageRects();
-    const done = () => {
-      routeChainDraft.splice(i, 1);
-      renderRouteChainBody();
-      routeChainFlipFrom(rects, 250);
-    };
-    if (card && card.animate) {
-      card.animate([{ opacity: 1 }, { opacity: 0, transform: "scale(0.92)" }], { duration: 200, easing: "ease-in" })
-        .finished.then(done, done);
-    } else {
-      done();
-    }
+    routeChainDraft.splice(i, 1);
+    renderRouteChainBody();
+    routeChainFlipFrom(rects, 250);
   }
 
   function renderRouteChainBody(opts) {
-    const isVirtual = !!routeChainTarget && routeChainTarget.kind === "virtual";
-    // 虚拟模型的名字一律取草稿（编辑流打开时草稿 = 当前名）：标题、桩标签、
-    // 链路标签与保存去向都跟着草稿走，不再分「新建读草稿 / 编辑读目标名」两套。
-    const vmName = virtualModelNameValue();
-    const entryLabel = isVirtual ? (vmName || routeChainTarget.id || "") : routeChainEndpointLabel(routeChainTarget.id);
-    $("routeChainTitle").textContent = isVirtual
-      ? (virtualModelCreating ? "新建虚拟模型" : `编辑虚拟模型 — ${entryLabel}`)
-      : `编辑路由链 — ${entryLabel}`;
-    // 底部按钮随目标分叉：虚拟模型编辑器里不该写「保存路由链」
-    $("routeChainConfirmBtn").textContent = isVirtual ? "保存虚拟模型" : "保存路由链";
+    const balance = mappingRule === "balance";
+    const name = escapeHtml(mappingNameValue());
+    const stageScroll = opts?.reset ? 0 : $("routeChainStage")?.scrollTop || 0;
     // 重渲会重建 innerHTML，先记住候选列表滚动位置，渲染后原地恢复（选择后列表不跳顶）
     const prevWrap = $("routeCandWrap");
-    const prevScroll = prevWrap ? prevWrap.scrollTop : 0;
+    const prevScroll = !opts?.reset && prevWrap ? prevWrap.scrollTop : 0;
     // 去重口径 = node+model 组合：同节点换模型可再次入链，同节点同模型才拒绝
     const inChain = new Set(routeChainDraft.map((it) => `${it.node} ${it.model}`));
     const cands = routeChainCandidates();
@@ -23602,68 +23100,72 @@ async function api(method, path, body, signal) {
       routeChainCandModels[c.id] = sel;
       const added = inChain.has(`${c.id} ${sel}`);
       return `<div class="route-cand-row${added ? " is-added" : ""}" data-route-add="${escapeHtml(c.id)}"
-          title="${added ? "该节点+模型已在链中" : !models.length ? "无模型可绑定" : `接到第 ${routeChainDraft.length + 1} 跳`}">
+          title="${added ? "这个模型已添加" : !models.length ? "无可选模型" : balance ? "加入分流" : "添加到末尾"}">
         <span class="route-cand-name">${escapeHtml(c.name)}${c.isPool ? ` <span class="badge badge-pool">号池</span>` : ""}</span>
         <span class="route-cand-id">${escapeHtml(c.id)}</span>
         ${models.length
-          ? `<select class="store-form-input" data-route-cand-model="${escapeHtml(c.id)}">
+          ? `<select class="store-form-input" aria-label="${escapeHtml(c.name)} 的模型" title="${escapeHtml(sel)}" data-route-cand-model="${escapeHtml(c.id)}">
               ${models.map((m) => `<option value="${escapeHtml(m)}"${m === sel ? " selected" : ""}>${escapeHtml(m)}</option>`).join("")}
             </select>`
-          : `<select class="store-form-input" disabled><option>无模型缓存</option></select>`}
+          : `<select class="store-form-input" disabled><option>无可选模型</option></select>`}
+        <button type="button" class="mapping-pick" aria-label="添加 ${escapeHtml(c.name)} ${escapeHtml(sel)}"${added || full || !models.length ? " disabled" : ""}>${added ? "✓" : "＋"}</button>
       </div>`;
     }).join("") : `<div class="route-cand-row" style="cursor:default;"><span class="route-cand-name" style="color:var(--text-4);">暂无渠道/号池，请先在「渠道管理」新增渠道</span></div>`;
-    const summary = routeChainSummaryText();
-    // 名字输入框：新建与编辑同一形态（可编辑）。编辑流的初值就是当前名，
-    // 改名与改链一起在保存时提交，改名前过一次确认。
-    const nameRow = isVirtual
-      ? `<div class="store-form-row virtual-add-row"><label class="store-form-label">模型名（字母、数字、. _ -；改名后旧名字立即失效）</label>
-          <input class="store-form-input" id="virtualModelNameInput" value="${escapeHtml(vmName)}" placeholder="如 DeepSeek-Pro" autocomplete="off" spellcheck="false"></div>`
-      : "";
     $("routeChainBody").innerHTML = `
-      ${nameRow}
-      <div style="font-size:11.5px; color:var(--text-3);${isVirtual ? "" : " margin-top:8px;"}">
-        链路自上而下按序路由，失败自动退避下一跳；节点卡可拖拽调序、右键移除。一条链最多 ${ROUTE_CHAIN_MAX_NODES} 跳，同一渠道/号池可绑定不同模型各占一跳。</div>
+      <div class="mapping-fields">
+        <label for="mappingNameInput">映射名称
+          <input class="store-form-input" id="mappingNameInput" value="${name}" placeholder="例如 Coding-Mix" autocomplete="off" spellcheck="false" maxlength="64">
+        </label>
+        <div>路由规则
+          <div class="seg-switch" role="group" aria-label="路由规则">
+            ${Object.entries(mappingRules).map(([rule, label]) =>
+              `<button type="button" class="seg-switch-btn" data-map-rule="${rule}" aria-pressed="${mappingRule === rule}">${label}</button>`
+            ).join("")}
+          </div>
+        </div>
+      </div>
+      <div class="mapping-hint">${balance
+        ? "按负载和响应质量分流，同一会话优先沿用上次成功的节点。"
+        : "从上到下依次尝试，失败时切换到下一节点。拖拽节点可调整顺序。"}</div>
       <div class="route-editor">
         <div class="route-stage-col">
-          <div class="store-form-label">链路（${escapeHtml(isVirtual ? (vmName || "模型名") : entryLabel)} → 逐跳退避）</div>
-          <div class="route-stage" id="routeChainStage">${renderRouteStageHtml(opts)}</div>
+          <div class="mapping-caption">已选节点 <span>${routeChainDraft.length} / ${ROUTE_CHAIN_MAX_NODES}</span></div>
+          <div class="route-stage${balance ? " is-balance" : ""}" id="routeChainStage">${renderRouteStageHtml(opts)}</div>
         </div>
         <div class="route-cand-col${full ? " is-full" : ""}">
-          <div class="route-cands-tip">${full
-            ? `链已满（${ROUTE_CHAIN_MAX_NODES} 跳），右键删除节点后可继续添加`
-            : `点击任意候选 → 接到第 ${routeChainDraft.length + 1} 跳`}</div>
+          <div class="mapping-caption">渠道与号池 <span>${full ? "已达上限，移除节点后可再添加" : "选好模型后，点击该行添加"}</span></div>
           <div class="route-cand-wrap" id="routeCandWrap">${candRows}</div>
         </div>
       </div>
-      <div class="store-form-error" id="routeChainError" hidden></div>
-      <div class="route-chain-summary" title="${escapeHtml(summary)}">${escapeHtml(summary)}</div>
-    `;
+      <div class="store-form-error" id="routeChainError" role="alert" hidden></div>`;
     const body = $("routeChainBody");
     const stage = $("routeChainStage");
-    const nameInput = $("virtualModelNameInput");
-    if (nameInput) {
-      // 模型名输入驱动入口桩标签/链路标签/编辑器标题即时更新（renderRouteChainBody
-      // 全量重建会清输入值与焦点，故只改这几处文本，不整渲）。编辑流同样走这条：
-      // 改名时标题跟着草稿走，保存后才真正换 id。
-      nameInput.addEventListener("input", () => {
-        virtualModelNameDraft = nameInput.value;
-        const label = virtualModelNameValue() || "模型名";
-        const tag = stage.querySelector(".route-entry-tag");
-        if (tag) tag.textContent = label;
-        const stageLabel = stage.previousElementSibling;
-        if (stageLabel && stageLabel.classList.contains("store-form-label")) {
-          stageLabel.textContent = `链路（${label} → 逐跳退避）`;
-        }
-        if (!virtualModelCreating) $("routeChainTitle").textContent = `编辑虚拟模型 — ${label}`;
-        const err = $("routeChainError");
-        if (err && !err.hidden) { err.hidden = true; err.textContent = ""; }
-      });
-    }
+    stage.scrollTop = opts?.enterAnim ? stage.scrollHeight : stageScroll;
+    const input = $("mappingNameInput");
+    input.oninput = () => {
+      mappingNameDraft = input.value;
+      stage.querySelector(".route-entry-tag").textContent = mappingNameValue() || "映射名称";
+      $("routeChainError").hidden = true;
+    };
+    body.querySelectorAll("[data-map-rule]").forEach((btn) => {
+      btn.onclick = () => {
+        if (mappingRule === btn.dataset.mapRule || routeChainBusy) return;
+        // Both layouts render the same draft, including its original order.
+        mappingRule = btn.dataset.mapRule;
+        renderRouteChainBody();
+        body.querySelector('[data-map-rule="' + mappingRule + '"]').focus({ preventScroll: true });
+      };
+    });
+    stage.querySelectorAll("[data-remove]").forEach((btn) => {
+      btn.onclick = () => routeChainRemoveNode(Number(btn.dataset.remove));
+    });
     body.querySelectorAll("[data-route-cand-model]").forEach((sel) => {
       // 切换模型后「已入链」判定随 node+model 口径变化，重渲候选区
       sel.onchange = () => {
         routeChainCandModels[sel.getAttribute("data-route-cand-model")] = sel.value;
+        const id = sel.dataset.routeCandModel;
         renderRouteChainBody();
+        [...body.querySelectorAll("[data-route-cand-model]")].find((s) => s.dataset.routeCandModel === id)?.focus({ preventScroll: true });
       };
     });
     const wrap = $("routeCandWrap");
@@ -23671,6 +23173,7 @@ async function api(method, path, body, signal) {
     // 添加（E5）：点击候选行 = 接到链尾；hover 行时链尾出虚线幽灵节点预告
     wrap.addEventListener("mouseover", (e) => {
       const row = e.target.closest("[data-route-add]");
+      routeChainHideGhost();
       if (!row || row.classList.contains("is-added") || full) return;
       routeChainShowGhost(row.getAttribute("data-route-add"), routeChainCandModels[row.getAttribute("data-route-add")]);
     });
@@ -23680,7 +23183,7 @@ async function api(method, path, body, signal) {
         if (e.target.closest("select")) return;
         const id = row.getAttribute("data-route-add");
         const model = routeChainCandModels[id];
-        if (!model) return;
+        if (!model || routeChainBusy) return;
         if (routeChainDraft.length >= ROUTE_CHAIN_MAX_NODES) return;
         if (routeChainDraft.some((it) => it.node === id && it.model === model)) return;
         routeChainDraft.push({ node: id, model });
@@ -23697,7 +23200,7 @@ async function api(method, path, body, signal) {
       const it = routeChainDraft[i];
       if (!it) return;
       popSkillsContextMenu(e.clientX, e.clientY, `${it.model} · ${routeNodeName(it.node)}`, [
-        { label: "删除", danger: true, fn: () => routeChainRemoveNode(i, card) },
+        { label: "移除", danger: true, fn: () => routeChainRemoveNode(i) },
       ]);
     };
     // hover 某节点 →「入口→该节点」区段连接段加亮（E4，复用 is-active 活跃态）
@@ -23707,12 +23210,13 @@ async function api(method, path, body, signal) {
       if (!card) return;
       const upto = Number(card.getAttribute("data-route-node"));
       stage.querySelectorAll(".route-seg").forEach((s) => {
-        if (Number(s.style.getPropertyValue("--i") || 0) <= upto) s.classList.add("is-active");
+        if (balance ? Number(s.style.getPropertyValue("--i")) === upto : Number(s.style.getPropertyValue("--i") || 0) <= upto) s.classList.add("is-active");
       });
     });
     stage.addEventListener("mouseleave", () => {
       stage.querySelectorAll(".route-seg.is-active").forEach((s) => s.classList.remove("is-active"));
     });
+    if (balance) return;
     // 调序（E6）：HTML5 拖拽。拖动中把被拖卡（连同其上方连接段）按指针位置在
     // DOM 里移动，其余节点经 FLIP 补间让位；drop 后按 DOM 现序重排草稿并重渲，
     // 落位节点宽度/透明度经 transition 渐变迁移到新位次规格
@@ -23778,7 +23282,7 @@ async function api(method, path, body, signal) {
       renderRouteChainBody();
       // 落位迁移：先按拖动末态矩形还原位置/宽度/透明度，再交回 CSS 位次规格
       if (!dropRect) return;
-      const el = [...stage.querySelectorAll("[data-route-key]")].find((c) => c.getAttribute("data-route-key") === movedKey);
+      const el = [...$("routeChainStage").querySelectorAll("[data-route-key]")].find((c) => c.getAttribute("data-route-key") === movedKey);
       if (!el) return;
       const now = el.getBoundingClientRect();
       el.style.transition = "none";
@@ -23798,97 +23302,71 @@ async function api(method, path, body, signal) {
     if (!err) return;
     err.hidden = false;
     err.textContent = msg;
+    err.scrollIntoView({ block: "nearest" });
   }
 
   async function confirmRouteChainSave() {
-    const err = $("routeChainError");
-    err.hidden = true;
-    const isVirtual = !!routeChainTarget && routeChainTarget.kind === "virtual";
-    const nameErr = isVirtual ? virtualModelNameError() : null;
-    if (nameErr) return routeChainErrorShow(nameErr);
-    const validErr = routeChainValidate(routeChainDraft);
-    if (validErr) return routeChainErrorShow(validErr);
-    // 虚拟模型改名：换掉的是对外模型 id，各 agent 里选过旧名的调用会失效，
-    // 故写盘前先过一次确认（取消即什么都不发生）。
-    if (isVirtual && !virtualModelCreating && routeChainTarget.id !== virtualModelNameValue()) {
-      const prev = routeChainTarget.id;
-      const next = virtualModelNameValue();
+    if (routeChainBusy) return;
+    $("routeChainError").hidden = true;
+    const error = mappingNameError() || routeChainValidate(routeChainDraft);
+    if (error) return routeChainErrorShow(error);
+    if (editingMapping && editingMapping !== mappingNameValue()) {
       showSkillsModal({
-        title: `改名虚拟模型 — ${prev} → ${next}`,
+        title: "更改映射名称",
+        bodyHtml: `保存后，使用 <b>${escapeHtml(editingMapping)}</b> 的客户端需要重新选择 <b>${escapeHtml(mappingNameValue())}</b>。`,
         confirmText: "确认改名",
-        bodyHtml: `<div style="font-size:12.5px; line-height:1.7;">
-          改名后 <b>${escapeHtml(prev)}</b> 立即失效、<b>${escapeHtml(next)}</b> 立刻生效：链、启用开关与位次都不变。
-          各 agent 里选过 <b>${escapeHtml(prev)}</b> 的地方需要重新选一次。</div>`,
-        onConfirm: () => commitRouteChainSave(),
+        onConfirm: commitRouteChainSave,
       });
       return;
     }
     await commitRouteChainSave();
   }
 
-  // 写盘：端点链与虚拟模型共用一条 CAS 路径；虚拟模型改名与改链在同一次请求里落，
-  // 要么都成、要么都不动（不会留下「改了一半」的两条记录）。
   async function commitRouteChainSave() {
-    const isVirtual = !!routeChainTarget && routeChainTarget.kind === "virtual";
+    if (routeChainBusy) return;
     const btn = $("routeChainConfirmBtn");
+    const name = mappingNameValue();
     routeChainBusy = true;
     btn.disabled = true;
     btn.textContent = "保存中…";
+    $("routeChainBody").inert = true;
     try {
-      if (isVirtual) {
-        const name = virtualModelNameValue();
-        const previousName = virtualModelCreating ? null : routeChainTarget.id;
-        const renamed = !!previousName && previousName !== name;
-        await api("POST", "/api/store/virtual-model/save", {
-          name,
-          chain: routeChainDraft.map((it) => ({ node: it.node, model: it.model })),
-          ...(renamed ? { previousName } : {}),
-        });
-        $("routeChainModal").classList.remove("show");
-        toast(renamed
-          ? `虚拟模型已改名：${previousName} → ${name}（${routeChainDraft.length} 个节点）`
-          : `虚拟模型已保存：${name}（${routeChainDraft.length} 个节点）`);
-        await refreshStoreState();
-      } else {
-        const label = routeChainEndpointLabel(routeChainTarget.id);
-        await api("POST", "/api/store/route-chain/save", {
-          endpointId: routeChainTarget.id,
-          chain: routeChainDraft.map((it) => ({ node: it.node, model: it.model })),
-        });
-        $("routeChainModal").classList.remove("show");
-        toast(`路由链已保存：${label}（${routeChainDraft.length} 个节点）`);
-        await refreshStoreState();
-      }
+      await api("POST", "/api/store/model-mapping/save", {
+        name, rule: mappingRule, chain: routeChainDraft, expectedHash: mappingDraftHash,
+        ...(editingMapping ? { previousName: editingMapping } : {}),
+      });
+      $("routeChainModal").classList.remove("show");
+      toast("已保存映射 " + name);
+      await refreshStoreState();
+      [...$("mappingList").querySelectorAll("[data-map-edit]")].find((el) => el.dataset.mapEdit === name)?.focus();
     } catch (e) {
       if (e.code === "cas-conflict") {
-        routeChainErrorShow("渠道配置已被其他操作改动，请稍后重试");
         await refreshStoreState();
+        routeChainErrorShow("编辑期间配置已改变，草稿尚未保存。请关闭后重新打开，核对最新配置。");
       } else {
-        routeChainErrorShow(panelError(e, "操作失败"));
+        routeChainErrorShow(panelError(e, "保存映射失败"));
       }
     } finally {
       routeChainBusy = false;
       btn.disabled = false;
-      btn.textContent = isVirtual ? "保存虚拟模型" : "保存路由链";
+      $("routeChainBody").inert = false;
+      btn.textContent = "保存映射";
     }
   }
 
-  // 虚拟模型名字符集（store-schema VIRTUAL_MODEL_ID 口径）：字母开头（大小写均可），
-  // 其余为字母/数字/. _ -；它同时充当链查找键与客户端模型 id。占用判定不区分大小写
-  // ——仅大小写不同的两个名字会互相顶掉对外 id，与保存入口同口径拦在写盘前。
-  // 名字取自草稿（编辑流打开即填入当前名），故编辑已有虚拟模型时不会误报缺名。
-  function virtualModelNameError() {
-    const name = virtualModelNameValue();
-    if (!name) return "请填写模型名";
+  function mappingNameError() {
+    const name = mappingNameValue();
+    if (!name) return "请填写映射名称";
     if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(name)) return "模型名格式不对：字母开头，只能含字母、数字、. _ -";
     if (name.length > 64) return "模型名最长 64 字符";
-    if (routeChainDraft.some((it) => it.model === name)) {
-      return `模型名不能与链内模型重名（${name}）`;
+    if (["auto", "agy", "reasonix", ...AGENT_CARD_ORDER].includes(name.toLowerCase())) {
+      return "这个名字是系统保留名，请换一个映射名称";
     }
-    // 占用校验：与别的虚拟模型同名（或仅大小写不同）一律拦在保存之前——新建撞名
-    // 会静默换掉那条模型的链，改名撞名会顶掉别人的对外 id。编辑流按目标 id 排除自己。
-    const self = virtualModelCreating ? null : routeChainTarget.id;
-    const taken = storeVirtualModels().find(
+    if (routeChainDraft.some((it) => it.model === name)) {
+      return `映射名称不能与所选模型重名（${name}）`;
+    }
+    const self = editingMapping;
+    const taken = storeMappings().find(
       (v) => v && v.name !== self && v.name.toLowerCase() === name.toLowerCase(),
     );
     if (taken) {
@@ -24066,8 +23544,23 @@ async function api(method, path, body, signal) {
       if (e.target === $("poolBuildModal")) hidePoolBuildModal();
     });
 
-    // 路由链编辑器弹窗：关闭/取消/确认/遮罩点击（编辑器状态为模块级，
-    // refreshStoreState 只重建链卡区、不重渲弹窗正文，编辑内容不被轮询重置）
+    $("mappingAddBtn").onclick = () => openMappingEditor();
+    $("routeChainModal").addEventListener("keydown", (e) => {
+      if ($("skillsModal").classList.contains("show")) return;
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        hideRouteChainModal();
+      } else if (e.key === "Tab") {
+        const focusable = [...$("routeChainModal").querySelectorAll("input, select, button")].filter((el) => !el.disabled && !el.closest("[inert]"));
+        if (e.shiftKey && document.activeElement === focusable[0]) {
+          e.preventDefault();
+          focusable.at(-1)?.focus();
+        } else if (!e.shiftKey && document.activeElement === focusable.at(-1)) {
+          e.preventDefault();
+          focusable[0]?.focus();
+        }
+      }
+    });
     $("routeChainCloseBtn").onclick = hideRouteChainModal;
     $("routeChainCancelBtn").onclick = hideRouteChainModal;
     $("routeChainConfirmBtn").onclick = confirmRouteChainSave;

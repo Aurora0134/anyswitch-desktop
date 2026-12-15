@@ -58,7 +58,7 @@ Anyswitch Desktop 面向下列本地 AI 客户端提供配置同步、状态检�
 主要能力：
 
 - **多地址退避与协议透传**：支持配置 `fallbackURLs` 顺序退避与重试，支持 Anthropic Messages API 与 OpenAI Chat Completions / Responses 双向转换。
-- **号池与自动路由**：支持将多个上游渠道组合为号池，或为自定义虚拟模型配置多跳路由链。
+- **号池与[模型路由映射](docs/architecture.md#模型路由映射)**　把多个渠道或号池中的模型合并为一个可选名称。按顺序回退，或根据在途请求和响应质量分流。
 - **使用统计与本地会话**：记录请求量、Token 消耗、首字响应时间（TTFT）、生成速率（TPS）与 90 天热力图，并支持只读浏览各客户端本地会话历史。
 - **内置终端、Skills 与预设**：在虚拟终端中运行 PowerShell 或已安装客户端，集中管理共享提示词预设，并通过本地仓库与 NTFS junction 部署 Skills。
 

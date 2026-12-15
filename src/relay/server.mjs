@@ -62,8 +62,7 @@ function readBody(req) {
 // deps are the same injected IO surface handler.mjs takes, plus an optional
 // sessionTracker for per-launch metrics reporting. deps.agentId names the
 // endpoint this per-launch relay serves (default "claude"; the kimi launcher
-// passes "kimi") — it drives the auto catalog entry, chain routing and the
-// log label, so a kimi relay's traffic never lands in the claude bucket.
+// passes "kimi"). Attribution and logging use this identity.
 export function createRelayServer(deps) {
   const handler = createHandler(deps);
   const tracker = deps?.sessionTracker ?? null;
@@ -91,9 +90,6 @@ export function createRelayServer(deps) {
 
     try {
       if (path === "/v1/models" && req.method === "GET") {
-        // The per-launch relay serves exactly one endpoint: the launched
-        // agent (agentId). Passing the id lets the catalog offer that
-        // endpoint's route chain as the "auto" virtual model.
         const result = await handler.handleModels(req.headers, agentId);
         sendJson(res, result.status, result.body);
         return;
@@ -140,10 +136,7 @@ export function createRelayServer(deps) {
           // wire ids — those take the classic path below untouched.
           const poolPlan = await handler.planPoolMessages(req.headers, body, agentId);
 
-          // Chain routing (自动路由): a body.model of "auto" walks this
-          // endpoint's route chain (per-launch relay = the agentId endpoint).
-          // planChainMessages returns null for anything else — pool and plain
-          // provider wire ids take their paths above/below untouched.
+          // A mapping name selects the shared planner for this relay.
           const chainPlan = poolPlan === null
             ? await handler.planChainMessages(req.headers, body, agentId, agentId)
             : null;
@@ -178,11 +171,7 @@ export function createRelayServer(deps) {
           // end and pin activeRequests at 1 forever. Session-level wiring
           // (member attribution, keep-alive counters) stays on the tracker.
           if (request) reqTracker = { ...tracker, ...request };
-          // Auto-route stats attribution: journal rows land on the serving
-          // chain node (node + bound model) instead of the virtual "auto" —
-          // same wiring as the resident relay paths. reqTracker prefers the
-          // per-request handle, so concurrent in-session requests each carry
-          // their own resolver.
+          // Attribute each concurrent request to its own serving node and bound model.
           if (chainPlan) reqTracker?.setAttributeResolver?.((memberId) => chainPlan.attributeOf?.(memberId) ?? null);
 
           if (poolPlan !== null && !poolPlan.ok) {

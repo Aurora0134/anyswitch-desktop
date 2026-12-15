@@ -2,9 +2,9 @@ import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { contentHash, atomicWriteFile, withDirectoryLock, LockTimeoutError } from "../store/atomic-write.mjs";
 import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, withAggregateChannel } from "./merge-common.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { modalitiesFromStoreModel } from "../catalog/modalities-fallback.mjs";
 import { resolveEndpointEfforts } from "../catalog/effort-catalog.mjs";
@@ -44,7 +44,7 @@ export function zcodeCliSidecarPath(root) {
 
 export function buildZcodeProviderEntry(providerId, provider, port, token, catalog = null) {
   const prefixedId = `_${providerId}`;
-  // Pseudo-channels (auto routing) name a different relay URL segment than
+  // Mapping providers name a different relay URL segment than
   // their own id; real channels never set baseUrlSegment.
   const segment = provider.baseUrlSegment ?? providerId;
   const baseURL = `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1`;
@@ -99,10 +99,7 @@ export function buildZcodeProviderEntry(providerId, provider, port, token, catal
 export function mergeZcodeConfig(existing, managedProviders, port, token, previousManaged = [], autoChannel = null, catalog = null) {
   const merged = { ...existing, provider: { ...(existing.provider ?? {}) } };
   const currentManaged = [];
-  // Append the virtual auto-routing channel outside the entry-builder system:
-  // it flows through the same cleanup/inject loops as any real channel, so
-  // deleting the endpoint's chain makes the next sync drop `_auto` via the
-  // ordinary previousManaged path.
+  // The shared provider follows the same cleanup path as every managed channel.
   const providers = withAggregateChannel(managedProviders, autoChannel);
 
   for (const prevId of previousManaged) {

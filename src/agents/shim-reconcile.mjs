@@ -1,8 +1,7 @@
 // 垫片对账——把 ~/.config/anyswitch-bin 的命令门牌维持成「接线状态的终端投影」。
 //
 // 语义（2026-11-03 用户裁决「垫片随产品安装」）：
-//   - 已接线（store 有可见渠道、或启用虚拟模型——这两者全体端点共享——或该端
-//     点自己的 auto 链）且本机装了该 Agent → 三件套在盘、内容指向当前
+//   - 有可见渠道或已启用映射且本机安装了该 Agent 时，三件套在盘并指向当前
 //     launcher 路径、其目录置顶用户 PATH。置顶是必要条件：追加条目永远排在
 //     Agent 自己的安装目录之后，命令查找轮不到门牌（见下方 PATH 批量手术）。
 //   - 掉线或 Agent 已不在的端点 → 门牌撤下；PATH 条目等目录清空后一并撤，
@@ -123,14 +122,10 @@ function endpointInstalled(specId, base, fs) {
   return fs.existsSync(path);
 }
 
-/**
- * 端点此刻是否接线。渠道与虚拟模型是全体端点共享的（各 Agent 的配置同步写
- * 同一份可见渠道集——deriveVisibleChannels 的端点无关是有意设计），链才是端
- * 点维度：任一共享面在、或该端点自己的 auto 链在，即视为接线。
- */
-export function isEndpointWired(store, endpointId) {
+/** 各端点共享可见渠道和已启用的映射。 */
+export function isEndpointWired(store) {
   if (Object.keys(deriveVisibleChannels(store)).length > 0) return true;
-  return deriveAnyswitchChannel(store, endpointId) !== null;
+  return deriveAnyswitchChannel(store) !== null;
 }
 
 /**
@@ -226,7 +221,7 @@ export async function reconcileShims(deps = {}) {
       hasFiles = false;
     }
     try {
-      const wanted = isEndpointWired(store, spec.id) && isEndpointInstalled(spec.id, env);
+      const wanted = isEndpointWired(store) && isEndpointInstalled(spec.id, env);
       if (wanted) {
         // 在盘的是异形（用户自己的启动器）就不覆盖：尊重自定义，宁可少装。
         if (hasFiles && !shimSetIsOurs(spec, dir, fs, { installRoot })) {

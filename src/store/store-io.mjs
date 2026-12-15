@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
-import { validateStore } from "./store-schema.mjs";
+import { migrateModelMappings, validateStore } from "./store-schema.mjs";
 import { validateCredentialRef } from "./credential-ref.mjs";
 import { atomicWriteFile, casWriteFile, contentHash } from "./atomic-write.mjs";
 
@@ -59,7 +59,7 @@ export function loadStore(paths = storePaths()) {
   if (!result.valid) {
     return { ok: false, reason: LOAD_REASON.INVALID, errors: result.errors };
   }
-  return { ok: true, store: parsed, text, hash: contentHash(text) };
+  return { ok: true, store: migrateModelMappings(parsed), text, hash: contentHash(text) };
 }
 
 // Resolve a credentialFile to an absolute path under the credentials root.
@@ -99,7 +99,7 @@ export function writeStore(store, { paths = storePaths(), expectedHash } = {}) {
   if (!result.valid) {
     return { ok: false, reason: "refusing to write a schema-invalid store", errors: result.errors };
   }
-  const text = `${JSON.stringify(store, null, 2)}\n`;
+  const text = `${JSON.stringify(migrateModelMappings(store), null, 2)}\n`;
   try {
     if (expectedHash === undefined) {
       atomicWriteFile(paths.storeFile, text);

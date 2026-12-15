@@ -42,12 +42,12 @@ import { nativeModelState, restoreNativeModel } from "./native-model.mjs";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { contentHash, atomicWriteFile } from "../store/atomic-write.mjs";
-import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, AUTO_CHANNEL_KEY, deriveAnyswitchChannel, isAggregatePlaceholder, withAggregateChannel } from "./merge-common.mjs";
+import { readSidecar as readSidecarFile, writeSidecar as writeSidecarFile, deriveAnyswitchChannel, withAggregateChannel } from "./merge-common.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 import { resolveEndpointEfforts, catalogForRoot, effortSupplementEnabled } from "../catalog/effort-catalog.mjs";
-// Shared endpoint-aware derivation of the virtual auto-routing channel
+// Shared derivation of the Anyswitch mapping provider
 // (merge-common.mjs) — re-exported so the launcher/tests import one module.
-export { deriveAutoRouteChannel, deriveAnyswitchChannel } from "./merge-common.mjs";
+export { deriveAnyswitchChannel } from "./merge-common.mjs";
 // Single shared implementation (pool-providers.mjs) — the merge modules must
 // never carry their own catalog semantics again.
 export { extractManagedProviders } from "../channels/pool-providers.mjs";
@@ -64,15 +64,6 @@ export const MANAGED_END = "# <<< anyswitch-managed-grok <<<";
 // relay 侧按 x-agent-id 同一条白名单校验）。
 const GROK_AGENT_ID = "grok";
 const MANAGED_ID_PREFIX = "anyswitch-";
-// Bare catalog key for the auto pseudo-channel's trigger-word model: that one
-// model is literally named "auto", so packing it normally would read
-// "anyswitch-auto~auto". Only this single model takes the short key — the
-// channel's other virtual models keep their own channel-qualified slugs (see
-// managedModelKey), because folding several models onto one key would get all
-// of them dropped by the duplicate-key gate in buildGrokManagedToml. The
-// managed prefix stays so the stale-table strip catches it like every other
-// managed entry.
-export const AUTO_MODEL_KEY = `${MANAGED_ID_PREFIX}${AUTO_CHANNEL_KEY}`;
 // Picker copy for the reasoning_efforts sub-tables: low→xhigh mirror the
 // wording of grok's built-in model catalog; none/minimal/max extend the same
 // style because the built-ins never ship those levels.
@@ -124,25 +115,12 @@ export function grokConfigPath(base = process.env) {
 // PROVIDER_ID is [A-Za-z0-9._-], pools included), so the first "~" is the one
 // and only channel/model boundary whatever the model id itself contains ("/",
 // even another "~").
-export function managedModelKey(channelId, modelId, provider) {
-  // Anyswitch 伪渠道：唯一的裸触发词模型 "auto" 落 AUTO_MODEL_KEY；旗下虚拟
-  // 模型（同名分组下的其余模型）是独立请求名，必须各占一键——塌到同一个
-  // AUTO_MODEL_KEY 会被去重门整条跳过，虚拟模型从 grok 目录里消失。键保持
-  // anyswitch- 前缀 + 渠道限定 slug，陈表清理与真渠道同一套机制。
-  // 伪渠道按 aggregatePlaceholder 标记识别而非键名：撞名时它的 map 键是
-  // fallback（"anyswitch"…），此时真实渠道 auto 走普通分支拿
-  // "anyswitch-auto~<model>"——占位的 slug 段也随之改取实际键，否则真实渠道
-  // 里与虚拟模型同名的模型会和占位行撞成同名表，去重门会把占位行整条跳过。
-  if (isAggregatePlaceholder(provider)) {
-    if (modelId === AUTO_CHANNEL_KEY) return AUTO_MODEL_KEY;
-    const namespace = channelId === AUTO_CHANNEL_KEY ? AUTO_CHANNEL_KEY : channelId;
-    return `${MANAGED_ID_PREFIX}${packChannelModelSlug(namespace, modelId)}`;
-  }
+export function managedModelKey(channelId, modelId) {
   return `${MANAGED_ID_PREFIX}${packChannelModelSlug(channelId, modelId)}`;
 }
 
 // One table per (channel, model) pair. base_url points at the channel's relay
-// segment; pseudo-channels (auto routing) name a different URL segment than
+// segment; mapping providers name a different URL segment than
 // their own id (the chain head), real channels never set baseUrlSegment.
 export function buildGrokManagedToml(managedProviders, port, token, effort = null) {
   const lines = [MANAGED_BEGIN, "# OpenAI chat/completions models routed through the local Anyswitch relay.", ""];
@@ -160,7 +138,7 @@ export function buildGrokManagedToml(managedProviders, port, token, effort = nul
     const baseUrl = `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1`;
     const channelLabel = provider?.channelName ?? provider?.displayName ?? providerId;
     for (const [modelId, model] of Object.entries(provider?.models ?? {})) {
-      const key = managedModelKey(providerId, modelId, provider);
+      const key = managedModelKey(providerId, modelId);
       if (seenKeys.has(key)) {
         skipped.push({
           key,
@@ -173,10 +151,7 @@ export function buildGrokManagedToml(managedProviders, port, token, effort = nul
       seenKeys.add(key);
       const modelLabel =
         typeof model?.displayName === "string" && model.displayName.length > 0 ? model.displayName : modelId;
-      // 渠道名进显示名：grok 的选择器每行只读 name，跨渠道同名模型不带渠道名
-      // 就是无法区分的重复行（codex 目录 display_name 同款理由）。Anyswitch
-      // 伪渠道的 auto 是链路由触发词、但不是渠道名——它的行同样带
-      // 「 · Anyswitch」，与真渠道的呈现口径一致。
+      // Grok 只显示 name，同名模型靠渠道名区分。
       const displayName = `${modelLabel} · ${channelLabel}`;
       // Same chain as the kimi/dsh writers (context-fallback.mjs): the store's
       // discovered contextWindow wins; without it the keyword tier table
@@ -288,7 +263,7 @@ const MODELS_DEFAULT_RE = /^(\s*(?:"default"|'default'|default)\s*=\s*)(["'])([^
 export function protectModelsDefault(text, modelKeys) {
   if (!Array.isArray(modelKeys) || modelKeys.length === 0) return text;
   const current = new Set(modelKeys);
-  const target = current.has(AUTO_MODEL_KEY) ? AUTO_MODEL_KEY : modelKeys[0];
+  const target = modelKeys[0];
 
   const lines = text.split("\n");
   let inModels = false;
@@ -313,10 +288,7 @@ export function protectModelsDefault(text, modelKeys) {
 
 export function mergeGrokConfigToml(existingText, managedProviders, port, token, autoChannel = null, effort = null) {
   const preserved = stripManagedTables(stripManagedBlock(existingText ?? ""));
-  // The managed block is regenerated wholesale on every merge, so appending
-  // the virtual auto-routing channel here is also its whole cleanup story:
-  // once the endpoint's chain is deleted, autoChannel derives as null and the
-  // next sync's block simply no longer contains `anyswitch-auto`.
+  // Rebuilding the block drops mappings that disappeared since the last sync.
   const providers = withAggregateChannel(managedProviders, autoChannel);
   const { text: managedText, managed, modelKeys, skipped } = buildGrokManagedToml(providers, port, token, effort);
   const trimmedHead = preserved.replace(/\s+$/, "");
@@ -351,7 +323,7 @@ export function writeGrokConfigToml(filePath, text) {
 // reasoning_efforts sub-table (wholesale regeneration is also the cleanup).
 export function writeGrokConfig(store, port, token, sidecarRoot, configPath = grokConfigPath(), effort = null) {
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, "grok");
+  const autoChannel = deriveAnyswitchChannel(store);
   const previous = readSidecar(sidecarRoot);
   const previousManaged = previous.providers;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {

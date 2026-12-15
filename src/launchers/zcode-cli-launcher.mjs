@@ -165,7 +165,7 @@ export function buildZcodeCliNativeEnv({ base = {}, builtinConfigPath }) {
 // sidecar 终态始终同属一轮。
 export async function writeZcodeCliConfig(store, port, token, slotRoot, sidecarPath = zcodeCliSidecarPath(dirname(slotRoot))) {
   const managedProviders = extractManagedProviders(store);
-  const autoChannel = deriveAnyswitchChannel(store, "zcode");
+  const autoChannel = deriveAnyswitchChannel(store);
   // Same early-exit contract as the desktop writeZcodeConfig: a machine with no
   // channels and no prior injection must not get files created on every launch.
   // 「上一轮有没有注入」看槽位文件是否存在——退役清理的对象就在文件里；sidecar

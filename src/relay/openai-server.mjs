@@ -7,7 +7,9 @@ import { translateResponsesRequest } from "./responses-translate.mjs";
 import { validateStore } from "../store/store-schema.mjs";
 import { isPoolFailoverStatus, resolvePool } from "../channels/pool-routing.mjs";
 import { deriveVisibleChannels } from "../channels/pool-providers.mjs";
-import { isChainFailoverStatus, buildChainRuntime, AUTO_MODEL, resolveVirtualModelEntry } from "../channels/chain-routing.mjs";
+import { isChainFailoverStatus, buildChainRuntime } from "../channels/chain-routing.mjs";
+import { resolveModelMapping } from "../channels/model-routing.mjs";
+import { createLoadBalancer } from "../channels/pool-load-routing.mjs";
 import { sanitizeInstanceId, INSTANCE_ID_MAX_LEN } from "../agents/agent-metrics.mjs";
 import { instanceIdFromSocket, bindLateSocketInstance, socketFallbackClientPid, SOCKET_OVERRIDE_AGENT_IDS, UNTRUSTED_INSTANCE_HEADER_AGENT_IDS } from "../agents/late-socket-instance.mjs";
 import { wireIdToStatModel, wireIdToTargetId } from "./wire-id.mjs";
@@ -400,8 +402,7 @@ function prefixedAgentId(agentHint) {
 // 无归属。kimi 同理：launcher 经 KIMI_CODE_CUSTOM_HEADERS
 // env 注入 x-agent-id: kimi —— 身份只能走 env，不能写进 config.toml，
 // 因为 config 的 customHeaders 会覆盖 env 同名头，UA 识别降级为未走 launcher
-// 直连时的防线——不识别的话 kimi 的链式路由（自动路由 auto）没有端点链可用、
-// 直接 404。codex 同理：launcher 经 codex-merge-config 的
+// 直连时的归属兜底。Codex 同理，launcher 经 codex-merge-config 的
 // http_headers 注入 x-agent-id: codex，UA 识别（codex_cli_rs / codex-tui）是未走
 // launcher 直连时的防线。与 anthropicAgentIdFrom 的 UA 口径保持一致。
 //
@@ -458,7 +459,7 @@ function logUnattributedRequest(deps, surface, req, model) {
 }
 
 // Anthropic-native clients don't send x-agent-id, so we sniff the UA for
-// metrics routing and chain (自动路由) lookup. Returns null when unknown.
+// metrics attribution. Returns null when unknown.
 // A whitelisted explicit header still wins, keeping both paths' attribution
 // rules symmetric.
 function anthropicAgentIdFrom(headers) {
@@ -570,8 +571,7 @@ function resolveChannelModelSlug(path, body, deps) {
 }
 
 // 聚合入口段（AGGREGATE_ENTRY_SEGMENT，"auto"）的裸模型分派。该段是聚合供应商
-// 的固定地址（写入侧 deriveCodexAggregateChannel），slug 剥离与 auto/虚拟模型
-// 拦截各有既有位置，本函数只补最后一格：裸模型名在可见渠道里做精确匹配——
+// 的固定地址。跳过渠道限定名和已启用映射，在可见渠道里精确查找裸模型名。
 // 唯一命中即改写路由段（归属与生成门随之落真实渠道，身份前缀同 slug 改写纪律
 // 保留），歧义与无命中明确报错，绝不回落到无关渠道。渠道/号池撞名 auto 时
 // 整体退场（写入侧同判据回落链头段），该段保持经典/号池语义。
@@ -582,13 +582,11 @@ function resolveAggregateBareModel(path, body, deps) {
   if (!parsed.ok || parsed.providerId !== AGGREGATE_ENTRY_SEGMENT) return null;
   const model = body?.model;
   if (typeof model !== "string" || model.length === 0 || model.includes(CHANNEL_MODEL_SEPARATOR)) return null;
-  // auto/虚拟模型是链规划的触发词，拦截位在下游，这里不碰。
-  if (model === AUTO_MODEL) return null;
   const loaded = deps.loadStore?.();
   if (!loaded?.ok) return null;
   const store = loaded.store;
   if (store?.providers?.[AGGREGATE_ENTRY_SEGMENT] !== undefined || resolvePool(store, AGGREGATE_ENTRY_SEGMENT)) return null;
-  if (resolveVirtualModelEntry(store, model)) return null;
+  if (resolveModelMapping(store, model)) return null;
   const hits = [];
   for (const [channelId, channel] of Object.entries(deriveVisibleChannels(store))) {
     if (channel?.models?.[model] !== undefined) hits.push(channelId);
@@ -637,8 +635,10 @@ export function agentsActivitySnapshotFromAgents(agents) {
 }
 
 export function createOpenAIRelayServer(deps) {
-  const handler = createOpenAIHandler(deps);
-  const anthropicHandler = createHandler(deps);
+  // Both protocols contribute to the same mapping load and quality history.
+  const routingDeps = { ...deps, mappingBalancer: deps.mappingBalancer ?? createLoadBalancer() };
+  const handler = createOpenAIHandler(routingDeps);
+  const anthropicHandler = createHandler(routingDeps);
 
   const server = createServer(async (req, res) => {
     if (!isLoopback(req.socket.remoteAddress)) {
@@ -845,7 +845,7 @@ export function createOpenAIRelayServer(deps) {
     // panel (47920 → /panel/api/route-chain/runtime). The chain backoff state
     // lives in this process's handler closures — one chainState per protocol
     // frontend (openai / anthropic) — so the payload merges both
-    // snapshots, keeping the newest record (max since) per endpoint
+    // snapshots, keeping the newest record (max since) per mapping
     // (see buildChainRuntime). Per-launch relay processes (claude/kimi) keep
     // their own state in THEIR closures; their session reporters piggyback a
     // chainRuntime dump on every session-report POST, and the collector
@@ -1041,11 +1041,7 @@ export function createOpenAIRelayServer(deps) {
         res.on("close", onResAborted);
 
         try {
-          // Chain routing (自动路由): body.model === "auto" walks the
-          // requesting agent's route chain. It takes priority over pool
-          // routing because "auto" is a virtual model no real channel (and
-          // therefore no pool member catalog) carries. Returns null when the
-          // model is not "auto" or the agent has no chain.
+          // Resolve the requested mapping before interpreting a pool URL.
           const chainPlan = await handler.planChainChatCompletions(routePath, req.headers, body, openaiAgentId, requestInstanceId);
           if (chainPlan !== null && !chainPlan.ok) {
             tracker?.recordEnd({ status: chainPlan.status, error: { status: chainPlan.status, message: chainPlan.body?.error?.message || "Error" } });
@@ -1070,20 +1066,16 @@ export function createOpenAIRelayServer(deps) {
           // Chains and pools share the flat per-member call plan shape
           // ({ members, noteSuccess }), so the fan-out below consumes either.
           const memberPlan = chainPlan ?? poolPlan;
-          const planLabel = chainPlan ? `chain for "${chainPlan.agentId}"` : `pool "${poolPlan?.poolId}"`;
+          const planLabel = chainPlan ? `mapping "${chainPlan.mappingName}"` : `pool "${poolPlan?.poolId}"`;
           // Failover semantics differ by plan kind: chain plans treat an
           // upstream 404 as a node-level failure (the node cannot serve its
           // bound model), pool plans keep 404 request-shaped (passthrough).
           const isFailoverStatus = chainPlan ? isChainFailoverStatus : isPoolFailoverStatus;
-          // Auto-route stats attribution: journal/stability rows land on the
-          // node that actually serves the request (node + bound model) so the
-          // virtual model "auto" never becomes an independent stats entry.
-          // Pool plans keep their pool-level attribution (no resolver).
+          // Keep statistics on the serving source and concrete model.
           if (chainPlan) tracker?.setAttributeResolver?.((memberId) => chainPlan.attributeOf?.(memberId) ?? null);
 
           // 聚合段裸模型的终局错误（歧义/无命中）：tracker 已就位，计数口径
-          // 与经典路径的 4xx 一致。与 memberPlan 互斥——裸模型名既不是 auto/
-          // 虚拟模型，聚合段也不是号池。
+          // 与经典路径的 4xx 一致。映射和号池各自处理自己的请求。
           if (aggregate?.status) {
             tracker?.recordEnd({ status: aggregate.status, error: { status: aggregate.status, message: aggregate.body?.error?.message || "Error" } });
             sendJson(res, aggregate.status, aggregate.body);
@@ -1385,8 +1377,7 @@ export function createOpenAIRelayServer(deps) {
           return;
         }
 
-        // Detect the agent from the user-agent header for metrics routing
-        // and chain (自动路由) lookup.
+        // Detect the agent for metrics attribution.
         const agentId = anthropicAgentIdFrom(req.headers);
         if (agentId === null) logUnattributedRequest(deps, "anthropic messages", req, body?.model);
         // Claude 非流式 = 引擎内部噪声（见 isClaudeBackgroundMessagesRequest）：
@@ -1410,9 +1401,7 @@ export function createOpenAIRelayServer(deps) {
         // 须在号池/链规划之前算好（只依赖 agentId 与后台标记，与规划无涉）。
         const requestInstanceId = agentId === null || claudeBackground ? null : instanceIdForRequest(req, agentId, deps, requestClientPid);
 
-        // Chain routing (自动路由): body.model === "auto" walks the
-        // requesting agent's route chain and takes priority over pool
-        // routing (a virtual model no pool member catalog carries).
+        // Names published as anthropic/<name> select the same mappings.
         const chainPlan = await anthropicHandler.planChainMessages(req.headers, body, agentId, requestInstanceId);
 
         // Pool routing: a body.model of anthropic/<pool-id>/<model>
@@ -1426,7 +1415,7 @@ export function createOpenAIRelayServer(deps) {
         // Chains and pools share the flat per-member call plan shape
         // ({ members, noteSuccess }), so the fan-out below consumes either.
         const memberPlan = chainPlan ?? poolPlan;
-        const planLabel = chainPlan ? `chain for "${chainPlan.agentId}"` : `pool "${poolPlan?.poolId}"`;
+        const planLabel = chainPlan ? `mapping "${chainPlan.mappingName}"` : `pool "${poolPlan?.poolId}"`;
         // Failover semantics differ by plan kind: chain plans treat an
         // upstream 404 as a node-level failure (the node cannot serve its
         // bound model), pool plans keep 404 request-shaped (passthrough).
@@ -1452,9 +1441,7 @@ export function createOpenAIRelayServer(deps) {
           path: "anthropic",
           background: claudeBackground,
         });
-        // Auto-route stats attribution: journal/stability rows land on the
-        // serving chain node (node + bound model) instead of the virtual
-        // model "auto". Pool plans keep pool-level attribution (no resolver).
+        // Keep statistics on the serving source and concrete model.
         if (chainPlan) tracker?.setAttributeResolver?.((memberId) => chainPlan.attributeOf?.(memberId) ?? null);
         if (!claudeBackground) {
           bindLateSocketInstance(req, agentId, deps, tracker, {
