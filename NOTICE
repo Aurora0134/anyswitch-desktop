@@ -29,3 +29,6 @@ https://github.com/openai/codex/blob/d63a9b8344cfe58bc78bbe319b560378fc8756ef/co
 OpenAI Codex
 Copyright 2025 OpenAI
 Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The bundled service uses npm's semver library under the ISC license.
+See node_modules/semver/LICENSE in the service directory.

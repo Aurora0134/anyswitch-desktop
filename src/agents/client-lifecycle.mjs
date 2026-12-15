@@ -1,7 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { resolveHttpProxy, openViaProxy } from "../ops/net-proxy.mjs";
+import { runNpmInstall } from "./npm-install.mjs";
+import { clientCommand } from "./client-command.mjs";
+import { updateDshPlugin } from "../launchers/dsh-tui-update.mjs";
 import { tmpdir } from "node:os";
 import { compareVersions, parseVersion } from "../ops/version-check.mjs";
 
@@ -40,10 +46,7 @@ export const NATIVE_CLIENTS = Object.freeze({
   }),
 });
 
-// 桌面形态走系统包管理器升级的客户端：codex 桌面端是 Microsoft Store 托管的 MSIX，
-// 官方商店条目固定为 9PLM9XGG6VKS（商店 API 不支持静默装，winget 是唯一不交互的
-// 入口）。winget 报「找不到可用的升级」时退出码 43＝已是最新；其余失败降级为打开
-// 商店条目页——商店会话本身不该由后台 worker 代演。
+// Codex 桌面版由 Store 托管。只能升级现有安装，是否生效由 worker 复测。
 export const WINGET_CLIENTS = Object.freeze({
   codex: Object.freeze({
     packageId: "9PLM9XGG6VKS",
@@ -86,9 +89,7 @@ export const OFFICIAL_MSIX_CLIENTS = Object.freeze({
   }),
 });
 
-// 一次「更新」要动的形态腿：npm / 原生客户端天然只有 CLI 一条腿；claude 多一条
-// 官渠 MSIX 桌面腿，codex 多一条商店腿，dsh 多一条官渠发布文件桌面腿。多腿串行
-// 执行，成败按腿分别记录。
+// 可选的目标。每次请求只允许执行其中一个。
 export function clientLifecycleLegs(id) {
   const kind = clientLifecycleKind(id);
   if (!kind) return Object.freeze([]);
@@ -96,12 +97,12 @@ export function clientLifecycleLegs(id) {
   if (Object.hasOwn(WINGET_CLIENTS, id)) legs.push({ form: "desktop", kind: "winget" });
   if (Object.hasOwn(OFFICIAL_MSIX_CLIENTS, id)) legs.push({ form: "desktop", kind: "official-msix" });
   if (Object.hasOwn(OFFICIAL_FEED_CLIENTS, id)) legs.push({ form: "desktop", kind: "official-feed" });
+  if (id === "dsh") legs.push({ form: "tui", kind: "plugin" });
   return Object.freeze(legs);
 }
 
 export const CLIENT_ACTIONS = Object.freeze(["install", "update"]);
 const NATIVE_ACTIONS = Object.freeze(["update"]);
-const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 // 面板能代管生命周期的客户端与执行形态；null 表示只能给官方入口、面板不执行任何写入。
 // 用自身属性判定：普通对象会从原型链上捡到 constructor/toString 这类名字。
@@ -118,115 +119,33 @@ export function clientLifecycleActions(id) {
   return kind === "npm" ? CLIENT_ACTIONS : kind === "native" ? NATIVE_ACTIONS : [];
 }
 
-function packageFor(id) {
-  return typeof id === "string" && Object.hasOwn(CLIENT_PACKAGES, id) ? CLIENT_PACKAGES[id] : null;
-}
-
-// npm 与 node 装在同一份里。直接让当前这个 node 跑它旁边的 npm-cli.js，
-// 既不必依赖 panel-host 启动环境里的 PATH（快捷方式拉起的进程 PATH 可能很窄），
-// 也不经过 shell——包名来自上面的固定表，客户端 id 只做查表，没有拼接面。
-export function resolveNpmCli({ execPath = process.execPath, io = { existsSync } } = {}) {
-  const candidate = join(dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js");
-  return io.existsSync(candidate) ? candidate : null;
-}
-
 function tailLines(text, limit, maxChars) {
   const lines = String(text ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const tail = lines.slice(Math.max(0, lines.length - limit)).join("\n");
   return tail.length > maxChars ? tail.slice(tail.length - maxChars) : tail;
 }
 
-// 走 `npm install --global` 装或升一个包，包名由调用方从固定表查出、不来自请求。
-// version 默认 latest，需要钉住时由调用方传入；registry / allowScripts 只在调用方
-// 显式给出时追加，否则沿用用户 npm 配置与默认脚本策略（白名单不放行 postinstall）。
-// 超时给得很宽、只当泄漏兜底：中途杀 npm 会在全局目录里留下半截安装，比等它跑完更糟。
-function runNpmInstall({
-  pkg,
-  version = "latest",
-  registry = null,
-  allowScripts = null,
-  spawn,
-  execPath,
-  io,
-  timeoutMs,
-  maxOutputChars,
-}) {
-  const npmCli = resolveNpmCli({ execPath, io });
-  if (!npmCli) return Promise.resolve({ ok: false, npmMissing: true, output: "" });
-  const args = [npmCli, "install", "--global", "--no-audit", "--no-fund"];
-  if (registry) args.push(`--registry=${registry}`);
-  if (allowScripts) args.push(`--allow-scripts=${allowScripts}`);
-  args.push(`${pkg}@${version}`);
-  return new Promise((done) => {
-    spawn(
-      execPath,
-      args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
-      (error, stdout, stderr) => {
-        const raw = String(stderr ?? "").trim() || String(stdout ?? "").trim();
-        done({ ok: !error, timedOut: Boolean(error?.killed), output: tailLines(raw, 8, maxOutputChars) });
-      },
-    );
-  });
-}
-
-// 执行体路径来自本地检测（GROK_EXECUTABLE 覆盖时已要求绝对路径 .exe），面板请求里
-// 换不掉它；两跳都不经 shell，参数逐项传递。spec 里没有 package 的客户端（qoder）
-// 没有降级安装这一跳：官方最新版本拿不准时不做兜底安装——宁可报失败，也不能拿一个
-// 可能落后的 dist-tag 覆盖正在跑的执行体。
-function runNativeSelfUpdate({
-  id,
-  commandPath,
-  targetVersion,
-  spawn,
-  execPath,
-  io,
-  timeoutMs,
-  maxOutputChars,
-}) {
+async function runNativeSelfUpdate(options) {
+  const { id, commandPath, spawn, timeoutMs, maxOutputChars } = options;
   const spec = NATIVE_CLIENTS[id];
-  if (typeof commandPath !== "string" || !isAbsolute(commandPath)) {
-    return Promise.resolve({ ok: false, unsupported: true, output: "" });
-  }
-  return new Promise((done) => {
-    spawn(
-      commandPath,
-      [...spec.updateArgs],
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
-      (error, stdout, stderr) => {
-        const raw = String(stderr ?? "").trim() || String(stdout ?? "").trim();
-        const selfUpdateOutput = tailLines(raw, 8, maxOutputChars);
-        if (!error) done({ ok: true, timedOut: false, output: selfUpdateOutput });
-        else if (!spec.package || !SEMVER.test(String(targetVersion ?? ""))) {
-          done({ ok: false, timedOut: Boolean(error.killed), output: selfUpdateOutput });
-        } else {
-          runNpmInstall({
-            pkg: spec.package,
-            version: targetVersion,
-            registry: spec.registry,
-            allowScripts: spec.package,
-            spawn,
-            execPath,
-            io,
-            timeoutMs,
-            maxOutputChars,
-          }).then((fallback) => done(fallback.ok
-            ? fallback
-            : { ...fallback, output: [selfUpdateOutput, fallback.output].filter(Boolean).join("\n") }));
-        }
-      },
-    );
+  const command = clientCommand(commandPath, spec.updateArgs[0]);
+  if (!command) return { ok: false, unsupported: true };
+  const result = await new Promise(done => {
+    spawn(command.file, command.args, {
+      ...command.options, timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: "utf8",
+    }, (error, stdout, stderr) => done({
+      ok: !error, timedOut: !!error?.killed || error?.code === "ETIMEDOUT",
+      output: tailLines(stderr || stdout, 8, maxOutputChars),
+    }));
   });
+  if (result.ok || result.timedOut || !spec.package || process.env.GROK_EXECUTABLE || !options.tools) return result;
+  return runNpmInstall({ ...options, pkg: spec.package });
 }
 
-// winget 报「找不到可用的升级」时退出码 43；文案随系统语言走，中英两份都对。
-const WINGET_NO_UPGRADE = /找不到可用的升级|no applicable upgrade|no available upgrade found/i;
+const WINGET_NO_UPGRADE = /找不到可用的升级|没有可用的升级|no applicable (?:upgrade|update)|no available upgrade found/i;
 
-// 桌面腿：winget 走商店源静默升级商店托管的 MSIX。ENOENT＝winget 不存在或不在
-// PATH，这条腿如实记失败；exit 43／无可用升级文案＝已是最新（ok 且未动版本）；
-// 其余非零才是失败。超时任由上层给宽限，商店包下载起来比 npm 慢得多。
 function runWingetUpdate({ spec, spawn, timeoutMs, maxOutputChars }) {
-  const args = ["install", "--id", spec.packageId, "--source", "msstore"];
+  const args = ["upgrade", "--exact", "--id", spec.packageId, "--source", "msstore", "--silent", "--disable-interactivity"];
   return new Promise((done) => {
     spawn(
       "winget",
@@ -236,8 +155,10 @@ function runWingetUpdate({ spec, spawn, timeoutMs, maxOutputChars }) {
         const raw = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
         const output = tailLines(raw, 8, maxOutputChars);
         if (error && error.code === "ENOENT") return done({ ok: false, wingetMissing: true, output });
-        if (!error || error.code === 43 || WINGET_NO_UPGRADE.test(raw)) {
-          return done({ ok: true, noUpgrade: Boolean(error), timedOut: false, output });
+        if (error?.killed) return done({ ok: false, timedOut: true, output });
+        const noUpgrade = error?.code === 43 || (error?.code >>> 0) === 0x8A15002B || WINGET_NO_UPGRADE.test(raw);
+        if (!error || noUpgrade) {
+          return done({ ok: true, noUpgrade, timedOut: false, output });
         }
         done({ ok: false, timedOut: Boolean(error.killed), output });
       },
@@ -288,7 +209,17 @@ const PS_MSIX_DOWNLOAD = String.raw`$ProgressPreference = 'SilentlyContinue'
 try { Invoke-WebRequest -Uri $env:ANYS_MSIX_URL -OutFile $env:ANYS_MSIX_OUT -UseBasicParsing }
 catch { Remove-Item $env:ANYS_MSIX_OUT -Force -ErrorAction SilentlyContinue; exit 1 }`;
 
-const PS_MSIX_SIGNATURE = String.raw`$s = Get-AuthenticodeSignature -FilePath $env:ANYS_MSIX_OUT; @{ status = [string]$s.Status; signer = [string]$s.SignerCertificate.Subject } | ConvertTo-Json -Compress`;
+const PS_MSIX_SIGNATURE = String.raw`$ErrorActionPreference = 'Stop'
+$s = Get-AuthenticodeSignature -LiteralPath $env:ANYS_MSIX_OUT
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [IO.Compression.ZipFile]::OpenRead($env:ANYS_MSIX_OUT)
+try {
+  $reader = New-Object IO.StreamReader($zip.GetEntry('AppxManifest.xml').Open())
+  try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+  $id = $manifest.Package.Identity
+  $existing = Get-AppxPackage -Name $env:ANYS_MSIX_PACKAGE | Select-Object -First 1
+  @{ status = [string]$s.Status; signer = [string]$s.SignerCertificate.Subject; name = [string]$id.Name; version = [string]$id.Version; samePublisher = [bool]($existing.Publisher -and $existing.Publisher -eq $id.Publisher) } | ConvertTo-Json -Compress
+} finally { $zip.Dispose() }`;
 
 const PS_MSIX_INSTALL = String.raw`Add-AppxPackage -Path $env:ANYS_MSIX_OUT -ErrorAction Stop`;
 
@@ -351,7 +282,6 @@ function parseOfficialFeed(text, feedUrl) {
     const blockKey = /^(?:-\s*)?(version|url|sha512)\s*:\s*[|>][-+]?\s*$/.exec(line);
     if (blockKey !== null) {
       const key = blockKey[1];
-      const startsItem = /^-\s*url\s*:/.test(line);
       const indent = indentOf(rawLine);
       pending = (value) => {
         if (key === "version") { version = value; return; }
@@ -388,52 +318,69 @@ function parseOfficialFeed(text, feedUrl) {
     if (typeof file.url !== "string") return null;
     try {
       const url = new URL(file.url, feedUrl);
-      if (url.protocol !== "https:" || url.origin !== feedOrigin) return null;
+      if (url.protocol !== "https:" || url.origin !== feedOrigin || url.username || url.password || !/\.exe$/i.test(url.pathname)) return null;
       return { url: url.href, sha512: file.sha512 ?? null, size: Number.isSafeInteger(file.size) ? file.size : null };
     } catch { return null; }
-  }).filter((file) => file !== null && typeof file.sha512 === "string" && file.sha512.length > 0);
+  }).filter((file) => file !== null && typeof file.sha512 === "string" && /^[A-Za-z0-9+/]{86}==$/.test(file.sha512)
+    && file.size > 0 && file.size <= 1024 * 1024 * 1024);
   return resolved.length === 0 ? null : { version, file: resolved[0] };
 }
 
-function digestBase64(buffer, algorithm) {
-  return createHash(algorithm).update(buffer).digest("base64");
-}
-
-// 下载到系统临时目录。整包进内存核摘要：落盘的就是已核过的那份字节，且不论
-// 路径如何都先过一遍 sha512 才可能被当成安装器执行。安装包约 300MB，这条腿在
-// 后台进程里跑，一次性占用可以接受。
-async function downloadToTemp(file, { fetchFn, io, timeoutMs, maxOutputChars }) {
-  const clamp = (value, max) => String(value ?? "").slice(0, max);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetchFn(file.url, { credentials: "omit", redirect: "error", signal: controller.signal });
-    if (!response.ok) return { ok: false, networkError: true, timedOut: false, output: `下载失败（HTTP ${response.status}）` };
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (controller.signal.aborted) return { ok: false, networkError: true, timedOut: true, output: "下载超时" };
-    if (file.size !== null && bytes.length !== file.size) {
-      return { ok: false, networkError: true, timedOut: false, output: "安装包大小与发布文件不符" };
+async function openDownload(url, timeoutMs, fetchFn) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  if (fetchFn === fetch) {
+    const proxyUrl = await resolveHttpProxy().catch(() => null);
+    if (proxyUrl) {
+      try { return await openViaProxy({ url, proxyUrl, signal }); }
+      catch { signal.throwIfAborted(); }
     }
-    const path = join(tmpdir(), `anys-update-${file.sha512.slice(0, 16)}.exe`);
-    io.writeFileSync(path, bytes);
-    return { ok: true, path, bytes };
-  } catch (error) {
-    return { ok: false, networkError: true, timedOut: controller.signal.aborted, output: clamp(error?.message, maxOutputChars) };
-  } finally {
-    clearTimeout(timer);
   }
+  const response = await fetchFn(url, { signal, credentials: "omit", redirect: "error" });
+  return { ok: response.ok, stream: response.body, close: () => response.body?.cancel().catch(() => {}) };
 }
 
-// NSIS 静默更新。参数与说明见 OFFICIAL_FEED_CLIENTS 上方。安装器是被替换应用
-// 自己产出的可执行文件，路径由我们拼、不与任何远端字符串相接。
+async function readFeed(url, fetchFn, timeoutMs) {
+  const response = await openDownload(url, Math.min(timeoutMs, 30000), fetchFn);
+  try {
+    if (!response.ok) throw new Error("feed");
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.stream) {
+      size += chunk.length;
+      if (size > 1024 * 1024) throw new Error("size");
+      chunks.push(chunk);
+    }
+    return parseOfficialFeed(Buffer.concat(chunks).toString("utf8"), url);
+  } finally { response.close(); }
+}
+
+async function downloadInstaller(file, path, fetchFn, timeoutMs) {
+  const response = await openDownload(file.url, timeoutMs, fetchFn);
+  try {
+    if (!response.ok) throw new Error("download");
+    const hash = createHash("sha512");
+    let size = 0;
+    const verify = new Transform({
+      transform(chunk, encoding, next) {
+        size += chunk.length;
+        if (size > file.size) return next(new Error("size"));
+        hash.update(chunk);
+        next(null, chunk);
+      },
+    });
+    await pipeline(response.stream, verify, fs.createWriteStream(path, { flags: "wx" }));
+    return size === file.size && hash.digest("base64") === file.sha512;
+  } finally { response.close(); }
+}
+
 function runInstaller({ installerPath, spec, spawn, timeoutMs, maxOutputChars }) {
-  const args = ["--updated", "/S"];
-  if (typeof spec.installDir === "string" && isAbsolute(spec.installDir)) args.push(`/D=${spec.installDir}`);
+  // NSIS requires /D= to be last and unquoted, even with spaces.
+  const args = ["--updated", "/S", `/D=${spec.installDir}`];
   return new Promise((done) => {
     spawn(
       installerPath,
       args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
+      { timeout: timeoutMs, windowsHide: true, windowsVerbatimArguments: true, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
         const output = tailLines(`${stdout ?? ""}\n${stderr ?? ""}`.trim(), 8, maxOutputChars);
         done({ ok: !error, timedOut: Boolean(error?.killed), output });
@@ -459,53 +406,28 @@ function desktopProcessRunning({ processName, spawn }) {
   });
 }
 
-// 官渠发布文件腿：拉发布文件 → 比对本地版本 → 挡运行中的桌面端 → 下载 → 验摘要
-// → 静默执行安装器。网络类失败（发布文件、下载）归 networkError；摘要不符即中止，
-// 绝不执行下载物；桌面端在跑归 appRunning。目标版本只从发布文件读，不接受调用方
-// 传入（那条路是 native 自升级腿的降级安装，形态不同）。
-async function runOfficialFeedUpdate(spec, { spawn, io, fetchFn, timeoutMs, maxOutputChars, installedVersion = null }) {
-  const clamp = (value, max) => String(value ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-8).join("\n").slice(0, max);
-  let feedText;
+async function runOfficialFeedUpdate(spec, options) {
+  const { spawn, fetchFn, timeoutMs, commandPath, targetVersion, checkReady } = options;
+  let dir;
   try {
-    const response = await fetchFn(spec.feedUrl, { credentials: "omit", redirect: "error", headers: { Accept: "text/yaml, text/plain" } });
-    if (!response.ok) throw new Error(`feed http ${response.status}`);
-    feedText = await response.text();
-  } catch (error) {
-    return { ok: false, networkError: true, timedOut: false, output: clamp(error?.message, maxOutputChars) };
-  }
-  const feed = parseOfficialFeed(feedText, spec.feedUrl);
-  if (feed === null) return { ok: false, timedOut: false, output: "发布文件无法解读" };
-  const targetVersion = feed.version;
-  // 已装版本由调用方给出（环境检测读的是应用自己的版本）；缺了就走不了比对，
-  // 但也不能因此放弃这次更新——照常装，文档里如实报「已更新」。
-  if (installedVersion !== null) {
-    const order = compareVersions(installedVersion, targetVersion);
-    if (order !== null && order >= 0) return { ok: true, noUpgrade: true, timedOut: false, output: "" };
-  }
-  if (await desktopProcessRunning({ processName: spec.processName, spawn })) {
-    return { ok: false, appRunning: true, timedOut: false, output: "" };
-  }
-  const download = await downloadToTemp(feed.file, { fetchFn, io, timeoutMs, maxOutputChars });
-  if (!download.ok) return download;
-  const installerPath = download.path;
-  try {
-    // 摘要不贴合就绝不执行：这里是防「下载到的东西不是官方发布的那一份」的最后
-    // 一道闸，比对用的值必须来自发布文件本身（parseOfficialFeed 已经保证它存在）。
-    const digest = digestBase64(download.bytes, "sha512");
-    if (typeof feed.file.sha512 !== "string" || digest !== feed.file.sha512) {
-      // 摘要对不上：下载物一律不执行，也不留在盘上。
-      return { ok: false, timedOut: false, output: "安装包校验不通过，已丢弃" };
+    const feed = await readFeed(spec.feedUrl, fetchFn, timeoutMs);
+    if (!feed || feed.version !== targetVersion) return { ok: false, message: "发布清单无效或版本已改变，请重新检测" };
+    const busy = () => desktopProcessRunning({ processName: spec.processName, spawn });
+    if (await busy()) return { ok: false, appRunning: true };
+    dir = fs.mkdtempSync(join(tmpdir(), "anyswitch-dsh-"));
+    const installerPath = join(dir, "setup.exe");
+    if (!await downloadInstaller(feed.file, installerPath, fetchFn, timeoutMs)) {
+      return { ok: false, message: "安装包大小或 SHA-512 校验失败" };
     }
-    const install = await runInstaller({ installerPath, spec, spawn, timeoutMs, maxOutputChars });
-    if (!install.ok) return install;
-    return { ok: true, timedOut: false, installedVersion: targetVersion, output: install.output };
+    if (await busy() || !await checkReady()) return { ok: false, appRunning: true };
+    return await runInstaller({ ...options, installerPath, spec: { installDir: dirname(commandPath) } });
+  } catch (error) {
+    return { ok: false, networkError: true, timedOut: error?.name === "TimeoutError", message: "下载安装包或校验文件失败" };
   } finally {
-    try { io.rmSync(installerPath, { force: true }); } catch { /* 临时文件清不掉不遮结果 */ }
+    if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-// ant-did 里存的是 base64，解出来才是官渠元数据端点要的 device_id。3p 数据目录
-// 优先、1p 目录兜底（用户从哪个形态用都有可能）；两份都读不到就不带参数试一次。
 function readMsixDeviceId(io) {
   const localAppData = process.env.LOCALAPPDATA;
   if (!localAppData) return null;
@@ -526,13 +448,13 @@ function normalizeMsixVersion(value) {
 // 官渠 MSIX 桌面腿：查已装版本 → 读 device_id → 拉元数据 → 比对 → 挡运行中的
 // 桌面壳 → 下载 → 验签 → 安装。网络类失败（元数据、下载）归 networkError，验签
 // 不过即中止，桌面壳在跑归 appRunning，其余是非零退出的普通失败。
-async function runOfficialMsixUpdate(spec, { spawn, io, timeoutMs, maxOutputChars }) {
+async function runOfficialMsixUpdate(spec, { spawn, io, timeoutMs, maxOutputChars, installedVersion: expected, checkReady }) {
   const ps = (script, env = {}, timeout = timeoutMs) => runPowerShell({ script, env, spawn, timeoutMs: timeout, maxOutputChars });
   const psEnv = { ANYS_MSIX_PACKAGE: spec.packageName };
   // 查不到已装包＝桌面形态不在，这条腿不代装（首装形态不该由更新按钮代劳）。
   const installed = await ps(PS_MSIX_INSTALLED, psEnv);
   const installedVersion = normalizeMsixVersion(installed.stdout);
-  if (!installed.ok || !/^\d+\.\d+\.\d+$/.test(installedVersion)) {
+  if (!installed.ok || installedVersion !== expected || !/^\d+\.\d+\.\d+$/.test(installedVersion)) {
     return { ok: false, timedOut: installed.timedOut, output: installed.output };
   }
   const meta = await ps(PS_MSIX_METADATA, { ...psEnv, ANYS_MSIX_METADATA_URL: spec.metadataUrl, ANYS_MSIX_DEVICE_ID: readMsixDeviceId(io) ?? "" });
@@ -542,70 +464,55 @@ async function runOfficialMsixUpdate(spec, { spawn, io, timeoutMs, maxOutputChar
   }
   const targetVersion = normalizeMsixVersion(metadata.version);
   const order = compareVersions(installedVersion, targetVersion);
-  if (order !== null && order >= 0) return { ok: true, noUpgrade: true, timedOut: false, output: "" };
+  if (order === null || !/^https:\/\/[^/\s]+\/[^\s]+\.msix(?:[?#].*)?$/i.test(metadata.url)) return { ok: false, message: "MSIX 元数据无效" };
+  if (order >= 0) return { ok: true, noUpgrade: true, timedOut: false, output: "" };
   const running = await ps(PS_MSIX_RUNNING, psEnv);
-  if (running.ok && /^running$/m.test(running.stdout.trim())) return { ok: false, appRunning: true, timedOut: false, output: running.output };
-  const packagePath = join(tmpdir(), `anys-claude-msix-${process.pid}.msix`);
+  if (!running.ok || /^running$/m.test(running.stdout.trim())) return { ok: false, appRunning: true, timedOut: false, output: running.output };
+  const dir = fs.mkdtempSync(join(tmpdir(), "anyswitch-msix-"));
+  const packagePath = join(dir, "Claude.msix");
   try {
     const download = await ps(PS_MSIX_DOWNLOAD, { ...psEnv, ANYS_MSIX_URL: metadata.url, ANYS_MSIX_OUT: packagePath }, MSIX_DOWNLOAD_TIMEOUT_MS);
     if (!download.ok) return { ok: false, networkError: true, timedOut: download.timedOut, output: download.output };
     const sig = await ps(PS_MSIX_SIGNATURE, { ...psEnv, ANYS_MSIX_OUT: packagePath });
     const signature = sig.ok ? lastJsonLine(sig.stdout) : null;
-    if (signature?.status !== "Valid" || !String(signature?.signer ?? "").includes(spec.publisherPattern)) {
+    if (signature?.status !== "Valid" || signature?.name !== spec.packageName || signature.samePublisher !== true
+      || normalizeMsixVersion(signature.version) !== targetVersion
+      || !String(signature.signer ?? "").split(/,\s*(?=[A-Z]+=)/).includes(`CN="${spec.publisherPattern}"`)) {
       return { ok: false, timedOut: sig.timedOut, output: sig.output };
     }
+    const again = await ps(PS_MSIX_RUNNING, psEnv);
+    if (!again.ok || again.stdout.trim() || !await checkReady()) return { ok: false, appRunning: true };
     const install = await ps(PS_MSIX_INSTALL, { ...psEnv, ANYS_MSIX_OUT: packagePath });
     if (!install.ok) return { ok: false, timedOut: install.timedOut, output: install.output };
     return { ok: true, timedOut: false, installedVersion: targetVersion, output: install.output };
   } finally {
-    try { io.rmSync(packagePath, { force: true }); } catch { /* 临时文件清不掉不遮结果 */ }
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-// action（install/update）只决定这次调用是否被允许，以及上层给用户的结果措辞；
-// 它不会传进任何一条腿——同一客户端的安装与更新走的是同一条命令。
-export function runClientLifecycle({
-  id,
-  action,
-  commandPath = null,
-  targetVersion = null,
-  installedVersionByForm = null,
-  spawn = execFile,
-  execPath = process.execPath,
-  io = { existsSync, readFileSync, rmSync },
-  fetchFn = fetch,
-  timeoutMs = 20 * 60 * 1000,
-  maxOutputChars = 2000,
-} = {}) {
-  const kind = clientLifecycleKind(id);
-  if (!kind || !clientLifecycleActions(id).includes(action)) {
-    return Promise.resolve({ ok: false, unsupported: true, output: "" });
+export async function runClientLifecycle(options = {}) {
+  const { id, form = "cli", action, commandPath, targetVersion, installedVersion, checkReady } = options;
+  const leg = clientLifecycleLegs(id).find(item => item.form === form);
+  if (!leg || !clientLifecycleActions(id).includes(action)
+    || (action === "install" && (leg.kind !== "npm" || installedVersion || commandPath))
+    || (action === "update" && (!commandPath || !isAbsolute(commandPath) || !parseVersion(installedVersion)))
+    || (leg.kind !== "official-msix" && (!parseVersion(targetVersion)
+      || (installedVersion && compareVersions(installedVersion, targetVersion) >= 0)))) {
+    return { ok: false, unsupported: true };
   }
-  const shared = { spawn, execPath, io, timeoutMs, maxOutputChars };
-  const runLeg = (leg) => {
-    if (leg.kind === "winget") {
+  if (!checkReady || !await checkReady()) return { ok: false, appRunning: true };
+  const shared = { spawn: execFile, io: fs, fetchFn: fetch, timeoutMs: 20 * 60 * 1000, maxOutputChars: 2000, ...options };
+  switch (leg.kind) {
+    case "winget": {
       const spec = WINGET_CLIENTS[id];
-      // winget 都没有时开商店页没有意义（用户得先装 winget），只报缺失。
-      return runWingetUpdate({ spec, ...shared }).then((r) =>
-        !r.ok && !r.noUpgrade && !r.wingetMissing ? { ...r, storePageOpened: openStorePage({ spec, spawn }) } : r);
+      const result = await runWingetUpdate({ spec, ...shared });
+      if (!result.ok && !result.timedOut && !result.wingetMissing) result.storePageOpened = openStorePage({ spec, spawn: shared.spawn });
+      return result;
     }
-    if (leg.kind === "official-msix") return runOfficialMsixUpdate(OFFICIAL_MSIX_CLIENTS[id], shared);
-    if (leg.kind === "official-feed") return runOfficialFeedUpdate(OFFICIAL_FEED_CLIENTS[id], { fetchFn, installedVersion: installedVersionByForm?.[leg.form] ?? null, ...shared });
-    if (leg.kind === "native") return runNativeSelfUpdate({ id, commandPath, targetVersion, ...shared });
-    return runNpmInstall({ pkg: packageFor(id), ...shared });
-  };
-  const legs = clientLifecycleLegs(id);
-  // 单腿客户端返回形态与改动前逐字一致，多腿才带 legs[]。
-  if (legs.length === 1) return runLeg(legs[0]);
-  return legs.reduce((prev, leg) => prev.then(async (acc) => {
-    const r = await runLeg(leg);
-    acc.legs.push({ form: leg.form, ...r });
-    acc.ok = acc.ok && r.ok !== false;
-    acc.timedOut = acc.timedOut || Boolean(r.timedOut);
-    return acc;
-  }), Promise.resolve({ ok: true, legs: [], timedOut: false }))
-    .then((acc) => ({
-      ...acc,
-      output: acc.legs.map((l) => l.output).filter(Boolean).join("\n"),
-    }));
+    case "official-msix": return runOfficialMsixUpdate(OFFICIAL_MSIX_CLIENTS[id], shared);
+    case "official-feed": return runOfficialFeedUpdate(OFFICIAL_FEED_CLIENTS[id], shared);
+    case "native": return runNativeSelfUpdate(shared);
+    case "plugin": return updateDshPlugin(shared);
+    case "npm": return runNpmInstall({ ...shared, pkg: CLIENT_PACKAGES[id] });
+  }
 }

@@ -51,7 +51,7 @@ import {
   reapDeadClientUpdateRuns,
   runningClientUpdate,
   spawnClientUpdateWorker,
-  writeClientUpdateRun,
+  registerClientUpdate, selectClientTarget,
 } from "../agents/client-update-journal.mjs";
 import { loadMessages as sessionLoadMessages, deleteSessions as sessionDeleteSessions, buildTurns as sessionBuildTurns, defaultScanner as sessionScanner, readOpencodeBusy, uniqueSessionRows } from "../agents/session-scan.mjs";
 import { createSessionScanOffload } from "../agents/session-scan-worker.mjs";
@@ -2782,18 +2782,7 @@ export function createPanelRouter({
     const alive = (pid) => {
       try { process.kill(pid, 0); return true; } catch { return false; }
     };
-    if (!desktopMode) return reapDeadClientUpdateRuns(updateJournalDir, alive);
-    // Desktop recovery only needs to reap interrupted client update runs.
-    for (const run of listClientUpdateRuns(updateJournalDir)) {
-      if (run.state !== "running") continue;
-      if (Number.isInteger(run.workerPid) && run.workerPid > 0 && alive(run.workerPid)) continue;
-      writeClientUpdateRun(updateJournalDir, {
-        ...run,
-        state: "done",
-        finishedAt: new Date().toISOString(),
-        result: { outcome: "failed", message: "更新中断，请重新检测确认结果" },
-      });
-    }
+    reapDeadClientUpdateRuns(updateJournalDir, alive);
   }
 
   async function handleClientUpdate(req, res) {
@@ -2822,66 +2811,34 @@ export function createPanelRouter({
         message: `已有客户端任务在进行中（${id}），请等待完成`,
       });
     }
-    const before = (await getEnvironmentService().then((service) => service.getState()))
-      .clients.find((client) => client.id === id);
-    // qoder 双区域版：安装记录按 (kind,edition) 最多四条（intl 在前），盲取
-    // installations[0] 在只装 CN 的机器上拿到的是 intl 的 not_found 空记录——
-    // 更新腿跟随「实际在装的 CLI 行」（第一条有 path 的 CLI 记录）。其余端点
-    // 只有一条 CLI 记录，同一谓词命中的就是原来的 installations[0]。
-    const installations = before?.installations ?? [];
-    const cliRow = installations.find((i) => i?.kind === "cli" && typeof i?.path === "string" && i.path !== "")
-      ?? installations.find((i) => i?.kind === "cli")
-      ?? installations[0]
-      ?? null;
-    // 原生自更新的客户端（Grok Build）要把官方最新版本钉进降级安装命令，
-    // 所以先读一次官方版本再动手；查不到就只跑它自身的升级命令，不拿 dist-tag 兜底。
-    // 查询渠道按被更新那条安装项的 remoteId 取：qoder 的客户端 id 挂在桌面端渠道上，
-    // CLI 形态的官方版本要走 CLI 行的 remoteId（intl 是 "qoder-cli"，CN 是
-    // "qoder-cli-cn"——更新腿跟随在装 CLI 行，渠道自然随区域版走）。remoteId
-    // 显式为 null 的记录＝没有可核验的官方版本源（zcode CLI 同一条纪律），不发起
-    // 钉版查询——qoder 原生腿没有 npm 兜底，targetVersion 只用于收尾比对。
-    const remoteId = cliRow === null ? id : (cliRow.remoteId === null ? null : (cliRow.remoteId ?? id));
-    const targetVersion = kind === "native" && remoteId !== null
-      ? await getReleaseService()
-        .then((service) => service.getClientLatest(remoteId))
-        .then((data) => (data?.state === "ok" ? data.version : null))
-        .catch(() => null)
-      : null;
-    const runId = randomUUID();
-    const run = {
-      runId,
-      clientId: id,
-      action,
-      state: "running",
-      startedAt: new Date().toISOString(),
-      finishedAt: null,
-      result: null,
-      workerPid: null,
-      targetVersion,
-      commandPath: cliRow?.path ?? null,
-      beforeVersion: cliRow?.version ?? null,
-      // 逐形态 before 版本与 beforeVersion 是同一刻快照：worker 不再自己读。
-      beforeByForm: Object.fromEntries((before?.installations ?? []).map((i) => [i.kind, i.version ?? null])),
-    };
-    // 先落盘再拉起：进程抢在登记之前退出时，不能留下一个没有记录的安装。
-    writeClientUpdateRun(updateJournalDir, run);
-    let workerPid = null;
+    const form = body.form ?? "cli";
+    const stale = message => sendJson(res, 409, { ok: false, error: "state_changed", message });
     try {
-      workerPid = spawnUpdateWorker({ runId, journalDir: updateJournalDir });
+      const state = await (await getEnvironmentService()).getState({ force: true });
+      const target = selectClientTarget(state, { clientId: id, form, edition: body.edition, action });
+      if (!target) return stale("未找到可代管的对应安装，请重新检测并确认组件和版本");
+      if (body.expectedBefore !== undefined && body.expectedBefore !== target.beforeVersion) return stale("本地版本已变化，请重新检测");
+      const latest = await (await getReleaseService()).getClientLatest(target.remoteId, { force: true });
+      const { compareVersions, parseVersion } = await import("../ops/version-check.mjs");
+      const msix = id === "claude" && form === "desktop";
+      if (latest.state !== "ok" || (!msix && !parseVersion(latest.version))) {
+        return sendJson(res, 503, { ok: false, error: "unavailable", message: "无法核实目标版本，请稍后重试" });
+      }
+      if (body.expectedTarget !== undefined && body.expectedTarget !== latest.version) return stale("官方版本已变化，请重新检测");
+      if (!msix && target.beforeVersion && compareVersions(target.beforeVersion, latest.version) !== -1) {
+        return stale("未发现更高版本，请重新检测");
+      }
+      const run = {
+        runId: randomUUID(), clientId: id, action, ...target, targetVersion: latest.version,
+        state: "running", startedAt: new Date().toISOString(), finishedAt: null, result: null,
+      };
+      const status = registerClientUpdate(updateJournalDir, run, spawnUpdateWorker);
+      if (status === "busy") return sendJson(res, 409, { ok: false, error: "busy", message: "该客户端或 npm 目录正在更新，请稍候" });
+      if (status === "spawn_failed") return sendJson(res, 500, { ok: false, error: status, message: "更新失败，请重新检测确认结果" });
+      return sendJson(res, 202, clientUpdateStatus(run));
     } catch {
-      workerPid = null;
+      return sendJson(res, 503, { ok: false, error: "unavailable", message: "无法核实安装状态，请稍后重试" });
     }
-    if (!Number.isInteger(workerPid) || workerPid <= 0) {
-      writeClientUpdateRun(updateJournalDir, {
-        ...run,
-        state: "done",
-        finishedAt: new Date().toISOString(),
-        result: { outcome: "failed", message: "更新失败，请重新检测确认结果" },
-      });
-      return sendJson(res, 500, { ok: false, error: "spawn_failed", message: "更新失败，请重新检测确认结果" });
-    }
-    writeClientUpdateRun(updateJournalDir, { ...run, workerPid });
-    return sendJson(res, 202, { ok: true, runId, clientId: id, action });
   }
 
   function handleClientUpdateStatus(res, runId) {
@@ -3677,7 +3634,33 @@ export function createPanelRouter({
           const order = compareVersions(localVersion, result.version);
           if (order !== null) comparison = order < 0 ? "update_available" : order > 0 ? "ahead" : "current";
         }
-        return sendJson(res, 200, { ...result, comparison });
+        const extra = {};
+        if (result.state === "ok" && result.version && service.getClientMetadata
+          && ["claude", "codex", "kimi", "opencode", "pi", "dsh", "dsh-tui"].includes(id)) {
+          const metadata = await service.getClientMetadata(id, result.version, { force: url.searchParams.get("refresh") === "1" })
+            .catch(() => null);
+          if (metadata?.state === "ok") {
+            extra.nodeRequirement = metadata.node;
+            const node = url.searchParams.get("nodeVersion");
+            if (node && metadata.node) {
+              const { default: semver } = await import("semver");
+              extra.nodeCompatible = semver.satisfies(node, metadata.node);
+            }
+            if (id === "dsh") {
+              const { dshPluginCompatibility } = await import("../launchers/dsh-tui-update.mjs");
+              const state = await (await getEnvironmentService()).getState().catch(() => null);
+              const plugin = state?.clients?.find(c => c.id === "dsh")?.installations.find(i => i.kind === "tui");
+              if (plugin?.management === "plugin") {
+                extra.pluginCompatible = dshPluginCompatibility(result.version, plugin.peerRanges);
+              }
+            }
+            if (id === "dsh-tui") {
+              const { dshPluginCompatibility } = await import("../launchers/dsh-tui-update.mjs");
+              extra.compatible = dshPluginCompatibility(url.searchParams.get("coreVersion"), metadata.peers);
+            }
+          }
+        }
+        return sendJson(res, 200, { ...result, ...extra, comparison });
       } catch {
         return sendJson(res, 200, { state: "error", version: null, url: null, source: "", errorCode: "update_unavailable", comparison: "unknown" });
       }

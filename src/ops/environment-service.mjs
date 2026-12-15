@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { execFile } from "node:child_process";
 import { join, dirname, resolve, isAbsolute, extname, basename, relative } from "node:path";
 import {
-  resolveClaudeExecutable, resolveOpencodeExecutable,
+  resolveClaudeExecutable, resolveOpencodeExecutable, resolveCodexExecutable, isPortableExecutable,
   resolvePiExecutable, resolveKimiExecutable, resolveDshExecutable,
   resolveZcodeExecutable, resolveGrokExecutable, resolveQoderCliExecutable,
   resolveZcodeCliExecutable, resolveDshTuiExecutable, resolveWorkbuddyExecutable,
@@ -12,16 +12,12 @@ import {
   resolveMcodeDesktopExecutable,
 } from "../agents/agent-discovery.mjs";
 import { compareVersions, parseVersion } from "./version-check.mjs";
+import { resolveNodeTools } from "../agents/npm-runtime.mjs";
+import { npmRoot } from "../agents/npm-paths.mjs";
+import { clientCommand } from "../agents/client-command.mjs";
 
-// The Codex CLI line must describe the same artifact the update button
-// installs — the npm-global @openai/codex package. Detection therefore follows
-// the npm shim like the other npm-based clients, and resolveCodexExecutable
-// now prefers that same shim, so the terminal one-click launch and this card
-// agree on which file is installed. Exported for the bilateral test that pins
-// this agreement (agent-discovery.test.mjs): the two resolvers keep separate
-// fallback semantics by design, but their preferred shim must stay one file.
 export function resolveCodexShim(base = process.env) {
-  return join(base.APPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Roaming"), "npm", "codex.cmd");
+  return join(npmRoot(base, "codex"), "codex.cmd");
 }
 
 export function readWindowsVersionResource(path) {
@@ -72,7 +68,9 @@ function productVersion(value) {
 // instead of blaming the installation.
 export function probeExecutableVersion(path, { exec = execFile, timeoutMs = 5000 } = {}) {
   return new Promise((done) => {
-    exec(path, ["--version"], { timeout: timeoutMs, windowsHide: true, maxBuffer: 65536, encoding: "utf8" }, (error, stdout, stderr) => {
+    const command = clientCommand(path, "--version");
+    if (!command) return done({ missing: false, version: null });
+    exec(command.file, command.args, { ...command.options, timeout: timeoutMs, windowsHide: true, maxBuffer: 65536, encoding: "utf8" }, (error, stdout, stderr) => {
       if (error) return done({ missing: ["ENOENT", "ENOTDIR"].includes(error.code), version: null });
       const match = /(?:^|[^\d.])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[^\d]|$)/.exec(`${stdout}\n${stderr}`);
       done({ missing: false, version: match ? productVersion(match[1]) : null });
@@ -82,7 +80,7 @@ export function probeExecutableVersion(path, { exec = execFile, timeoutMs = 5000
 
 const CLIENTS = [
   ["claude", "Claude Code", resolveClaudeExecutable],
-  ["codex", "Codex", resolveCodexShim],
+  ["codex", "Codex", resolveCodexExecutable],
   ["opencode", "OpenCode", resolveOpencodeExecutable],
   ["pi", "Pi", resolvePiExecutable],
   ["kimi", "Kimi Code", resolveKimiExecutable],
@@ -115,7 +113,7 @@ const PROBE_VERSION_CLIENTS = new Set(["grok", "qoder-cli", "qoder-cli-cn"]);
 // 两种安装形态都有的端点：npm 形态读包清单，原生形态（执行体旁边没有
 // package.json）回退到 --version。Kimi Code 是唯一两者兼备的客户端——npm 全局包
 // 与官方原生 SEA 可执行体都由官方分发，机器上装的是哪一种得看实际情况。
-const PROBE_VERSION_FALLBACK_CLIENTS = new Set(["kimi"]);
+const PROBE_VERSION_FALLBACK_CLIENTS = new Set(["kimi", "codex"]);
 
 // 各端点实际存在的产品形态枚举（数据面常量）。表与数组双层冻结：这是关于页
 // 与各形态接线共用的跨模块契约，运行期不许改写。
@@ -159,7 +157,7 @@ function missing(error) {
   return ["ENOENT", "ENOTDIR"].includes(error?.code);
 }
 
-export function createEnvironmentService({ base = process.env, now = Date.now, io = fs, readVersionResource = readWindowsVersionResource, probeVersion = probeExecutableVersion, readAppxPackage = readWindowsAppxPackage, ttl = 60_000 } = {}) {
+export function createEnvironmentService({ base = process.env, now = Date.now, io = fs, readVersionResource = readWindowsVersionResource, probeVersion = probeExecutableVersion, readAppxPackage = readWindowsAppxPackage, resolveTools = resolveNodeTools, ttl = 60_000 } = {}) {
   function isFile(path) {
     try { return io.statSync(path).isFile(); }
     catch (error) { if (missing(error)) return false; throw error; }
@@ -366,6 +364,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
       }
       const version = packageVersion(id, path);
       if (id === "claude") {
+        if (!isPortableExecutable(path, io)) return { ...result, issue: "not_runnable" };
         const resource = await readVersionResource(path);
         const peVersion = /^(?:Claude|Claude Code)$/i.test(resource?.ProductName ?? "")
           ? productVersion(resource.ProductVersion?.replace(/^(\d+\.\d+\.\d+)\.0$/, "$1")) : null;
@@ -512,12 +511,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
     }
   }
 
-  // DSH 终端形态的第二个组件：界面插件 dsh-tui（community 包，装在 dsh 的
-  // 某个 profile 下，profile 名由用户安装时决定）。它和本体 harness 是同一个
-  // 终端形态的两半，因此挂在 dsh 端点下作为第三条安装记录（kind "tui"），
-  // 不另开端点。插件未装时如实 not_found，不占主行位置；版本从包清单读，与
-  // npm CLI 同口径。remoteId 是 "dsh-tui"：关于页拿它查 npm dist-tags，面板
-  // 白名单同步登记。
+  // 插件版本只对应实际启动的 profile，另取包声明的内核兼容范围用于提示。
   async function inspectDshTui() {
     const result = { kind: "tui", remoteId: "dsh-tui", status: "not_found", path: null, version: null, versionSource: null, issue: "entry_missing" };
     try {
@@ -525,24 +519,51 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
       if (!path || !isFile(path)) return result;
       const found = { ...result, status: "found", path, issue: "version_unavailable" };
       const version = packageVersion("dsh-tui", path);
-      return version ? { ...found, version, versionSource: "package.json", issue: null } : found;
+      if (!version) return found;
+      const { dshPeerRanges } = await import("../launchers/dsh-tui-update.mjs");
+      const manifest = JSON.parse(readText(join(dirname(path), "..", "package.json")));
+      return { ...found, version, versionSource: "package.json", issue: null, peerRanges: dshPeerRanges(manifest) };
     } catch (error) {
       if (missing(error) && result.status !== "found") return result;
       return { ...result, status: "error", issue: ["EACCES", "EPERM"].includes(error.code) ? "access_denied" : "discovery_failed" };
     }
   }
 
+  function management(id, item, tools) {
+    if (item.kind === "tui") return base.DSH_TUI_EXECUTABLE ? "external" : "plugin";
+    if (item.kind !== "cli") return null;
+    if (["grok", "qoder"].includes(id)) return "native";
+    const name = id === "opencode" ? "@opencode/cli" : CLIENT_PACKAGE_NAMES[id];
+    if (!name) return null;
+    if (base[`${id.toUpperCase()}_EXECUTABLE`]) return "external";
+    const prefix = tools?.prefix;
+    if (!prefix) return "unavailable";
+    const root = join(prefix, "node_modules", name);
+    try {
+      if (item.status === "not_found") {
+        if (io.existsSync(root) || [".cmd", ".ps1", ".exe", ""].some(ext => io.existsSync(join(prefix, id + ext)))) return "conflict";
+        return "npm";
+      }
+      if (!item.path || !item.version || item.issue) return "external";
+      const inside = (dir, file) => resolve(file).toLowerCase().startsWith(resolve(dir).toLowerCase() + "\\");
+      if (id === "opencode") {
+        const pkg = JSON.parse(readText(join(root, "package.json")));
+        const variant = Object.keys(pkg?.optionalDependencies ?? {}).find(key =>
+          key.startsWith("@opencode/cli-windows-") && inside(join(prefix, "node_modules", key), item.path));
+        if (pkg?.name !== name || pkg.version !== item.version || (!inside(root, item.path) && !variant)) return "external";
+      } else if (!inside(root, item.path)) return "external";
+      if (resolve(npmRoot(base, id, resolverIo)).toLowerCase() !== resolve(prefix).toLowerCase()) return "external";
+      if (io.lstatSync(root).isSymbolicLink()) return "external";
+      return "npm";
+    } catch { return "external"; }
+  }
+
   let cache = null;
-  async function getState({ force = false } = {}) {
-    const at = now();
-    if (!force && cache && at - cache.at < ttl) return cache.state;
+  let pending = null;
+  let generation = 0;
+  async function collect(at, epoch) {
+    const toolsPromise = resolveTools({ base, io }).catch(() => null);
     const clients = await Promise.all(CLIENTS.map(async ([id, name, resolver]) => {
-      // 每个端点的主安装记录在 index 0：codex 的 0 是面板代管更新的 npm CLI、1 是
-      // Microsoft Store 桌面端；qoder 的 0 是原生 CLI、1 是桌面 IDE；claude 与 dsh
-      // 的 0 是 npm 全局 CLI（更新按钮装的就是这个包）、1 是官方桌面端；kimi 的
-      // 1 是官方桌面应用；zcode 的 0 是桌面主形态、1 是显式配置制（ZCODE_CLI_EXECUTABLE）的 CLI。
-      // 顺序即「动作位认哪一条」的约定；dsh 另有 index 2 的终端插件，只在展示与
-      // 版本比对上使用，不参与「动作位认哪一条」。
       const desktopInstallations = {
         codex: inspectCodexDesktop,
         dsh: inspectDshDesktop,
@@ -583,9 +604,29 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
             ...(extraInstallations[id] ? [extraInstallations[id]()] : [])]);
       return { id, name, entryForms: CLIENT_ENTRY_FORMS[id], installations };
     }));
-    const state = { platform: process.platform, nodeVersion: process.version, clients };
-    cache = { at, state };
+    const tools = await toolsPromise;
+    for (const { id, installations } of clients) {
+      for (const item of installations) {
+        const source = management(id, item, tools);
+        if (source) item.management = source;
+        if (id === "claude" && item.kind === "cli" && tools?.prefix && source === "external") {
+          const npmExe = join(tools.prefix, "node_modules", CLIENT_PACKAGE_NAMES.claude, "bin", "claude.exe");
+          if (io.existsSync(npmExe) && !isPortableExecutable(npmExe, io)) item.npmIssue = "not_runnable";
+        }
+      }
+    }
+    const state = { platform: process.platform, nodeVersion: process.version, tools, clients };
+    if (epoch === generation) cache = { at, state };
     return state;
+  }
+
+  async function getState({ force = false } = {}) {
+    const at = now();
+    if (!force && pending) return pending;
+    if (!force && cache && at - cache.at < ttl) return cache.state;
+    const epoch = ++generation;
+    pending = collect(at, epoch).finally(() => { if (epoch === generation) pending = null; });
+    return pending;
   }
   return { getState };
 }

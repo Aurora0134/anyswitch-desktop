@@ -19,7 +19,7 @@ const shellRootFiles = ['LICENSE', 'NOTICE', 'anyswitch.ico', 'docs/assets/logo.
 const serviceFiles = [
   'LICENSE', 'NOTICE', 'anyswitch.ico', 'dpapi.ps1', 'codex-model-catalog-template.json',
   'thinking-efforts-baseline.json', 'docs/assets/logo.png', 'skills/anyswitch-preset/SKILL.md',
-  'desktop/runtime-host.mjs', 'desktop/desktop-dispatch.mjs', 'panel-ui/panel.html', 'panel-ui/panel.css', 'panel-ui/panel.js',
+  'desktop/runtime-host.mjs', 'desktop/desktop-dispatch.mjs', 'desktop/update-channel.cjs', 'panel-ui/panel.html', 'panel-ui/panel.css', 'panel-ui/panel.js',
   'panel-ui/wallpaper-theme.js', 'panel-ui/style-lab/default.css', 'panel-ui/style-lab/cyan.css',
   'panel-ui/style-lab/aurora.css', 'panel-ui/style-lab/sepia.css',
 ];
@@ -111,6 +111,10 @@ export async function stageService(service, version, modules = modulesRoot()) {
     }
   }
   const ptySrc = join(modules, 'node-pty');
+  await cp(join(modules, 'semver'), join(service, 'node_modules', 'semver'), {
+    recursive: true,
+    filter: async (src) => (await lstat(src)).isDirectory() || /^(?:LICENSE|package\.json|.+\.js)$/.test(basename(src)),
+  });
   const ptyDst = join(service, 'node_modules', 'node-pty');
   for (const path of ['package.json', 'LICENSE', ...ptyFiles.map(path => join(ptyArch, path))]) {
     await copy(join(ptySrc, path), join(ptyDst, path));

@@ -79,7 +79,10 @@ function systemNode(env) {
 function childEnvironment(env, sandbox, nodePath) {
   if (!sandbox) {
     const inherited = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(ANYSWITCH_|NODE_|ELECTRON_RUN_AS_NODE$)/i.test(key)));
-    inherited.PATH = [dirname(nodePath), inherited.PATH].filter(Boolean).join(delimiter);
+    // The service runs by absolute path. A global npm shim needs the user's Node first.
+    const path = inherited.PATH ?? inherited.Path;
+    delete inherited.Path;
+    inherited.PATH = [path, dirname(nodePath)].filter(Boolean).join(delimiter);
     return inherited;
   }
   const systemRoot = process.env.SystemRoot || process.env.WINDIR;

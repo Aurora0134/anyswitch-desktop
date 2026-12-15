@@ -6,6 +6,7 @@ const { rm } = require('node:fs/promises');
 const { get } = require('node:https');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const { acceptsRelease } = require('./update-channel.cjs');
 const { installerName, validateReleaseRecord } = require('./update-manifest.cjs');
 
 const REPOSITORY = 'Aurora0134/anyswitch-desktop';
@@ -33,6 +34,9 @@ function installerAsset(release, channel) {
   const tag = release?.tag;
   if (typeof version !== 'string' || typeof tag !== 'string') {
     throw new DesktopUpdateError('invalid_release', 'desktop release identity unavailable');
+  }
+  if (!acceptsRelease(channel, release.prerelease === true)) {
+    throw new DesktopUpdateError('release_ineligible', 'desktop release is not eligible for the selected channel');
   }
   const name = installerName(version);
   const matches = (Array.isArray(release.assets) ? release.assets : []).filter(asset => asset?.name === name);
@@ -75,10 +79,6 @@ function tagRecord(result, expected, channel) {
   }
   if (!Array.isArray(result.assets)) {
     throw new DesktopUpdateError('invalid_release', 'desktop release assets are malformed');
-  }
-  const prerelease = result.release.prerelease === true;
-  if ((expected.channel === 'stable' && prerelease) || (expected.channel === 'preview' && !prerelease)) {
-    throw new DesktopUpdateError('release_ineligible', 'desktop release no longer belongs to the selected channel');
   }
   const record = installerAsset({ ...result.release, assets: result.assets }, channel);
   if (record.version !== expected.version || record.tag !== expected.tag || record.channel !== expected.channel ||

@@ -1,7 +1,9 @@
+import { acceptsRelease } from "../../desktop/update-channel.cjs";
 import { compareVersions, parseVersion } from "./version-check.mjs";
 import { resolveHttpProxy as resolveHttpProxyDefault, fetchViaProxy as fetchViaProxyDefault } from "./net-proxy.mjs";
 
 const npmSource = (name, repository, url) => ({
+  name,
   endpoint: `https://registry.npmjs.org/-/package/${encodeURIComponent(name)}/dist-tags`,
   source: `npm:${name}:latest`,
   url: url ?? `https://github.com/${repository}/releases`,
@@ -18,10 +20,7 @@ export const CLIENTS = {
   pi: npmSource("@earendil-works/pi-coding-agent", "earendil-works/pi"),
   kimi: npmSource("@moonshot-ai/kimi-code", "MoonshotAI/kimi-code"),
   dsh: npmSource("@deepseek-ai/dsh", "deepseek-ai/deepseek-harness"),
-  // dsh 终端形态的界面插件（社区包，装进 dsh profile）。它是用户实际进的终端
-  // 界面，关于页主行的 CLI 段与结论句都跟着它走，所以官方最新以它的 npm
-  // dist-tag 为准；社区包没有对应的官方发布页，链接因此指 npm 包页（grok /
-  // qoder-cli 先例）。
+  // 社区插件和内核各自发版，各查对应包。
   "dsh-tui": npmSource("@deepseek-harness-tui/dsh-tui", null, "https://www.npmjs.com/package/@deepseek-harness-tui/dsh-tui"),
   // Grok Build 的执行体是原生二进制，但官方分发与它自身的 `grok update` 都以
   // `@xai-official/grok` 的 npm dist-tag 为准，官方链接因此指 npm 包页而非仓库发布页。
@@ -168,13 +167,16 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
 
   function cached(key, force, operation) {
     const inFlight = pending.get(key);
-    if (inFlight) return inFlight;
+    if (inFlight && !force) return inFlight;
     const saved = cache.get(key);
     if (!force && saved && now() - saved.at < cacheTtlMs) return Promise.resolve(saved.value);
     const request = operation().then(
       (value) => {
-        if (pending.get(key) === request) pending.delete(key);
-        cache.set(key, { at: now(), value });
+        if (pending.get(key) === request) {
+          pending.delete(key);
+          if (value.state === "error") cache.delete(key);
+          else cache.set(key, { at: now(), value });
+        }
         return value;
       },
       (error) => {
@@ -306,7 +308,7 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
     if (!current) return { state: "unknown_version", release: null, checkedAt: new Date(now()).toISOString(), errorCode: null };
     try {
       let endpoint = `${APP_RELEASES}?per_page=100&page=1`;
-      let stable = null, preview = null;
+      let target = null;
       let page = 0;
       while (endpoint) {
         page++;
@@ -317,17 +319,15 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
         const data = parseJson(text);
         if (!Array.isArray(data)) throw new ReleaseError("invalid_response");
         for (const item of data) {
+          // Ignore unrelated tags, but keep validation of release identities,
+          // pagination and the exact-tag lookup strict.
+          if (typeof item?.tag_name === "string" && (!APP_TAG.test(item.tag_name) || !parseVersion(item.tag_name.slice(1)))) continue;
           const candidate = parseRelease(item);
-          if (!candidate) continue;
-          if (candidate.prerelease) { if (!preview || compareVersions(candidate.version, preview.version) === 1) preview = candidate; }
-          else if (!stable || compareVersions(candidate.version, stable.version) === 1) stable = candidate;
+          if (!candidate || !acceptsRelease(channel, candidate.prerelease)) continue;
+          if (!target || compareVersions(candidate.version, target.version) === 1) target = candidate;
         }
         endpoint = nextPage(response.headers.get("link"), page);
       }
-      // 渠道判定（打包更新裁决 2026-11-20）：stable 只认正式发布，一个都没有时报
-      // 暂无发布版本、绝不拿预览版充数；preview 认预发布身份（Release 的 prerelease
-      // 标记或版本号自带的预发布段，两者任一）。渠道是用户的显式选择，不互相兜底。
-      const target = channel === "preview" ? preview : stable;
       const order = target ? compareVersions(currentVersion, target.version) : null;
       return { state: !target ? "no_releases" : order < 0 ? "update_available" : order > 0 ? "ahead" : "current",
         release: target, checkedAt: new Date(now()).toISOString(), errorCode: null };
@@ -386,5 +386,27 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
     return cached(`app-tag:${tag}`, force, () => queryAppTag(tag));
   }
 
-  return { getClientLatest, getAppUpdate, getAppRelease, getAppReleaseTag };
+  function getClientMetadata(id, version, { force = false } = {}) {
+    const name = Object.hasOwn(CLIENTS, id) && CLIENTS[id].name;
+    if (!name || !parseVersion(version)) return Promise.reject(new TypeError("Unsupported npm target"));
+    return cached(`metadata:${id}:${version}`, force, async () => {
+      try {
+        const endpoint = `https://registry.npmjs.org/${name.replace("/", "%2f")}/${version}`;
+        const { response, text } = await request(endpoint, {
+          credentials: "omit", redirect: "error", headers: { Accept: "application/json" },
+        });
+        const data = response.ok && parseJson(text);
+        if (data?.name !== name || data.version !== version) return { state: "error" };
+        const peers = id === "dsh-tui"
+          ? (await import("../launchers/dsh-tui-update.mjs")).dshPeerRanges(data) : [];
+        return {
+          state: "ok", name, version, peers,
+          node: typeof data.engines?.node === "string" ? data.engines.node : null,
+          scripts: ["preinstall", "install", "postinstall"].some(key => !!data.scripts?.[key]),
+        };
+      } catch { return { state: "error" }; }
+    });
+  }
+
+  return { getClientLatest, getClientMetadata, getAppUpdate, getAppRelease, getAppReleaseTag };
 }

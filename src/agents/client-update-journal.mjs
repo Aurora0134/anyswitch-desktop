@@ -2,13 +2,13 @@
 // other data, and the install itself runs in a detached process: closing or
 // restarting the panel must not kill an install halfway through a global
 // package directory.
-import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { spawn, execFile } from "node:child_process";
+import { join, isAbsolute, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { atomicWriteFile } from "../store/atomic-write.mjs";
-import { OFFICIAL_MSIX_CLIENTS } from "./client-lifecycle.mjs";
-import { alignDshTuiPlugins } from "../launchers/dsh-tui-align.mjs";
+import { atomicWriteFile, withFileLock } from "../store/atomic-write.mjs";
+import { clientLifecycleLegs } from "./client-lifecycle.mjs";
+import { compareVersions, parseVersion } from "../ops/version-check.mjs";
 
 const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -67,6 +67,7 @@ export function clientUpdateStatus(run) {
     runId: run.runId,
     clientId: run.clientId,
     action: run.action,
+    form: run.form ?? "cli", edition: run.edition ?? null,
     state: run.state,
     startedAt: run.startedAt,
   };
@@ -98,186 +99,170 @@ export function spawnClientUpdateWorker({
     stdio: "ignore",
     shell: false,
   });
+  child.once?.("error", () => {}); // asynchronous spawn failure is reaped via the journal
   child.unref?.();
   return child.pid;
 }
 
-// dsh-tui 插件对齐结果 → 结果句里追加的一句话。none/unknown 无话可说，保持沉默。
-function dshTuiAlignClause(align) {
-  switch (align?.state) {
-    case "updated": {
-      const versions = [...new Set((align.profiles ?? []).filter((p) => p.state === "updated" && p.to).map((p) => p.to))];
-      return versions.length ? `终端插件 dsh-tui 已一并更新到 ${versions.join("、")}` : null;
+// A single registration lock covers both the client and a shared npm prefix.
+// It is held for journal I/O and process hand-off only, never network work.
+export function registerClientUpdate(dir, run, start) {
+  mkdirSync(dir, { recursive: true });
+  return withFileLock(join(dir, "registration"), () => {
+    const busy = listClientUpdateRuns(dir).some(other => other.state === "running" &&
+      (other.clientId === run.clientId || (run.prefix && other.prefix?.toLowerCase() === run.prefix.toLowerCase())));
+    if (busy) return "busy";
+    writeClientUpdateRun(dir, { ...run, workerPid: process.pid });
+    let workerPid;
+    try { workerPid = start({ runId: run.runId, journalDir: dir }); } catch {}
+    if (!Number.isInteger(workerPid) || workerPid <= 0) {
+      writeClientUpdateRun(dir, { ...run, workerPid: null, state: "done", finishedAt: new Date().toISOString(),
+        result: { outcome: "failed", message: "更新失败，请重新检测确认结果" } });
+      return "spawn_failed";
     }
-    case "current":
-      return "终端插件 dsh-tui 已是最新适配版本";
-    case "incompatible-newer":
-      return "终端插件 dsh-tui 有新版本，但尚未适配当前 DSH 版本";
-    case "failed":
-      return "终端插件 dsh-tui 自动更新未完成，可稍后手工更新";
-    default:
-      return null;
-  }
+    writeClientUpdateRun(dir, { ...run, workerPid });
+    return "started";
+  });
 }
 
-// Entry used by the worker. Reads the request the panel already recorded,
-// runs the install, then writes the same outcome the panel used to compute
-// in memory. A worker that dies before this returns leaves the record as
-// "running"; the next panel start reaps it.
+function rowsFor(state, id) {
+  return state.clients.find(client => client.id === id)?.installations ?? [];
+}
+
+function installed(row) {
+  return row?.status === "found" && !row.issue && row.path && isAbsolute(row.path) && !!parseVersion(row.version);
+}
+
+// Resolve the request exclusively against the latest local observation.
+// Paths, npm prefixes and versions supplied by the browser are never executed.
+export function selectClientTarget(state, { clientId, form = "cli", edition = null, action }) {
+  const leg = clientLifecycleLegs(clientId).find(entry => entry.form === form);
+  if (!leg || (edition != null && (clientId !== "qoder" || !["cn","intl"].includes(edition)))) return null;
+  const rows = rowsFor(state, clientId);
+  const matches = rows.filter(row => row.kind === form && (edition == null || row.edition === edition));
+  const choices = matches.length > 1 ? matches.filter(installed) : matches;
+  if (choices.length !== 1) return null;
+  const row = choices[0];
+  if (!row.remoteId) return null;
+  if (action === "install") {
+    if (leg.kind !== "npm" || row.status !== "not_found" || row.path || row.version) return null;
+  } else if (action !== "update" || !installed(row)) return null;
+  if (leg.kind === "npm" && (row.management !== "npm" || !state.tools?.prefix)) return null;
+  const core = form === "tui" ? rows.find(item => item.kind === "cli") : null;
+  if (leg.kind === "plugin" && (row.management !== "plugin" || !installed(core))) return null;
+  const tools = leg.kind === "npm" || leg.kind === "plugin" || clientId === "grok" ? state.tools : null;
+  return {
+    form, edition: row.edition ?? null, remoteId: row.remoteId, commandPath: row.path ?? null,
+    beforeVersion: row.version ?? null, corePath: core?.path ?? null, coreVersion: core?.version ?? null,
+    prefix: tools?.prefix ?? null, nodePath: tools?.nodePath ?? null, npmCli: tools?.npmCli ?? null,
+  };
+}
+
+function sameTarget(state, run) {
+  const current = selectClientTarget(state, run);
+  return current && Object.entries(current).every(([key, value]) => value === (run[key] ?? null));
+}
+
+const RUNNING = String.raw`$ErrorActionPreference = "Stop"
+$paths = @($env:ANYS_CHECK_PATHS | ConvertFrom-Json)
+$busy = Get-CimInstance Win32_Process | Where-Object {
+  $proc = $_
+  foreach ($item in $paths) {
+    if (($proc.ExecutablePath -and ($proc.ExecutablePath -eq $item -or $proc.ExecutablePath.StartsWith($item + '\', [StringComparison]::OrdinalIgnoreCase))) -or
+        ($proc.CommandLine -and $proc.CommandLine.Replace('/','\').IndexOf($item, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { return $true }
+  }
+} | Select-Object -First 1
+if ($busy) { 'busy' } else { 'idle' }`;
+
+export function clientIsRunning(run) {
+  const paths = [run.commandPath, run.corePath].filter(Boolean).map(p => p.replaceAll("/", "\\"));
+  if (!paths.length) return false;
+  // Also catch child binaries in an npm package and the app's install tree.
+  for (const path of [...paths]) {
+    const pkg = /^(.+\\node_modules\\(?:@[^\\]+\\)?[^\\]+)\\/i.exec(path);
+    if (pkg) paths.push(pkg[1]);
+    if (run.form === "desktop" && /\.exe$/i.test(path)) paths.push(dirname(path));
+  }
+  return new Promise(done => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", RUNNING],
+      { windowsHide: true, timeout: 15000, env: { ...process.env, ANYS_CHECK_PATHS: JSON.stringify(paths) } },
+      (err, output) => done(!!err || output.trim() !== "idle"));
+  });
+}
+
+function describeFailure(command) {
+  if (command.timedOut) return "操作超时，请重新检测确认结果";
+  if (command.appRunning) return "客户端正在运行或状态已变化，请退出后重新检测";
+  if (command.storePageOpened) return "已转到 Microsoft 商店，请在那里完成更新";
+  if (command.wingetMissing) return "未找到 winget，请通过 Microsoft 商店更新";
+  if (command.message) return command.message;
+  if (command.networkError) return "网络请求失败，请稍后重试";
+  return "更新命令未完成，请重新检测或使用官方渠道";
+}
+
+function evaluate(run, command, row, tools) {
+  const before = run.beforeVersion;
+  const target = run.targetVersion ?? command.installedVersion ?? null;
+  const after = row?.version ?? null;
+  const order = compareVersions(after, target);
+  const result = { beforeVersion: before, afterVersion: after, latestVersion: target,
+    comparison: order === null ? "unknown" : order < 0 ? "update_available" : order > 0 ? "ahead" : "current" };
+  const finish = (outcome, message) => ({ ...result, outcome, message });
+  if (!command.ok) return finish("failed", describeFailure(command));
+  if (row?.issue === "not_runnable") return finish("installed_not_runnable", "入口无法运行，请检查运行环境");
+  if (!installed(row)) return finish("failed", "无法确认安装后的版本，请重新检测");
+  const kind = clientLifecycleLegs(run.clientId).find(leg => leg.form === run.form)?.kind;
+  const wrongPackage = kind === "npm" && (row.management !== "npm" || run.prefix !== tools?.prefix);
+  const wrongEntry = ["native", "plugin", "official-feed"].includes(kind) && row.path !== run.commandPath;
+  if (wrongPackage || wrongEntry || (kind === "plugin" && row.management !== "plugin")) {
+    return finish("failed", "检测到另一处安装，无法确认原入口已更新");
+  }
+  if (before && compareVersions(after, before) === 0) {
+    return finish("unchanged", command.noUpgrade && order !== -1 ? "官方渠道未提供更新" : "版本未变化，请检查官方渠道");
+  }
+  if ((before && compareVersions(after, before) !== 1) || order !== 0) {
+    return finish("failed", `检测到 ${after}，与目标版本 ${target ?? "未知"} 不符`);
+  }
+  return finish(before ? "updated" : "installed", `已${before ? "更新至" : "安装"} ${after}`);
+}
+
 export async function executeClientUpdate({
-  runId,
-  journalDir,
-  runLifecycle,
-  environment,
-  releases,
-  compareVersions,
-  alignDshTui = alignDshTuiPlugins,
-  alive = processAlive,
-  now = () => new Date().toISOString(),
+  runId, journalDir, runLifecycle, environment, releases, isRunning = clientIsRunning,
+  alive = processAlive, now = () => new Date().toISOString(),
 }) {
   const run = readClientUpdateRun(journalDir, runId);
   if (!run || run.state !== "running") return null;
-  writeClientUpdateRun(journalDir, { ...run, workerPid: process.pid });
+  const snapshot = () => environment.getState({ force: true });
+  const checkReady = async ({ recovery = false } = {}) => {
+    const state = await snapshot();
+    const matches = recovery
+      ? state.tools?.prefix === run.prefix && state.tools?.nodePath === run.nodePath && state.tools?.npmCli === run.npmCli
+      : sameTarget(state, run);
+    return !!matches && !await isRunning(run);
+  };
   let result;
   try {
-    // 动手前的版本由面板登记。安装进程不再读一遍：那次读取没有 force，
-    // 读到的是缓存，而面板已经拿过同一份。
-    const beforeVersion = run.beforeVersion ?? null;
-    const command = await runLifecycle({
-      id: run.clientId,
-      action: run.action,
-      commandPath: run.commandPath ?? null,
-      targetVersion: run.targetVersion,
-      // 逐形态的动手前版本：桌面腿自己比对要用它（CLI 与桌面端的版本可以不同，
-      // 面板登记的是每一形态各自的版本）。
-      installedVersionByForm: run.beforeByForm ?? null,
-    });
-    const after = (await environment.getState({ force: true })).clients.find((client) => client.id === run.clientId);
-    // qoder 双区域版：安装记录按 (kind,edition) 最多四条，盲取 [0] 会把另一区域版
-    // 的记录当成这次更新的结果（版本读错、比对渠道也错）。按本次更新的执行体路径
-    // 认记录；认不出（路径漂移、记录缺席）退回 [0] 旧口径。
-    const afterRows = after?.installations ?? [];
-    const installation = afterRows.find((i) => run.commandPath && i?.path === run.commandPath) ?? afterRows[0] ?? null;
-    const afterVersion = installation?.version ?? null;
-    // 插件对齐用的 dsh 本体版本只认 npm CLI 那条安装记录（kind "cli"）。dsh 的
-    // 安装记录里 index 0 是本体 harness、index 2 是终端插件 dsh-tui，两条版本线
-    // 不同源；按 index 取会把插件版本当成本体版本去判 peer 适配。
-    const dshCliVersion = (after?.installations ?? []).find((item) => item.kind === "cli")?.version ?? null;
-    // 官方版本查询渠道跟被更新那条安装项的 remoteId 走：qoder 的客户端 id 是桌面端
-    // 渠道，CLI 更新要比对的是 CLI 行的 remoteId（intl 是 "qoder-cli"，CN 行各自
-    // 指 "qoder-cli-cn"／"qoder-desktop-cn"）。该行没有可核验的官方版本源
-    // （remoteId 显式 null，如 zcode 的 CLI 行）时不比对——没有
-    // 官方结论可依，下方「未变化」守卫按 unknown 口径如实报。
-    const latestRemoteId = installation === null
-      ? run.clientId
-      : (installation.remoteId === null ? null : (installation.remoteId ?? run.clientId));
-    const latest = latestRemoteId === null ? null : await releases.getClientLatest(latestRemoteId, { force: true });
-    const order = latest?.state === "ok" && afterVersion ? compareVersions(afterVersion, latest.version) : null;
-    const comparison = order === null ? "unknown" : order < 0 ? "update_available" : order > 0 ? "ahead" : "current";
-    if (Array.isArray(command.legs)) {
-      // 多腿客户端：逐腿一句、按形态取名（CLI/Desktop，与关于页徽标同一口径），
-      // 顶层 outcome 归并——有失败即 failed，全未动即 unchanged，其余 updated。
-      const legViews = command.legs.map((leg) => {
-        const label = leg.form === "cli" ? "CLI" : "Desktop";
-        const inst = (after?.installations ?? []).find((i) => i.kind === leg.form) ?? null;
-        const legAfter = inst?.version ?? null;
-        const before = run.beforeByForm?.[leg.form] ?? null;
-        let legOutcome, legMessage;
-        if (!leg.ok) {
-          legOutcome = "failed";
-          legMessage = leg.networkError
-            ? "网络问题，请检查网络后重试"
-            : leg.appRunning
-              ? `Desktop 正在运行，请先退出 ${OFFICIAL_MSIX_CLIENTS[run.clientId]?.displayName ?? "对应"} 桌面端后重试`
-              : leg.form === "desktop"
-                ? leg.storePageOpened
-                  ? "Desktop 更新未完成，已打开应用商店页"
-                  : leg.wingetMissing
-                    ? "Desktop 更新工具缺失（winget），请安装后重试"
-                    : "Desktop 更新命令执行失败，请稍后重试"
-                : leg.npmMissing
-                  ? "CLI 更新工具缺失（npm），请修复或重装 Node.js 后重试"
-                  : leg.timedOut
-                    ? "CLI 更新用时过长被中止，请检查网络后重新检测确认结果"
-                    : "CLI 更新命令执行失败，请稍后重试";
-        } else if (leg.noUpgrade) {
-          legOutcome = "unchanged";
-          legMessage = `${label} 已是最新`;
-        } else if (leg.form === "cli" && before && legAfter && before === legAfter && (comparison === "update_available" || comparison === "unknown")) {
-          // 在案保护（grok 条目）：镜像源滞后时 npm 退出码 0 但版本原地踏步，
-          // 必须如实报「未变化」，与下方单腿分支同口径，不许谎报「已更新」。
-          // latest 查询失败（unknown）同样不算成功：版本没动又没有官方结论
-          // 可依，按「已更新到 X」报出去正是这条守卫要防的谎报。
-          legOutcome = "unchanged";
-          legMessage = `${label} 更新已完成，但本地版本未变化，可能仍有旧版本在生效`;
-        } else {
-          legOutcome = "updated";
-          const known = leg.installedVersion ?? legAfter;
-          legMessage = known ? `${label} 已更新到 ${known}` : `${label} 更新已完成`;
-        }
-        return { form: leg.form, outcome: legOutcome, versionBefore: before, versionAfter: legAfter, message: legMessage };
+    const state = await snapshot();
+    if (!sameTarget(state, run)) result = { outcome: "failed", message: "安装位置、版本或运行环境已变化，请重新检测" };
+    else if (await isRunning(run)) result = { outcome: "failed", message: "请退出正在使用的客户端后再试" };
+    else {
+      const command = await runLifecycle({
+        id: run.clientId, action: run.action, form: run.form, edition: run.edition,
+        commandPath: run.commandPath, targetVersion: run.targetVersion, installedVersion: run.beforeVersion,
+        tools: state.tools, core: { path: run.corePath, version: run.coreVersion }, releases, checkReady,
       });
-      result = {
-        outcome: legViews.some((v) => v.outcome === "failed")
-          ? "failed"
-          : legViews.every((v) => v.outcome === "unchanged")
-            ? "unchanged"
-            : "updated",
-        message: legViews.map((v) => v.message).join("；"),
-        detail: command.output || undefined,
-        legs: legViews,
-      };
-    } else if (!command.ok) {
-      result = {
-        outcome: "failed",
-        message: command.npmMissing
-          ? "更新工具缺失（npm），请修复或重装 Node.js 后重试"
-          : command.timedOut
-            ? "更新用时过长被中止，请检查网络后重新检测确认结果"
-            : "更新命令执行失败，请稍后重试",
-        detail: command.output || undefined,
-      };
-    } else if (installation?.issue === "not_runnable") {
-      result = { outcome: "installed_not_runnable", message: "已安装但无法运行，请先检查运行环境（如 Node 版本）" };
-    } else if (!afterVersion) {
-      result = { outcome: "not_found_after", message: "命令已执行，但仍未找到该客户端，请重新检测确认" };
-    } else if (beforeVersion && beforeVersion === afterVersion && (comparison === "update_available" || comparison === "unknown")) {
-      // 版本原地踏步且官方比对没有给出「已是最新」的结论（确有新版，或 latest
-      // 查询失败拿不到结论）一律报「未变化」：latest 查询失败不代表更新成功，
-      // 落进下面「已更新到 X」正是这条守卫要防的谎报。
-      result = { outcome: "unchanged", message: "更新已完成，但本地版本未变化，可能仍有旧版本在生效" };
-    } else {
-      result = { outcome: "updated", message: `已更新到 ${afterVersion}` };
+      const current = await snapshot();
+      const row = rowsFor(current, run.clientId).find(item =>
+        item.kind === run.form && (item.edition ?? null) === run.edition && item.remoteId === run.remoteId);
+      result = evaluate(run, command, row, current.tools);
     }
-    result = { ...result, beforeVersion, afterVersion, latestVersion: latest?.state === "ok" ? latest.version : null, comparison };
-    // dsh 联动：本体更新流程收尾时对齐 dsh-tui profile 插件（每次点更新都查——
-    // 面板外的升级留下的插件失配同样借此自愈；2026-09-28 的 dsh-cli 事故即此
-    // 形态）。对齐只往结果上附加信息，永不翻转 CLI 腿本身的成败。
-    //
-    // 触发条件是「CLI 腿成功」，不是「单腿返回」：两腿 dsh 的 command 带 legs[]，
-    // 旧守卫 `!Array.isArray(command.legs)` 对它恒假，对齐从来没跑过（死代码）。
-    // 桌面腿失败不影响插件对齐——插件只跟 dsh 本体版本走。
-    const cliLeg = Array.isArray(command.legs) ? command.legs.find((leg) => leg.form === "cli") : null;
-    const cliLegOk = Array.isArray(command.legs) ? Boolean(cliLeg?.ok) : Boolean(command.ok);
-    if (run.clientId === "dsh" && cliLegOk) {
-      let align;
-      try {
-        align = await alignDshTui({ dshVersion: dshCliVersion });
-      } catch {
-        align = { state: "failed", profiles: [] };
-      }
-      const clause = dshTuiAlignClause(align);
-      if (clause) result.message = `${result.message}；${clause}`;
-      const alignOutput = (align?.profiles ?? []).find((p) => p.state === "failed")?.output ?? align?.output;
-      if (align?.state === "failed" && alignOutput) result.detail = [result.detail, alignOutput].filter(Boolean).join("\n");
-    }
-  } catch {
-    result = { outcome: "failed", message: "更新失败，请重新检测确认结果" };
-  }
-  const current = readClientUpdateRun(journalDir, runId) ?? run;
+  } catch { result = { outcome: "failed", message: "无法完成安装或验证，请重新检测" }; }
   if (!alive(process.pid)) return result;
-  writeClientUpdateRun(journalDir, { ...current, state: "done", finishedAt: now(), result, workerPid: process.pid });
+  withFileLock(join(journalDir, "registration"), () => {
+    const current = readClientUpdateRun(journalDir, runId);
+    if (current?.state === "running") writeClientUpdateRun(journalDir, {
+      ...current, state: "done", finishedAt: now(), result, workerPid: process.pid,
+    });
+  });
   return result;
 }
-
-

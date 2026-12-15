@@ -122,11 +122,11 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 停止时面板仍可用。
 - `src/panel/panel.mjs` — 面板路由（`/panel` 与 `/panel/api/*`），与 `desktop/runtime.cjs` 协同处理应用信息、托盘/IPC 更新路由（`/panel/api/updates*`、`/panel/api/self-update*`）、开机自启（`/panel/api/autostart*`）、桌面快捷方式（`/panel/api/desktop-shortcut/create`）、客户端环境检测与升级（`/panel/api/environment*`）及 store/stats/skills/presets/terminal 接口。
 - `panel-ui/panel.html` / `panel-ui/panel.css` / `panel-ui/panel.js` — 桌面控制面板前端资源（含桌面标题栏控件、实时监测、渠道管理、Skills、提示词预设、使用统计、终端与设置视图）。
-- `src/agents/agent-discovery.mjs` — 无启动副作用的客户端路径发现，供启动器和本地环境检测共享；除 Grok Build 与 Qoder CLI 各一次有界 `--version` 自报外，检测不得调用启动器或目标客户端。
-- `src/ops/environment-service.mjs` — 关于页本地环境服务：读取十个客户端选定安装的公开包元数据、包装脚本目标、必要的 PE/ASAR 产品资料及 Microsoft Store 包注册信息；返回 Windows、当前面板 Node 版本、安装发现状态与版本来源。Codex、Qoder 与 ZCode 一张卡各呈现两条安装记录；DSH 的终端形态由本体 harness 与界面插件 dsh-tui 构成；只发现安装不代表可运行、已登录或已接入 relay。
-- `src/agents/client-update-journal.mjs` / `src/agents/client-update-worker.mjs` — 关于页第三方客户端安装/更新的存活面：面板把请求登记后拉起脱离进程，进度与结果落在数据目录，面板重启不中断任务。
-- `src/agents/client-lifecycle.mjs` — 关于页第三方客户端安装/更新的执行面，由更新 worker 调用，与只读检测分开，白名单管控包名与执行路径，不依赖 PATH。
-- `src/ops/version-check.mjs` / `src/ops/release-service.mjs` — 第三方客户端官方版本比较与查询，以及桌面版自更新的 GitHub Releases 发现（远端缓存 10 分钟、本地检测缓存 1 分钟）。
+- `src/agents/agent-discovery.mjs` 与 `src/agents/npm-paths.mjs` 供启动器和本地检测共用。查找 npm 入口时考虑显式配置、用户的全局前缀、PATH 和默认目录，跳过 Anyswitch 的转发脚本目录及其子目录。
+- `src/ops/environment-service.mjs` 提供关于页的本地安装记录。每条记录标明组件、区域版、路径、版本来源与代管状态。服务使用的 Node 和客户端更新使用的 Node、npm 分开显示。
+- `src/agents/client-update-journal.mjs` 与 `src/agents/client-update-worker.mjs` 在数据目录登记任务，交给独立进程执行。登记时检查客户端和 npm 全局目录是否已有任务占用。面板重启后可继续查询。
+- `src/agents/client-lifecycle.mjs` 按选定组件调用更新方式。`src/agents/npm-runtime.mjs` 检查 Node 与 npm 组合及生效的全局目录。`src/agents/npm-install.mjs` 负责核对包、试装和安装后验证。
+- `src/ops/version-check.mjs` 与 `src/ops/release-service.mjs` 负责客户端版本比较、官方版本查询与桌面版的 GitHub Releases 发现。本地结果缓存一分钟，成功的远端结果缓存十分钟。手动检测可强制刷新。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
 - `src/relay/relay-process-manager.mjs` — relay 生命周期管理（探针探测、状态查询）。
 - `src/agents/agent-sync.mjs` — store 变更毫秒级同步下游 agent 配置（zcode/dsh/pi/kimi/qoder/codex/opencode/grok/workbuddy/mcode）。
@@ -135,10 +135,12 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/autostart.mjs` / `src/ops/desktop-shortcut.mjs` — 桌面版开机登录任务（**Anyswitch Desktop Panel**）与桌面快捷方式（**Anyswitch Desktop.lnk**）管理。
 
 ### 关于页的版本来源边界
-- 本地版本来自所选安装的产品资料；例外是两家没有可读产品版本资源的原生二进制——Grok Build 与 Qoder CLI，各由一次带超时、无 shell 的 `--version` 自报取值，探测不达时呈现「已安装但无法运行」，文件消失则回落未找到。其余情形不运行客户端的 `--version`，也不以安装证据推断登录或接入状态。Codex 一张卡两条安装记录：CLI 行读 npm 全局 `@openai/codex` 的 package.json，桌面行读 Microsoft Store 包 `OpenAI.Codex` 的注册版本；Qoder CLI 行认 `qodercli.exe` 自报、桌面行读版本目录里的实际安装。Claude Code 的包与 PE 产品版本冲突保留提示；OpenCode 的 Bun 版本不作为产品版本。Kimi Code 的 npm 包与旧 Python `kimi-cli` 分开识别；ZCode 以 ASAR 中的产品版本为准；桌面应用的 ASAR 取实际会运行的那一份安装。
-- 官方查询限定产品来源：Claude Code、OpenCode、Pi、Kimi Code、DSH 取对应 npm 包的 `latest`；Codex CLI 取 `@openai/codex` 的 `latest`，Codex 桌面查 Microsoft Store 更新清单；Grok Build 取 `@xai-official/grok` 的 `latest`；ZCode 查官方 stable manifest；Qoder CLI 取 `@qoder-ai/qodercli` 的 `latest`，Qoder 桌面查官方桌面清单。
-- Qoder 是双形态条目：独立 CLI 是 `~/.qoder/bin/qodercli/qodercli.exe`，与桌面 IDE 共用 `~/.qoder` 家目录；`~/.qoder/entry/qoder.cmd` 只是命令调度器，不作检测对象。Qoder 桌面本地版本取 `.qoder-versions/<版本>/` 中版本最大且执行体与 ASAR 都在的一份安装。
-- 关于页的版本比对与链接是只读的；安装/更新只走 `src/agents/client-lifecycle.mjs` 的白名单执行面，不接受调用方传入任意包名、版本或命令。
+
+- CLI、桌面应用和 DSH 社区插件分别比对。Qoder 国际版与 CN 版的记录和更新目标各自独立。检测优先核对启动入口、包清单、PE 或 ASAR 中的产品资料和系统包注册版本。Grok、Qoder CLI 和原生 Codex、Kimi 可以通过有超时限制的 `--version` 上报版本。安装记录不代表已登录或已接入 Relay。
+- 客户端的发布来源由 `src/ops/release-service.mjs` 固定。npm 的 `latest` 用于选版，安装时核对确切包名、版本和 Node 要求。安装渠道或全局目录不匹配、运行中、无法核实版本时停止更新。入口可用性与版本在更新后再次核对，不能仅凭退出码判断成功。
+- npm 管理的 CLI 使用单独前缀试装。正式安装前复查现有入口与占用状态。安装失败且原入口受损时，仅在原版本、目录及执行环境可核实的情况下尝试按原版本重装。Kimi 跳过可能迁移旧入口的安装脚本。Grok 优先自更新，非超时失败时可通过固定官方包安装到其原生目录。Qoder 只执行所选区域版的自更新。
+- Codex 桌面端通过 Microsoft Store 升级。Claude 桌面端在用户主动检查时读取 MSIX 元数据，安装前核对签名、发布者和包身份。DSH 桌面端按官方清单流式下载同源安装器，核对长度、SHA-512 和安装位置。
+- DSH 插件只读取当前启动配置 `dsh-tui` 的版本和兼容范围。仅用户单独点击插件更新时，调用 DSH 自己的插件命令。内核更新和批量更新不触发插件安装。兼容提示依据包声明，Anyswitch 不改动插件管理器的配置。
 
 ### 客户端集成
 - Relay 启动时等待首次模型同步，运行中由配置变更和手动同步刷新。桌面主进程在 Relay 退出或关闭状态下启动时执行模型撤回，手动同步也遵循当前开关。同步和启动器写入共用跨进程锁，写入前再次检查 Relay。

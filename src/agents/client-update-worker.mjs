@@ -3,7 +3,6 @@
 import { createEnvironmentService } from "../ops/environment-service.mjs";
 import { createReleaseService } from "../ops/release-service.mjs";
 import { runClientLifecycle } from "./client-lifecycle.mjs";
-import { compareVersions } from "../ops/version-check.mjs";
 import { executeClientUpdate, readClientUpdateRun } from "./client-update-journal.mjs";
 import { readFileSync } from "node:fs";
 
@@ -25,7 +24,6 @@ executeClientUpdate({
   runLifecycle: runClientLifecycle,
   environment,
   releases,
-  compareVersions,
 }).then(
   () => process.exit(0),
   () => process.exit(1),

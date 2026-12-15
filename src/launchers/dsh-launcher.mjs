@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
 import { join } from "node:path";
+import { npmRoot } from "../agents/npm-paths.mjs";
 import { fileURLToPath } from "node:url";
 import { realpathSync, existsSync } from "node:fs";
 import { createOpenAIRelayServer, listenLoopback, probeRelay, DEFAULT_RELAY_PORT } from "../relay/openai-server.mjs";
@@ -68,8 +69,7 @@ export async function startOpenAIRelay(options = {}) {
 
 export function dshPackageRoot(base = process.env) {
   return join(
-    base.APPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Roaming"),
-    "npm",
+    npmRoot(base, "dsh"),
     "node_modules",
     "@deepseek-ai",
     "dsh",

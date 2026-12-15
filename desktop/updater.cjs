@@ -274,10 +274,13 @@ function createDesktopUpdater({
       status: { ...base, state: 'error', checkedAt: stamp(), release: null, errorCode },
     });
     if (!trust || disposed) return unavailable();
+    while (checking.has(channel)) {
+      if (!force) return checking.get(channel);
+      await checking.get(channel);
+    }
     const prior = cache.get(channel);
     if (!force && prior && Date.now() - prior.at < CHECK_TTL) return prior.value;
-    if (checking.has(channel)) return checking.get(channel);
-    const pending = (async () => {
+    const pending = Promise.resolve().then(async () => {
       try {
         const result = await source.getAppRelease({ channel, force });
         if (result?.state === 'update_available') {
@@ -303,7 +306,7 @@ function createDesktopUpdater({
           ? error.code : 'update_unavailable';
         return unavailable(code);
       } finally { checking.delete(channel); }
-    })();
+    });
     checking.set(channel, pending);
     return pending;
   }
@@ -395,7 +398,7 @@ function createDesktopUpdater({
     await atomicJson(paths.download, run);
   }
 
-  async function download(paths, run, release) {
+  async function download(paths, run, release, previous) {
     let expected;
     try {
       const verified = validateReleaseRecord(release, { channel: run.channel });
@@ -419,6 +422,7 @@ function createDesktopUpdater({
         beforeVersion: trust.version, latestVersion: verified.version }, 'staged');
       await atomicJson(paths.staged, { run: done, release: verified, installer });
       await persistDownload(paths, done);
+      if (previous) await discardCachedInstaller(paths, previous.release).catch(() => {});
     } catch (error) {
       if (expected) await rm(expected, { force: true }).catch(() => {});
       if (!disposed) {
@@ -439,13 +443,15 @@ function createDesktopUpdater({
     let started = false;
     try {
       const existing = await staged(paths, channel);
-      if (existing) return reply(202, startInfo(existing.run));
       const result = await check(channel, !automatic);
+      if (existing && (!result.record || !newer(result.record, existing.release))) {
+        return reply(202, startInfo(existing.run));
+      }
       if (disposed || result.status.state !== 'update_available') return fail(409, 'no_update', '当前没有可安装的更新，请先检查更新');
       const run = newRun(result.record);
       operation = { kind: 'download', run };
       started = true;
-      void download(paths, run, result.record);
+      void download(paths, run, result.record, existing);
       return reply(202, startInfo(run));
     } finally { if (!started) operation = null; }
   }
@@ -539,7 +545,20 @@ function createDesktopUpdater({
 
   async function handleRequest({ method, path, body, query } = {}) {
     const { channel } = await settings();
-    if (method === 'GET' && path === '/panel/api/updates') return reply(200, (await check(channel, query?.refresh === '1')).status);
+    if (method === 'GET' && path === '/panel/api/updates') {
+      const { status, record } = await check(channel, query?.refresh === '1');
+      if (record) {
+        // A hint for presentation only. Applying still requires the complete
+        // staged record, its digest and an independent release lookup.
+        const saved = await readJson((await getPaths()).staged).catch(() => null);
+        const run = saved?.run;
+        if (run?.channel === channel && RUN_ID.test(run.runId)
+          && compareVersions(record.version, run.targetVersion) > 0) {
+          return reply(200, { ...status, supersedesRunId: run.runId });
+        }
+      }
+      return reply(200, status);
+    }
     if (typeof path !== 'string' || !(path === BASE || path.startsWith(BASE + '/'))) return fail(404, 'unknown_run');
     try {
       const paths = await getPaths();

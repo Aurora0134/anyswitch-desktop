@@ -1,6 +1,6 @@
-import { join, isAbsolute, basename, delimiter } from "node:path";
+import { join, isAbsolute, basename } from "node:path";
 import { existsSync, readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
-import { compareVersions, parseVersion } from "../ops/version-check.mjs";
+import { npmRoot as findNpmRoot, pathDirs } from "./npm-paths.mjs";
 
 function absoluteOverride(base, key) {
   const override = base[key];
@@ -15,12 +15,8 @@ function absoluteOverride(base, key) {
   return override;
 }
 
-function roamingNpm(base) {
-  return join(base.APPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Roaming"), "npm");
-}
-
-export function defaultClaudeExecutable(base = process.env) {
-  return join(roamingNpm(base), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe").replace(/\\/g, "/");
+export function defaultClaudeExecutable(base = process.env, io) {
+  return join(findNpmRoot(base, "claude", io), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe").replace(/\\/g, "/");
 }
 
 // 桌面托管引擎扫描：<根>\claude-code\ 的子目录以 semver 命名的才是引擎版本目录，
@@ -87,7 +83,7 @@ export function resolveClaudeExecutable(
 ) {
   const override = base.CLAUDE_EXECUTABLE;
   if (override === undefined || override === null || override === "") {
-    const npmPath = defaultClaudeExecutable(base);
+    const npmPath = defaultClaudeExecutable(base, io);
     if (io.existsSync(npmPath) && isPortableExecutable(npmPath, io)) return npmPath;
     const engine = newestClaudeEngineExecutable(base, io);
     return engine === null ? npmPath : engine.replace(/\\/g, "/");
@@ -119,7 +115,7 @@ export function resolveCodexExecutable(base = process.env, io = { readdirSync, e
   const override = absoluteOverride(base, "CODEX_EXECUTABLE");
   if (override !== null) return override;
   // Prefer the shim; see the note above for why this is the shared artifact.
-  const shim = join(roamingNpm(base), "codex.cmd");
+  const shim = join(findNpmRoot(base, "codex", io), "codex.cmd");
   if (io.existsSync(shim)) return shim;
   const binRoot = join(base.LOCALAPPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Local"), "OpenAI", "Codex", "bin");
   let candidates = [];
@@ -205,7 +201,7 @@ function opencodeDeclaredBinary(manifest) {
 
 // 包自己的 bin 在 postinstall 被 npm 的脚本白名单拦下时是一个文本桩（2.0.28 即
 // 如此），Windows 拒绝执行它，历史表现为「与你运行的 Windows 版本不兼容」。只认 PE。
-function isPortableExecutable(path, io) {
+export function isPortableExecutable(path, io) {
   let fd;
   try {
     fd = io.openSync(path, "r");
@@ -226,7 +222,7 @@ export function resolveOpencodeExecutable(
   if (override) return absoluteOverride(base, "OPENCODE_EXECUTABLE");
   // 执行体取平台可选依赖包里的真实二进制，不取 %APPDATA%\npm\opencode.cmd——Anyswitch
   // 的接管 shim 会把它绕回本启动器，形成递归。
-  const npmRoot = roamingNpm(base);
+  const npmRoot = findNpmRoot(base, "opencode", io);
   const modulesRoot = join(npmRoot, "node_modules");
   const hostArch = io.arch === "arm64" ? "arm64" : "x64";
   for (const dir of opencodePackageDirs(npmRoot, modulesRoot, io)) {
@@ -251,8 +247,8 @@ export function resolveOpencodeExecutable(
   return join(packageDir(join(packageDir(modulesRoot, primary), "node_modules"), `${primary}-windows-x64`), "bin", "opencode.exe");
 }
 
-export function resolvePiExecutable(base = process.env) {
-  return absoluteOverride(base, "PI_EXECUTABLE") ?? join(roamingNpm(base), "pi.cmd");
+export function resolvePiExecutable(base = process.env, io = { existsSync }) {
+  return absoluteOverride(base, "PI_EXECUTABLE") ?? join(findNpmRoot(base, "pi", io), "pi.cmd");
 }
 
 // Kimi Code CLI 的官方原生安装落点：安装器与 CLI 自更新器写下的 SEA 可执行体。
@@ -269,7 +265,7 @@ export function resolveKimiNativeExecutable(base = process.env) {
 export function resolveKimiExecutable(base = process.env, io = { existsSync }) {
   const override = base.KIMI_EXECUTABLE;
   if (override) return override;
-  const shim = join(roamingNpm(base), "kimi.cmd");
+  const shim = join(findNpmRoot(base, "kimi", io), "kimi.cmd");
   if (io.existsSync(shim)) return shim;
   return resolveKimiNativeExecutable(base);
 }
@@ -277,12 +273,12 @@ export function resolveKimiExecutable(base = process.env, io = { existsSync }) {
 export function resolveDshExecutable(base = process.env, io = { existsSync }) {
   const override = absoluteOverride(base, "DSH_EXECUTABLE");
   if (override !== null) return override;
-  const cmdPath = join(roamingNpm(base), "dsh.cmd");
+  const cmdPath = join(findNpmRoot(base, "dsh", io), "dsh.cmd");
   // Deliberately skip dsh.ps1: realSpawnDsh only wraps .cmd in comspec /c,
   // and Windows cannot execute a .ps1 file directly — returning it would
   // guarantee an error event on spawn. Fall through to the extensionless
   // shim instead.
-  return io.existsSync(cmdPath) ? cmdPath : join(roamingNpm(base), "dsh");
+  return io.existsSync(cmdPath) ? cmdPath : join(findNpmRoot(base, "dsh", io), "dsh");
 }
 
 // 终端一键启动（agent-session-env 的 launchArgs）、dsh-cli 快捷命令（shim-manager
@@ -298,62 +294,13 @@ export function dshTuiLaunchProfileBin(base = process.env) {
   );
 }
 
-// dsh-tui 是社区界面插件（@deepseek-harness-tui/dsh-tui），装进某个 dsh
-// profile 的 node_modules，入口是包里的 bin/dsh-tui.js（清单 bin 同时声明
-// dsh-tui 与 dst 两个名字，指向同一个文件）。profile 名由用户安装时决定，
-// 不一定是 dsh-tui；关于页只描述用户真正进的那个终端界面，因此遍历
-// ~/.dsh/profiles 下所有装了该插件的 profile，取版本最高的一份（同版本按
-// profile 名升序），仍优先认 DSH_TUI_EXECUTABLE 覆盖。一份都没有返回 null
-//（与 zcode CLI 同款的优雅 not-found），报「未找到」还是跳过由调用方决定。
-export function resolveDshTuiExecutable(base = process.env, io = { existsSync, readdirSync, readFileSync }) {
+// Only report the profile that Anyswitch actually opens. Other profiles may
+// have unrelated plugin versions and are outside this operation.
+export function resolveDshTuiExecutable(base = process.env, io = { existsSync }) {
   const override = absoluteOverride(base, "DSH_TUI_EXECUTABLE");
   if (override !== null) return override;
-  const dshHome = base.DSH_HOME ?? join(base.USERPROFILE ?? "", ".dsh");
-  const profilesDir = join(dshHome, "profiles");
-  let entries;
-  try {
-    entries = io.readdirSync(profilesDir);
-  } catch (error) {
-    if (io.strictErrors && !["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
-    return null;
-  }
-  const installs = [];
-  for (const entry of entries) {
-    const profile = typeof entry === "string" ? entry : entry?.name;
-    if (typeof profile !== "string") continue;
-    const packageDir = join(profilesDir, profile, "node_modules", "@deepseek-harness-tui", "dsh-tui");
-    const bin = join(packageDir, "bin", "dsh-tui.js");
-    let present;
-    try {
-      present = io.existsSync(bin);
-    } catch (error) {
-      if (io.strictErrors && !["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
-      continue;
-    }
-    if (!present) continue;
-    installs.push({ profile, bin, version: dshTuiInstalledVersion(packageDir, io) });
-  }
-  if (installs.length === 0) return null;
-  installs.sort((a, b) => {
-    if (a.version && b.version) {
-      const order = compareVersions(a.version, b.version);
-      if (order !== null && order !== 0) return -order;
-    } else if (a.version !== b.version) {
-      // 版本可读的排在读不到的前面；版本只用于挑一份展示，读不到不该让整条记录消失。
-      return a.version ? -1 : 1;
-    }
-    return a.profile < b.profile ? -1 : a.profile > b.profile ? 1 : 0;
-  });
-  return installs[0].bin;
-}
-
-function dshTuiInstalledVersion(packageDir, io) {
-  try {
-    const manifest = JSON.parse(io.readFileSync(join(packageDir, "package.json"), "utf8"));
-    return parseVersion(manifest?.version) ? manifest.version : null;
-  } catch {
-    return null;
-  }
+  const entry = dshTuiLaunchProfileBin(base);
+  return io.existsSync(entry) ? entry : null;
 }
 
 export function resolveZcodeExecutable(base = process.env) {
@@ -447,10 +394,7 @@ export function resolveQoderCnCliExecutable(base = process.env) {
 // PATH 上找 qoderclicn 的可执行形态（.exe/.cmd/.bat，逐目录查存在性、不
 // spawn——npm 全局装的 qoderclicn.cmd 就是这个形态）。找不到返回 null。
 function qodercnOnPath(base, io) {
-  const value = typeof base.PATH === "string" ? base.PATH : "";
-  if (value === "") return null;
-  for (const dir of value.split(delimiter)) {
-    if (dir === "") continue;
+  for (const dir of pathDirs(base)) {
     for (const ext of [".exe", ".cmd", ".bat"]) {
       const candidate = join(dir, `qoderclicn${ext}`);
       try {
