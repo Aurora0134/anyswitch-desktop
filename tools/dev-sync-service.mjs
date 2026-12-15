@@ -16,9 +16,11 @@
 // 非交互调用（管道、agent）不确认也不打扰，照旧拒绝。
 // 环境变量：ANYSWITCH_DESKTOP_INSTALL_ROOT 覆盖安装目录，默认
 //   %LOCALAPPDATA%\Programs\Anyswitch Desktop。
-// 边界：版本号或运行时（Electron、内置 Node）与安装版不一致时拒绝执行，提示改走
-//   完整构建加静默重装。electron-builder.yml 的打包结构与 NSIS 安装脚本的变更
-//   不在检测范围内，同样需要完整构建。
+// 边界：Electron 版本与安装版不一致时拒绝执行（它随安装包交付，同步换不了它），
+//   提示改走完整构建加静默重装；内置 Node 版本不一致时随本次同步投递。版本号
+//   不再阻断同步：dev 身份由源码版本与 dev- 前缀的构建编号组成，壳内版本、服务
+//   版本与构建编号同一次改写。electron-builder.yml 的打包结构与 NSIS 安装脚本
+//   的变更不在检测范围内，同样需要完整构建。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
