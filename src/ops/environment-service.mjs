@@ -13,11 +13,11 @@ import {
 } from "../agents/agent-discovery.mjs";
 import { compareVersions, parseVersion } from "./version-check.mjs";
 import { resolveNodeTools } from "../agents/npm-runtime.mjs";
-import { npmRoot } from "../agents/npm-paths.mjs";
+import { defaultPrefix, directories, npmRoots } from "../agents/npm-paths.mjs";
 import { clientCommand } from "../agents/client-command.mjs";
 
 export function resolveCodexShim(base = process.env) {
-  return join(npmRoot(base, "codex"), "codex.cmd");
+  return join(defaultPrefix(base), "codex.cmd");
 }
 
 export function readWindowsVersionResource(path) {
@@ -110,10 +110,7 @@ const DESKTOP_CLIENTS = new Set(["zcode", "mcode"]);
 // qoder-cli-cn 是 CN 区 CLI（qoderclicn.exe），与 qoder-cli 同型同口径。
 const PROBE_VERSION_CLIENTS = new Set(["grok", "qoder-cli", "qoder-cli-cn"]);
 
-// 两种安装形态都有的端点：npm 形态读包清单，原生形态（执行体旁边没有
-// package.json）回退到 --version。Kimi Code 是唯一两者兼备的客户端——npm 全局包
-// 与官方原生 SEA 可执行体都由官方分发，机器上装的是哪一种得看实际情况。
-const PROBE_VERSION_FALLBACK_CLIENTS = new Set(["kimi", "codex"]);
+// Only native Kimi falls back to an active version probe.
 
 // 各端点实际存在的产品形态枚举（数据面常量）。表与数组双层冻结：这是关于页
 // 与各形态接线共用的跨模块契约，运行期不许改写。
@@ -366,9 +363,13 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
         if (version && peVersion && version !== peVersion) return { ...result, issue: "version_conflict" };
         if (version || peVersion) return { ...result, version: version || peVersion, versionSource: version && peVersion ? "package.json+pe" : version ? "package.json" : "pe", issue: null };
       }
-      // 两种形态都有的客户端：包清单读不出（原生执行体旁没有 package.json）时，
-      // 本地版本改由执行体自报，与纯原生客户端同一口径。
-      if (!version && PROBE_VERSION_FALLBACK_CLIENTS.has(id) && /\.exe$/i.test(path)) {
+      if (!version && id === "codex" && /\.exe$/i.test(path)) {
+        const resource = await readVersionResource(path);
+        const peVersion = /^(OpenAI )?Codex( CLI)?$/i.test(resource?.ProductName ?? "")
+          ? productVersion(resource.ProductVersion?.replace(/^(\d+\.\d+\.\d+)\.0$/, "$1")) : null;
+        if (peVersion) return { ...result, version: peVersion, versionSource: "pe", issue: null };
+      }
+      if (!version && id === "kimi" && /\.exe$/i.test(path)) {
         const probe = await probeVersion(path);
         if (probe?.missing) return { ...result, status: "not_found", path: null, issue: "entry_missing" };
         return probe?.version
@@ -506,6 +507,38 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
     }
   }
 
+  // Look beyond the launcher's default only for a missing CLI. A PATH match
+  // alone is never sufficient to select an installation or execute a probe.
+  async function inspectCli(id, resolver, toolsPromise) {
+    const current = await inspect(id, "cli", resolver);
+    const pkg = id === "opencode" ? "@opencode/cli" : CLIENT_PACKAGE_NAMES[id];
+    if (!pkg || current.status !== "not_found" || base[`${id.toUpperCase()}_EXECUTABLE`]) return current;
+    const tools = await toolsPromise;
+    for (const prefix of directories([tools?.prefix, ...npmRoots(base)])) {
+      if (prefix.toLowerCase() === defaultPrefix(base).toLowerCase()) continue;
+      try {
+        const root = join(prefix, "node_modules", pkg);
+        const manifest = JSON.parse(readText(join(root, "package.json")));
+        if (manifest?.name !== pkg || !parseVersion(manifest.version)) continue;
+        let entry;
+        if (id === "opencode") {
+          entry = resolveOpencodeExecutable(base, { ...resolverIo, npmPrefix: prefix });
+        } else {
+          const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.[id];
+          if (!bin) continue;
+          entry = resolve(root, bin);
+          if (!entry.toLowerCase().startsWith(root.toLowerCase() + "\\")) continue;
+          const shim = join(prefix, id + ".cmd");
+          if (id !== "claude" && npmTarget(shim, id)?.toLowerCase() !== entry.toLowerCase()) continue;
+        }
+        if (!isFile(entry)) continue;
+        const item = await inspect(id, "cli", () => entry);
+        if (item.version === manifest.version && !item.issue) return { ...item, updateOnly: true };
+      } catch { /* Incomplete candidates cannot establish package ownership. */ }
+    }
+    return current;
+  }
+
   function management(id, item, tools) {
     if (item.kind !== "cli") return null;
     if (["grok", "qoder"].includes(id)) return "native";
@@ -528,7 +561,6 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
           key.startsWith("@opencode/cli-windows-") && inside(join(prefix, "node_modules", key), item.path));
         if (pkg?.name !== name || pkg.version !== item.version || (!inside(root, item.path) && !variant)) return "external";
       } else if (!inside(root, item.path)) return "external";
-      if (resolve(npmRoot(base, id, resolverIo)).toLowerCase() !== resolve(prefix).toLowerCase()) return "external";
       if (io.lstatSync(root).isSymbolicLink()) return "external";
       return "npm";
     } catch { return "external"; }
@@ -537,41 +569,36 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
   let cache = null;
   let pending = null;
   let generation = 0;
-  async function collect(at, epoch) {
+  async function collect(at, epoch, target) {
     let detectedNode = null;
-    const toolsPromise = resolveTools({ base, io, onNode: node => { detectedNode ??= node; } }).catch(() => null);
-    const clients = await Promise.all(CLIENTS.map(async ([id, name, resolver]) => {
-      const desktopInstallations = {
-        codex: inspectCodexDesktop,
-        dsh: inspectDshDesktop,
-        claude: inspectClaudeDesktop,
-        kimi: () => inspect("kimi-desktop", "desktop", resolveKimiDesktopExecutable),
+    const needsTools = !target || (target.form === "cli" && target.clientId !== "qoder");
+    const toolsPromise = needsTools ? resolveTools({ base, io, onNode: node => { detectedNode ??= node; } }).catch(() => null) : null;
+    const selected = CLIENTS.filter(([id]) => !target || target.clientId === id);
+    const clients = await Promise.all(selected.map(async ([id, name, resolver]) => {
+      const checks = [];
+      const add = (form, check, edition) => {
+        if (target && (target.form !== form || (target.edition && target.edition !== edition))) return;
+        checks.push(check());
       };
-      const installations = await Promise.all(id === "workbuddy"
-        ? [inspectWorkbuddyCli(), inspectWorkbuddyDesktop()]
-        : id === "qoder"
-        // qoder 双区域版共四条安装记录，键 = (kind, edition)：intl 两条守住
-        // index 0/1 的既有语义（0 是原生 CLI、1 是桌面端，「动作位认哪一条」
-        // 不变），CN 两条只追加在后。未安装的区域版照常产出 not_found 记录，
-        // 关于页据此声明全支持面。CN CLI 记录与拉起链同一解析器（官方序本体
-        // 解析：QODER_CN_EXECUTABLE 覆盖→QODERCN_CLI_BIN→PATH 上的 qoderclicn
-        // →bin 兜底）——检测/拉起两口径一致，PATH/npm shim 形态如实报 found。
-        // CN 两条的官方版本源＝release-service 的 qoder-cli-cn（npm 镜像包）
-        // 与 qoder-desktop-cn（Qoder CN 桌面版 qoder-app 的 latest.yml），
-        // remoteId 各指各的渠道；CN 桌面记录用 id "qoder-cn" 只是 asar 包名
-        // 防线的钥匙（Qoder CN 桌面版无版本目录机制，desktopPayloads 落空即
-        // 回退安装根直读）。
-        ? [inspect("qoder-cli", "cli", resolveQoderCliExecutable, { edition: "intl" }),
-          inspect(id, "desktop", resolver, { edition: "intl" }),
-          inspect("qoder-cli-cn", "cli", resolveQoderCnCliLaunchExecutable, { edition: "cn" }),
-          inspect("qoder-cn", "desktop", resolveQoderCnDesktopExecutable, { edition: "cn", remoteId: "qoder-desktop-cn" })]
-        : id === "zcode"
-          // zcode 与 qoder 同型（同一端点 id 下挂 CLI 形态安装记录），但桌面是它
-          // 的主形态：desktop 守 index 0 是有意为之，CLI 记录只追加在后。
-          ? [inspect(id, "desktop", resolver), inspectZcodeCli()]
-          : [inspect(id, DESKTOP_CLIENTS.has(id) ? "desktop" : "cli", resolver),
-            ...(desktopInstallations[id] ? [desktopInstallations[id]()] : [])]);
-      return { id, name, entryForms: CLIENT_ENTRY_FORMS[id], installations };
+      if (id === "workbuddy") {
+        add("cli", inspectWorkbuddyCli);
+        add("desktop", inspectWorkbuddyDesktop);
+      } else if (id === "qoder") {
+        add("cli", () => inspect("qoder-cli", "cli", resolveQoderCliExecutable, { edition: "intl" }), "intl");
+        add("desktop", () => inspect(id, "desktop", resolver, { edition: "intl" }), "intl");
+        add("cli", () => inspect("qoder-cli-cn", "cli", resolveQoderCnCliLaunchExecutable, { edition: "cn" }), "cn");
+        add("desktop", () => inspect("qoder-cn", "desktop", resolveQoderCnDesktopExecutable, { edition: "cn", remoteId: "qoder-desktop-cn" }), "cn");
+      } else if (DESKTOP_CLIENTS.has(id)) {
+        add("desktop", () => inspect(id, "desktop", resolver));
+        if (id === "zcode") add("cli", inspectZcodeCli);
+      } else {
+        add("cli", () => inspectCli(id, resolver, toolsPromise));
+        if (id === "codex") add("desktop", inspectCodexDesktop);
+        if (id === "dsh") add("desktop", inspectDshDesktop);
+        if (id === "claude") add("desktop", inspectClaudeDesktop);
+        if (id === "kimi") add("desktop", () => inspect("kimi-desktop", "desktop", resolveKimiDesktopExecutable));
+      }
+      return { id, name, entryForms: CLIENT_ENTRY_FORMS[id], installations: await Promise.all(checks) };
     }));
     const tools = await toolsPromise;
     for (const { id, installations } of clients) {
@@ -582,12 +609,21 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
     }
     const state = { platform: process.platform, nodeVersion: process.version, tools, clients };
     if (!tools && detectedNode) state.detectedNode = detectedNode;
-    if (epoch === generation) cache = { at, state };
+    if (!target && epoch === generation) cache = { at, state };
     return state;
   }
 
-  async function getState({ force = false } = {}) {
+  async function getState({ force = false, target } = {}) {
     const at = now();
+    if (target) {
+      if (!force && cache && at - cache.at < ttl) return cache.state;
+      if (force) {
+        // A previously collected full snapshot can no longer vouch for this installation.
+        generation++;
+        cache = pending = null;
+      }
+      return collect(at, generation, target);
+    }
     if (!force && pending) return pending;
     if (!force && cache && at - cache.at < ttl) return cache.state;
     const epoch = ++generation;

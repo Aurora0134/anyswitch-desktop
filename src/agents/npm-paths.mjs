@@ -1,5 +1,5 @@
 import { delimiter, isAbsolute, join, normalize } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 export function envValue(base, name) {
   if (base[name] != null) return base[name];
@@ -26,8 +26,7 @@ export function defaultPrefix(base) {
   return join(base.APPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Roaming"), "npm");
 }
 
-// The launcher is synchronous. Respect explicit prefixes even if the GUI
-// inherited a stale PATH. The worker separately confirms npm prefix -g.
+// Discovery only. npm prefix -g determines which installation can be updated.
 function configuredPrefix(base) {
   const explicit = envValue(base, "npm_config_prefix");
   if (explicit) return explicit;
@@ -42,16 +41,4 @@ function configuredPrefix(base) {
 
 export function npmRoots(base) {
   return directories([configuredPrefix(base), ...pathDirs(base), defaultPrefix(base)]);
-}
-
-export function npmRoot(base, command, io = { existsSync }) {
-  for (const root of npmRoots(base)) {
-    try {
-      if (io.existsSync(join(root, `${command}.cmd`))
-        || (command === "claude" && io.existsSync(join(root, "node_modules/@anthropic-ai/claude-code/bin/claude.exe")))
-        || (command === "opencode" && io.existsSync(join(root, "node_modules/@opencode/cli/package.json")))
-        || (command === "dsh" && io.existsSync(join(root, "dsh")))) return root;
-    } catch (error) { if (io.strictErrors) throw error; }
-  }
-  return defaultPrefix(base);
 }

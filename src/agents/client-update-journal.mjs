@@ -238,13 +238,17 @@ export async function executeClientUpdate({
 }) {
   const run = readClientUpdateRun(journalDir, runId);
   if (!run || run.state !== "running") return null;
-  const snapshot = () => environment.getState({ force: true });
+  const snapshot = () => environment.getState({ force: true, target: {
+    clientId: run.clientId, form: run.form, edition: run.edition,
+  } });
   const checkReady = async ({ recovery = false } = {}) => {
     const state = await snapshot();
-    const matches = recovery
-      ? state.tools?.prefix === run.prefix && state.tools?.nodePath === run.nodePath && state.tools?.npmCli === run.npmCli
-      : sameTarget(state, run);
-    return !!matches && !await isRunning(run);
+    if (recovery) {
+      const row = rowsFor(state, run.clientId).find(item => item.kind === run.form && item.remoteId === run.remoteId);
+      if (row?.path !== run.commandPath || (row.version && ![run.beforeVersion, run.targetVersion].includes(row.version))) return false;
+      if (state.tools?.prefix !== run.prefix || state.tools?.nodePath !== run.nodePath || state.tools?.npmCli !== run.npmCli) return false;
+    } else if (!sameTarget(state, run)) return false;
+    return !await isRunning(run);
   };
   let result;
   try {

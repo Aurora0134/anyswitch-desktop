@@ -50,19 +50,6 @@ function nodeDirs(base, io, execPath) {
   ]);
 }
 
-// With a sparse GUI PATH, npm's Windows shims otherwise fall back to the
-// packaged service runtime. Only change the child session's environment.
-export function shimNodePath(base, io = fs) {
-  const service = base.ANYSWITCH_NODE_PATH;
-  if (!service || base.ANYSWITCH_DESKTOP_SANDBOX_ROOT) return null;
-  const dir = nodeDirs(base, io, service).find(root => {
-    const exe = join(root, "node.exe");
-    return exe.toLowerCase() !== service.toLowerCase() && io.existsSync(exe);
-  });
-  if (!dir) return null;
-  return [dir, envValue(base, "PATH")].filter(Boolean).join(delimiter);
-}
-
 // Only run node.exe with a recognized npm entry. No shell dispatch through
 // npm.cmd, no assumption that the bundled service runtime ships with npm.
 export async function resolveNodeTools({ base = process.env, io = fs, execPath = process.execPath,

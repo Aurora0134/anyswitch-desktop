@@ -1033,7 +1033,7 @@ async function api(method, path, body, signal) {
         const ids = new Set();
         for (const client of clients) {
           const installations = Array.isArray(client.installations) ? client.installations : [];
-          if (installations.some((item) => item && item.status !== "not_found")) ids.add(client.id);
+          if (installations.some((item) => item && !item.updateOnly && item.status !== "not_found")) ids.add(client.id);
         }
         applyInstalledAgentIds(ids);
         return ids;
@@ -4442,7 +4442,6 @@ async function api(method, path, body, signal) {
     let active = false, environmentGen = 0, updateGen = 0;
     let appInfo = null, local = null, localAt = 0, update = null, updateAt = 0;
     let environmentTask = null, updateTask = null, localFailed = false;
-    let refreshTimer = null;
     const products = {
       claude: ["anthropics/claude-code", "@anthropic-ai/claude-code"],
       codex: ["openai/codex", "@openai/codex"],
@@ -4540,7 +4539,7 @@ async function api(method, path, body, signal) {
       if (!["cli", "desktop"].includes(item.kind)) return null;
       if (localFailed || !updatableClients.has(id) || remote?.state !== "ok") return null;
       const target = { id, form: item.kind, edition: item.edition ?? null, action: "update",
-        expectedBefore: validLocal(item), expectedTarget: remote.version };
+        expectedBefore: validLocal(item), expectedTarget: remote.version, identity: item.identity };
       if (item.kind === "cli" && installableClients.has(id)) {
         if (item.management !== "npm" || remote.nodeCompatible === false) return null;
         if (item.status === "not_found" && remote.version) return { ...target, action: "install" };
@@ -4551,6 +4550,17 @@ async function api(method, path, body, signal) {
         if (!["codex","dsh"].includes(id)) return null;
       }
       return remote.version && remote.comparison === "update_available" ? target : null;
+    }
+    const usesNpm = (id, form) => form === "cli" && (installableClients.has(id) || id === "grok");
+    function blocked(target) {
+      if (lifecycleRuns.has(target.id)) return true;
+      // All npm actions in one environment use the same effective prefix.
+      return usesNpm(target.id, target.form) && [...lifecycleRuns.values()].some(run => usesNpm(run.clientId, run.form));
+    }
+    function targetQuery({ id, form, edition }) {
+      const query = new URLSearchParams({ id, form });
+      if (edition) query.set("edition", edition);
+      return query.toString();
     }
     function batchTargets() {
       return (local?.clients ?? []).flatMap(client => client.installations.map(item => installationAction(client, item)))
@@ -4620,23 +4630,21 @@ async function api(method, path, body, signal) {
     function drainLifecycleModalQueue(decision) {
       while (lifecycleModalQueue.length) lifecycleModalQueue.shift().resolve(decision);
     }
-    // 目标端点正在运行时更新，Windows 下在跑的 exe/cmd 被占用会让安装覆盖失败且打断会话；
-    // agents 查询失败时跳过这层确认，由更新命令自身的报错兜底。
-    async function runningClients(ids) {
-      try {
-        const data = await fetchOnce("/api/agents");
-        const live = new Set((data?.agents ?? []).filter((agent) => agent?.id && agent.status === "running").map((agent) => agent.id));
-        return ids.filter((id) => live.has(id));
-      } catch { return []; }
+    async function runningClients(targets) {
+      const running = [];
+      for (const target of targets) {
+        if (target.action !== "update") continue;
+        const result = await fetchOnce("/api/environment/usage?" + targetQuery(target));
+        if (result?.running) running.push(`${clientName(target.id)} ${componentLabel(target.form, target.edition)}`);
+      }
+      return running;
     }
     function pollLifecycle(run, runId) {
-      const gen = lifecycleGen;
       return new Promise((resolve, reject) => {
         const step = async () => {
           let status;
           try { status = await fetchOnce(`/api/environment/update/${encodeURIComponent(runId)}`); }
           catch { status = null; }
-          if (!active || gen !== lifecycleGen) { reject(Object.assign(new Error("lifecycle abandoned"), { abandoned: true })); return; }
           run.poll = null;
           if (status?.state === "running") { run.poll = schedule(step, 1500); return; }
           if (!status) reject(new Error("lifecycle status unavailable"));
@@ -4651,27 +4659,24 @@ async function api(method, path, body, signal) {
       const install = run.action === "install";
       const label = ok ? (install ? "已安装" : "已更新") : (install ? "安装未完成" : "更新未完成");
       const message = status?.message || label;
-      lastAttempts.set(key, { ok, label, message, after: ok && status?.afterVersion, batch: !!batch });
-      if (!batch) notify(`${clientName(run.clientId)} ${componentLabel(run.form, run.edition)} · ${message}`, ok ? "ok" : status?.outcome === "unchanged" ? "warn" : true);
+      const tone = ok ? "ok" : status?.outcome === "unchanged" ? "warn" : "danger";
+      if (active) lastAttempts.set(key, { ok, label, message, tone, after: ok && status?.afterVersion, target: run.target });
+      if (active && !batch) notify(`${clientName(run.clientId)} ${componentLabel(run.form, run.edition)} · ${message}`, tone === "danger" ? true : tone);
       return ok;
     }
     async function performLifecycleRun(target, batch = null, existing = null) {
       const { id, action, form, edition } = target;
-      const gen = lifecycleGen;
-      const run = { clientId: id, form, edition, action, runId: existing?.runId, poll: null };
+      const run = { clientId: id, form, edition, action, target, runId: existing?.runId, poll: null };
       lifecycleRuns.set(id, run);
       lastAttempts.delete(componentKey(id, form, edition));
-      renderLocal();
+      if (active) renderLocal();
       try {
         const started = existing || await request("POST", "/api/environment/update", target);
-        if (!active || gen !== lifecycleGen) return false;
         if (!started?.runId) throw new Error("missing run");
         run.runId = started.runId;
         const status = await pollLifecycle(run, started.runId);
-        if (gen !== lifecycleGen || !active) return false;
         return reportLifecycleOutcome(status, run, batch);
       } catch (error) {
-        if (!active || gen !== lifecycleGen) return false;
         const message = error?.code === "busy" ? "正在更新，请稍后再试"
           : error?.code === "state_changed" ? "安装状态已变化，请重新检测"
           : action === "install" ? "无法确认安装结果，请重新检测" : "无法确认更新结果，请重新检测";
@@ -4680,37 +4685,49 @@ async function api(method, path, body, signal) {
         if (lifecycleRuns.get(id) === run) lifecycleRuns.delete(id);
         if (run.poll !== null) cancelSchedule(run.poll);
         if (batch && lifecycleBatch === batch) batch.done++;
-        if (active && gen === lifecycleGen) renderLocal();
+        if (active) renderLocal();
       }
     }
 
     async function updateTargets(targets, many) {
-      if (!active || confirming || environmentTask || lifecycleBatch || lifecycleRuns.size || !targets.length) return;
+      if (!active || confirming || environmentTask || lifecycleBatch || !targets.length
+        || (many && lifecycleRuns.size) || targets.some(blocked)) return;
       const gen = lifecycleGen;
       confirming = true;
       renderLocal();
       try {
-        const ids = [...new Set(targets.map(item => item.id))];
         while (true) {
-          const running = await runningClients(ids);
+          const running = await runningClients(targets);
           if (gen !== lifecycleGen || !active) return;
           if (!running.length) break;
-          if (!await confirmClientUpdate(running.map(clientName)) || gen !== lifecycleGen || !active) return;
+          if (!await confirmClientUpdate(running) || gen !== lifecycleGen || !active) return;
         }
-        if (gen !== lifecycleGen || !active || lifecycleRuns.size) return;
-        const batch = many ? { total: targets.length, done: 0 } : null;
-        lifecycleBatch = batch;
-        let failed = 0;
+      } catch {
+        if (active && gen === lifecycleGen) notify("无法确认客户端运行状态，请重试", true);
+        return;
+      } finally {
+        if (gen === lifecycleGen) { confirming = false; renderLocal(); }
+      }
+      if (environmentTask || lifecycleBatch || (many && lifecycleRuns.size) || targets.some(blocked)) return;
+      // Once confirmed, dispatch is independent of which settings tab is visible.
+      const batch = many ? { total: targets.length, done: 0 } : null;
+      if (batch) lifecycleBatch = batch;
+      let failed = 0;
+      try {
         for (const target of targets) {
           if (!await performLifecycleRun(target, batch)) failed++;
-          if (!active || gen !== lifecycleGen) return;
         }
-        if (many) notify(`已更新 ${targets.length - failed} 项` + (failed ? `，${failed} 项未完成` : ""), !!failed);
-        lifecycleBatch = null;
-        await loadEnvironment(true);
+        if (active && many) notify(`已更新 ${targets.length - failed} 项` + (failed ? `，${failed} 项未完成` : ""), !!failed);
+        await refreshAfterUpdate(many ? null : targets[0]);
       } finally {
-        if (gen === lifecycleGen) { lifecycleBatch = null; confirming = false; renderLocal(); }
+        if (batch) lifecycleBatch = null;
+        if (active) renderLocal();
       }
+    }
+    async function refreshAfterUpdate(target) {
+      while (active && environmentTask) await environmentTask;
+      if (!active) { refreshOnReenter = true; return; }
+      await loadEnvironment(true, target);
     }
     function startUpdateAll() { return updateTargets(batchTargets(), true); }
 
@@ -5023,7 +5040,10 @@ async function api(method, path, body, signal) {
         no_releases: "暂无发布版本",
         error: "暂时无法检查，请检查网络或代理设置后重试", unknown_version: "当前版本无法比较",
       };
-      if (!keepOutcome) {
+      if (keepOutcome) {
+        status.textContent = selfUpdateLastOutcome.message || `已更新到 ${selfUpdateLastOutcome.targetVersion || ""}`;
+        status.dataset.tone = selfUpdateTone(selfUpdateLastOutcome);
+      } else {
         status.textContent = checking ? "正在检查更新…" : copy[state] || "尚未检查更新";
         status.dataset.tone = !checking && state === "error" ? "danger" : !checking && state === "current" ? "ok" : "";
       }
@@ -5074,15 +5094,22 @@ async function api(method, path, body, signal) {
       details.appendChild(element("summary", "", "路径与版本来源"));
       const list = element("dl", "");
       const forms = client.entryForms?.join("/");
-      if (forms) name.title = forms;
-      for (const item of client.installations) {
+      const grouped = client.id === "workbuddy" || client.id === "zcode";
+      const visible = grouped ? client.installations.slice(0, 1) : client.installations;
+      if (!grouped && client.entryForms?.includes("Web")) {
+        lines.appendChild(element("span", "about-kind", forms));
+      }
+      for (const item of visible) {
         const key = componentKey(client.id, item.kind, item.edition);
-        const label = componentLabel(item.kind, item.edition);
+        const label = grouped && forms ? forms : componentLabel(item.kind, item.edition);
         const remote = remoteCache.get(cacheKey(item))?.data;
         const line = element("div", "about-version-line");
         line.dataset.component = key;
         const attempt = lastAttempts.get(key);
-        const receipt = attempt && !attempt.confirmed ? attempt : null;
+        const target = !loading && installationAction(client, item);
+        const retry = attempt?.confirmed && target && attempt.target.identity === target.identity
+          && attempt.target.expectedTarget === target.expectedTarget && attempt.target.action === target.action;
+        const receipt = attempt && (!attempt.confirmed || retry) ? attempt : null;
         const version = receipt?.after || validLocal(item);
         const missing = item.status === "not_found";
         const issue = item.issue === "not_runnable" ? "已安装但无法运行" : item.issue === "version_conflict" ? "版本信息冲突"
@@ -5106,14 +5133,14 @@ async function api(method, path, body, signal) {
         if (item.management === "conflict") { conclusion = "无法确认安装状态"; tone = "warn"; }
         if (receipt) {
           conclusion = receipt.label;
-          tone = receipt.ok ? "ok" : "warn";
+          tone = receipt.tone;
         }
         if (missing && remote?.nodeCompatible === false && item.management === "npm") {
           current.title = "当前 Node.js 版本不支持此次安装";
         }
         if (conclusion) {
           const result = element("span", "about-result", conclusion);
-          if (attempt) result.title = attempt.message;
+          if (receipt) result.title = receipt.message;
           else if (remote?.nodeCompatible === false && item.management === "npm" && remote.comparison === "update_available") {
             result.title = "当前 Node.js 版本不支持此次更新";
           }
@@ -5122,32 +5149,50 @@ async function api(method, path, body, signal) {
         }
         const run = lifecycleRuns.get(client.id);
         const own = run && key === componentKey(run.clientId,run.form,run.edition);
-        const target = !loading && installationAction(client, item);
         if (own || target) {
           const caption = own ? run.action === "install" ? "安装中…" : "更新中…"
-            : target.action === "install" ? "安装" : !target.expectedTarget ? "检查并更新" : "更新";
+            : retry ? "重试" : target.action === "install" ? "安装" : !target.expectedTarget ? "检查并更新" : "更新";
           const button = element("button", "btn btn-mini about-client-action", caption);
           button.type = "button";
           button.setAttribute("aria-label", `${caption} ${client.name} ${label}`);
-          button.disabled = !!(own || lifecycleBatch || lifecycleRuns.size || confirming || environmentTask);
+          button.disabled = !!(own || lifecycleBatch || confirming || environmentTask || blocked(target));
           if (own) button.setAttribute("aria-busy","true");
           if (!button.disabled) button.onclick = () => updateTargets([target], false);
           line.appendChild(button);
         }
         lines.appendChild(line);
+      }
+      function appendDetail(list, item) {
+        const kind = item.kind === "desktop" ? "桌面" : "CLI";
         const put = (title, text) => list.append(element("dt", "", title), element("dd", "", text));
-        put(`${label} 路径`, item.path || issue);
-        if (item.versionSource) put("版本来源", sourceText(item.versionSource));
-        const href = safeLink(remote?.url, item.remoteId);
+        put(`${kind} 路径`, item.path || "未找到");
+        put(`${kind} 版本来源`, sourceText(item.versionSource));
+        const href = safeLink(remoteCache.get(cacheKey(item))?.data?.url, item.remoteId);
         if (href) {
           const target = element("dd", "");
           const link = element("a", "about-link", "查看官方版本");
           link.href = href; link.target = "_blank"; link.rel = "noopener noreferrer";
           target.appendChild(link);
-          list.append(element("dt", "", "官方来源"), target);
+          list.append(element("dt", "", `${kind} 官方来源`), target);
         }
       }
-      if (list.children.length) details.appendChild(list);
+      if (client.installations.some(item => item.edition)) {
+        const grid = element("div", "about-region-cols");
+        for (const edition of ["intl", "cn"]) {
+          const items = client.installations.filter(item => item.edition === edition);
+          if (!items.length) continue;
+          const col = element("div", "about-region-col");
+          col.appendChild(element("div", "about-kind about-region-name", edition === "cn" ? "CN" : "国际"));
+          const colList = element("dl", "");
+          for (const item of items) appendDetail(colList, item);
+          col.appendChild(colList);
+          grid.appendChild(col);
+        }
+        details.appendChild(grid);
+      } else {
+        for (const item of client.installations) appendDetail(list, item);
+        if (list.children.length) details.appendChild(list);
+      }
       main.append(name, lines);
       row.replaceChildren(main, details);
     }
@@ -5171,16 +5216,14 @@ async function api(method, path, body, signal) {
       }
       renderApp();
     }
-    function loadEnvironment(refresh = false) {
+    function loadEnvironment(refresh = false, target = null) {
       if (!active) return Promise.resolve(false);
       if (environmentTask) return environmentTask;
       const gen = ++environmentGen;
       const attemptsAtStart = new Map(lastAttempts);
       const current = () => active && gen === environmentGen;
-      if (refresh) remoteCache.clear();
-      else for (const [key, item] of remoteCache) {
-        if (item.data.state !== "ok" || now() - item.at >= 600_000) remoteCache.delete(key);
-      }
+      const selected = (client, item) => !target || (client.id === target.id && item.kind === target.form
+        && (item.edition ?? null) === (target.edition ?? null));
       get("aboutEnvironmentStatus").textContent = local ? "正在重新检测…" : "正在检测…";
       get("aboutEnvironmentStatus").dataset.tone = "";
       get("aboutEnvironmentStatus").title = "";
@@ -5189,15 +5232,31 @@ async function api(method, path, body, signal) {
         let refreshed = false;
         try {
           if (refresh || !local || localFailed || now() - localAt >= 60_000) {
-            const data = await fetchOnce(`/api/environment${refresh ? "?refresh=1" : ""}`);
+            const query = target ? "?refresh=1&" + targetQuery(target) : refresh ? "?refresh=1" : "";
+            const data = await fetchOnce("/api/environment" + query);
             if (!current()) return false;
-            local = data; localAt = now(); localFailed = false;
+            if (target) {
+              const client = local.clients.find(c => c.id === target.id);
+              const row = data.clients.find(c => c.id === target.id)?.installations.find(i => selected(client, i));
+              if (!row) throw new Error("Missing installation");
+              client.installations = client.installations.map(i => selected(client, i) ? row : i);
+            } else {
+              local = data;
+              localAt = now();
+              localFailed = false;
+            }
             if (refresh) refreshed = true;
           }
           if (!current()) return false;
-          renderLocal(true);
+          const jobs = local.clients.flatMap(client => client.installations
+            .filter(item => item.remoteId && selected(client, item)).map(installation => ({ client, installation })));
+          for (const { installation } of jobs) {
+            const key = cacheKey(installation);
+            const cached = remoteCache.get(key);
+            if (refresh || cached?.data.state !== "ok" || now() - cached.at >= 600_000) remoteCache.delete(key);
+          }
+          renderLocal(!target);
           get("aboutEnvironmentStatus").textContent = "正在查询官方版本…";
-          const jobs = local.clients.flatMap((client) => client.installations.filter((installation) => installation.remoteId).map((installation) => ({ client, installation })));
           let cursor = 0;
           async function worker() {
             while (current() && cursor < jobs.length) {
@@ -5223,12 +5282,13 @@ async function api(method, path, body, signal) {
           }
           await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, () => worker()));
           if (!current()) return false;
-          // A fresh reading replaces the receipt. A failed batch item keeps its reason on hover.
           if (refreshed) {
-            for (const [key, attempt] of attemptsAtStart) {
-              if (lastAttempts.get(key) !== attempt) continue;
-              if (attempt.batch && !attempt.ok && !attempt.confirmed) attempt.confirmed = true;
-              else lastAttempts.delete(key);
+            for (const { client, installation } of jobs) {
+              const key = componentKey(client.id, installation.kind, installation.edition);
+              const attempt = attemptsAtStart.get(key);
+              if (!attempt || lastAttempts.get(key) !== attempt) continue;
+              if (attempt.ok) lastAttempts.delete(key);
+              else attempt.confirmed = true;
             }
           }
           renderLocal();
@@ -5254,7 +5314,7 @@ async function api(method, path, body, signal) {
         }
       })();
       environmentTask = task;
-      if (refresh) renderLocal(true);
+      if (refresh) renderLocal(!target);
       syncEnvironmentRefreshButton();
       return task;
     }
@@ -5284,21 +5344,9 @@ async function api(method, path, body, signal) {
       if (!active || gen !== lifecycleGen) return;
       for (const run of data?.runs ?? []) {
         if (run?.state !== "running" || !run.clientId || lifecycleRuns.has(run.clientId)) continue;
-        void performLifecycleRun({ id: run.clientId, action: run.action, form: run.form ?? "cli", edition: run.edition }, null, run)
-          .then(async () => {
-            if (environmentTask) await environmentTask;
-            if (active && gen === lifecycleGen && !lifecycleRuns.size) await loadEnvironment(true);
-          });
+        const target = { id: run.clientId, action: run.action, form: run.form ?? "cli", edition: run.edition };
+        void performLifecycleRun(target, null, run).then(() => refreshAfterUpdate(target));
       }
-    }
-    function scheduleRefresh() {
-      refreshTimer = setTimeout(() => {
-        if (!active) return;
-        if (!confirming && !lifecycleRuns.size && !environmentTask) void loadEnvironment();
-        if (!selfUpdateRun && !updateTask && now() - updateAt >= 600_000) void checkUpdates(false);
-        scheduleRefresh();
-      }, 60_000);
-      refreshTimer.unref?.();
     }
     function invalidateChannel() {
       updateGen++;
@@ -5313,7 +5361,6 @@ async function api(method, path, body, signal) {
     function enter() {
       if (active) return environmentTask || Promise.resolve();
       active = true;
-      scheduleRefresh();
       if (appInfo) renderApp();
       renderUpdate();
       renderLocal();
@@ -5336,15 +5383,9 @@ async function api(method, path, body, signal) {
       refreshOnReenter = lifecycleRuns.size > 0 || Boolean(lifecycleBatch) || confirming || lastAttempts.size > 0;
       active = false;
       environmentGen++; updateGen++; lifecycleGen++; selfUpdateGen++;
-      clearTimeout(refreshTimer);
       pending.clear();
       environmentTask = null; updateTask = null;
-      // 更新任务交给服务端跑完：离开即放弃轮询与本地标记，结果由下次进页的重新检测呈现
-      for (const run of lifecycleRuns.values()) {
-        if (run.poll !== null) { cancelSchedule(run.poll); run.poll = null; }
-      }
-      lifecycleRuns.clear();
-      lifecycleBatch = null;
+      // Keep monitoring confirmed jobs, including the rest of a serial batch.
       // 结果态是本次进页的一次性回执：离开即复位；没被确认的更新由回页强制重检兜底。
       lastAttempts.clear();
       confirming = false;

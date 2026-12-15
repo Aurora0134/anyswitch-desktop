@@ -552,9 +552,12 @@ function createDesktopUpdater({
         // staged record, its digest and an independent release lookup.
         const saved = await readJson((await getPaths()).staged).catch(() => null);
         const run = saved?.run;
-        if (run?.channel === channel && RUN_ID.test(run.runId)
-          && compareVersions(record.version, run.targetVersion) > 0) {
-          return reply(200, { ...status, supersedesRunId: run.runId });
+        if (run?.channel === channel && RUN_ID.test(run.runId)) {
+          try {
+            if (compareVersions(record.version, run.targetVersion) > 0) {
+              return reply(200, { ...status, supersedesRunId: run.runId });
+            }
+          } catch { /* An invalid staged version cannot supersede a successful check. */ }
         }
       }
       return reply(200, status);

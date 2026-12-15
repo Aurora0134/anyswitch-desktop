@@ -51,7 +51,7 @@ import {
   reapDeadClientUpdateRuns,
   runningClientUpdate,
   spawnClientUpdateWorker,
-  registerClientUpdate, selectClientTarget,
+  registerClientUpdate, selectClientTarget, clientIsRunning,
 } from "../agents/client-update-journal.mjs";
 import { loadMessages as sessionLoadMessages, deleteSessions as sessionDeleteSessions, buildTurns as sessionBuildTurns, defaultScanner as sessionScanner, readOpencodeBusy, uniqueSessionRows } from "../agents/session-scan.mjs";
 import { createSessionScanOffload } from "../agents/session-scan-worker.mjs";
@@ -345,7 +345,7 @@ export function deriveVisibleEndpointIds(clients) {
   const visible = new Set();
   for (const client of clients) {
     const installations = Array.isArray(client.installations) ? client.installations : [];
-    if (installations.some((item) => item && item.status !== "not_found")) visible.add(client.id);
+    if (installations.some((item) => item && !item.updateOnly && item.status !== "not_found")) visible.add(client.id);
   }
   return visible;
 }
@@ -1329,6 +1329,7 @@ export function createPanelRouter({
   // 客户端更新的脱离进程。注入给测试；`null` 用真实的脱离拉起。
   // 安装不在面板进程里跑：面板退出会把还没脱离的子进程一起带走，全局目录留半截。
   spawnClientUpdateWorkerFn = null,
+  clientIsRunningFn = clientIsRunning,
   clientUpdateJournalDir: clientUpdateDir = null,
   // Claude session-end 记账（journalSessionEnd）的时间源：firstSeen 与 endTs
   // 都取这里。默认真实时钟，行为不变；单测注入可控时钟，startTs/durationMs
@@ -2785,6 +2786,22 @@ export function createPanelRouter({
     reapDeadClientUpdateRuns(updateJournalDir, alive);
   }
 
+  // The UI returns this value for comparison only. Worker paths are always
+  // resolved again on the server immediately before registration.
+  function withInstallationIdentity(state) {
+    const clients = state.clients.map(client => ({
+      ...client,
+      installations: client.installations.map(item => {
+        const target = selectClientTarget(state, {
+          clientId: client.id, form: item.kind, edition: item.edition,
+          action: item.status === "not_found" ? "install" : "update",
+        });
+        return target ? { ...item, identity: JSON.stringify(target) } : item;
+      }),
+    }));
+    return { ...state, clients };
+  }
+
   async function handleClientUpdate(req, res) {
     let body;
     try {
@@ -2814,9 +2831,10 @@ export function createPanelRouter({
     const form = body.form ?? "cli";
     const stale = message => sendJson(res, 409, { ok: false, error: "state_changed", message });
     try {
-      const state = await (await getEnvironmentService()).getState({ force: true });
-      const target = selectClientTarget(state, { clientId: id, form, edition: body.edition, action });
-      if (!target) return stale("无法确认安装状态，请重新检测");
+      const selection = { clientId: id, form, edition: body.edition, action };
+      const state = await (await getEnvironmentService()).getState({ force: true, target: selection });
+      const target = selectClientTarget(state, selection);
+      if (!target || body.identity !== JSON.stringify(target)) return stale("安装状态已变化，请重新检测");
       if (body.expectedBefore !== undefined && body.expectedBefore !== target.beforeVersion) return stale("本地版本已变化，请重新检测");
       const latest = await (await getReleaseService()).getClientLatest(target.remoteId, { force: true });
       const { compareVersions, parseVersion } = await import("../ops/version-check.mjs");
@@ -3657,10 +3675,19 @@ export function createPanelRouter({
     if (path.startsWith("/panel/api/environment/update/") && method === "GET") {
       return handleClientUpdateStatus(res, path.slice("/panel/api/environment/update/".length));
     }
-    if (path === "/panel/api/environment" && method === "GET") {
+    if (method === "GET" && (path === "/panel/api/environment" || path === "/panel/api/environment/usage")) {
       try {
         const service = await getEnvironmentService();
-        return sendJson(res, 200, await service.getState({ force: url.searchParams.get("refresh") === "1" }));
+        const clientId = url.searchParams.get("id");
+        const target = clientId ? { clientId, form: url.searchParams.get("form"), edition: url.searchParams.get("edition") } : null;
+        if (path.endsWith("/usage")) {
+          if (!target) return sendJson(res, 400, { error: "bad_request" });
+          const state = await service.getState({ target });
+          const selected = selectClientTarget(state, { ...target, action: "update" });
+          return sendJson(res, 200, { running: selected ? await clientIsRunningFn(selected) : false });
+        }
+        const state = await service.getState({ force: url.searchParams.get("refresh") === "1", ...(target && { target }) });
+        return sendJson(res, 200, withInstallationIdentity(state));
       } catch {
         return sendJson(res, 500, { error: "environment_unavailable", message: "暂时无法检测本地环境" });
       }

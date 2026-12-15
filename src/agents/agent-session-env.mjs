@@ -25,7 +25,6 @@
 //     launcher pid.
 
 import { existsSync, readFileSync } from "node:fs";
-import { shimNodePath } from "./npm-runtime.mjs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -455,11 +454,6 @@ export function buildAgentSessionLaunch({ agentId, cwd, port = AGENT_RELAY_PORT,
     ...claudeBypassArg(agentId, claudeBypassPermissions),
   ];
   const mergedResumeArgs = dropDuplicateFlagPairs(fixedArgs, resumeArgs);
-  const env = buildAgentSessionEnv({ agentId, port, token, base, instanceId: instance });
-  if (["pi", "kimi", "codex", "dsh"].includes(agentId) && /\.cmd$/i.test(executable)) {
-    const path = shimNodePath(base);
-    if (path) env.PATH = path;
-  }
   return {
     label: target.name,
     shell: "cmd",
@@ -482,7 +476,7 @@ export function buildAgentSessionLaunch({ agentId, cwd, port = AGENT_RELAY_PORT,
       file: base.ComSpec || "cmd.exe",
       args: [...UTF8_CODEPAGE_PREFIX, executable, ...fixedArgs, ...mergedResumeArgs],
     },
-    env,
+    env: buildAgentSessionEnv({ agentId, port, token, base, instanceId: instance }),
     agentId,
     agentName: target.name,
   };

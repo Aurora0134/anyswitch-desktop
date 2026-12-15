@@ -1,6 +1,5 @@
-import { join, isAbsolute, basename } from "node:path";
+import { join, isAbsolute, basename, delimiter } from "node:path";
 import { existsSync, readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
-import { npmRoot as findNpmRoot, pathDirs } from "./npm-paths.mjs";
 
 function absoluteOverride(base, key) {
   const override = base[key];
@@ -15,8 +14,12 @@ function absoluteOverride(base, key) {
   return override;
 }
 
-export function defaultClaudeExecutable(base = process.env, io) {
-  return join(findNpmRoot(base, "claude", io), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe").replace(/\\/g, "/");
+function roamingNpm(base) {
+  return join(base.APPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Roaming"), "npm");
+}
+
+export function defaultClaudeExecutable(base = process.env) {
+  return join(roamingNpm(base), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe").replace(/\\/g, "/");
 }
 
 // 桌面托管引擎扫描：<根>\claude-code\ 的子目录以 semver 命名的才是引擎版本目录，
@@ -83,7 +86,7 @@ export function resolveClaudeExecutable(
 ) {
   const override = base.CLAUDE_EXECUTABLE;
   if (override === undefined || override === null || override === "") {
-    const npmPath = defaultClaudeExecutable(base, io);
+    const npmPath = defaultClaudeExecutable(base);
     if (io.existsSync(npmPath) && isPortableExecutable(npmPath, io)) return npmPath;
     const engine = newestClaudeEngineExecutable(base, io);
     return engine === null ? npmPath : engine.replace(/\\/g, "/");
@@ -115,7 +118,7 @@ export function resolveCodexExecutable(base = process.env, io = { readdirSync, e
   const override = absoluteOverride(base, "CODEX_EXECUTABLE");
   if (override !== null) return override;
   // Prefer the shim; see the note above for why this is the shared artifact.
-  const shim = join(findNpmRoot(base, "codex", io), "codex.cmd");
+  const shim = join(roamingNpm(base), "codex.cmd");
   if (io.existsSync(shim)) return shim;
   const binRoot = join(base.LOCALAPPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Local"), "OpenAI", "Codex", "bin");
   let candidates = [];
@@ -222,7 +225,7 @@ export function resolveOpencodeExecutable(
   if (override) return absoluteOverride(base, "OPENCODE_EXECUTABLE");
   // 执行体取平台可选依赖包里的真实二进制，不取 %APPDATA%\npm\opencode.cmd——Anyswitch
   // 的接管 shim 会把它绕回本启动器，形成递归。
-  const npmRoot = findNpmRoot(base, "opencode", io);
+  const npmRoot = io.npmPrefix ?? roamingNpm(base);
   const modulesRoot = join(npmRoot, "node_modules");
   const hostArch = io.arch === "arm64" ? "arm64" : "x64";
   for (const dir of opencodePackageDirs(npmRoot, modulesRoot, io)) {
@@ -247,8 +250,8 @@ export function resolveOpencodeExecutable(
   return join(packageDir(join(packageDir(modulesRoot, primary), "node_modules"), `${primary}-windows-x64`), "bin", "opencode.exe");
 }
 
-export function resolvePiExecutable(base = process.env, io = { existsSync }) {
-  return absoluteOverride(base, "PI_EXECUTABLE") ?? join(findNpmRoot(base, "pi", io), "pi.cmd");
+export function resolvePiExecutable(base = process.env) {
+  return absoluteOverride(base, "PI_EXECUTABLE") ?? join(roamingNpm(base), "pi.cmd");
 }
 
 // Kimi Code CLI 的官方原生安装落点：安装器与 CLI 自更新器写下的 SEA 可执行体。
@@ -265,7 +268,7 @@ export function resolveKimiNativeExecutable(base = process.env) {
 export function resolveKimiExecutable(base = process.env, io = { existsSync }) {
   const override = base.KIMI_EXECUTABLE;
   if (override) return override;
-  const shim = join(findNpmRoot(base, "kimi", io), "kimi.cmd");
+  const shim = join(roamingNpm(base), "kimi.cmd");
   if (io.existsSync(shim)) return shim;
   return resolveKimiNativeExecutable(base);
 }
@@ -273,12 +276,12 @@ export function resolveKimiExecutable(base = process.env, io = { existsSync }) {
 export function resolveDshExecutable(base = process.env, io = { existsSync }) {
   const override = absoluteOverride(base, "DSH_EXECUTABLE");
   if (override !== null) return override;
-  const cmdPath = join(findNpmRoot(base, "dsh", io), "dsh.cmd");
+  const cmdPath = join(roamingNpm(base), "dsh.cmd");
   // Deliberately skip dsh.ps1: realSpawnDsh only wraps .cmd in comspec /c,
   // and Windows cannot execute a .ps1 file directly — returning it would
   // guarantee an error event on spawn. Fall through to the extensionless
   // shim instead.
-  return io.existsSync(cmdPath) ? cmdPath : join(findNpmRoot(base, "dsh", io), "dsh");
+  return io.existsSync(cmdPath) ? cmdPath : join(roamingNpm(base), "dsh");
 }
 
 // 终端一键启动（agent-session-env 的 launchArgs）、dsh-cli 快捷命令（shim-manager
@@ -385,7 +388,10 @@ export function resolveQoderCnCliExecutable(base = process.env) {
 // PATH 上找 qoderclicn 的可执行形态（.exe/.cmd/.bat，逐目录查存在性、不
 // spawn——npm 全局装的 qoderclicn.cmd 就是这个形态）。找不到返回 null。
 function qodercnOnPath(base, io) {
-  for (const dir of pathDirs(base)) {
+  const value = typeof base.PATH === "string" ? base.PATH : "";
+  if (value === "") return null;
+  for (const dir of value.split(delimiter)) {
+    if (dir === "") continue;
     for (const ext of [".exe", ".cmd", ".bat"]) {
       const candidate = join(dir, `qoderclicn${ext}`);
       try {

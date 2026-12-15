@@ -24,6 +24,13 @@ function readPackage(root) {
   catch { return null; }
 }
 
+function pointsToEntry(file, entry) {
+  if (fs.lstatSync(file).isSymbolicLink()) return false;
+  const text = fs.readFileSync(file, "utf8");
+  const target = text.match(/(?:%dp0%|%~dp0|\$basedir)[\\/]+(node_modules[\\/][^"\r\n]+)"/i);
+  return !!target && resolve(dirname(file), target[1]).toLowerCase() === entry.toLowerCase();
+}
+
 // Never infer success from a manifest alone. A skipped install script can
 // leave a valid package.json and a text placeholder named *.exe.
 async function verify({ prefix, id, pkg, version, tools, spawn, env }) {
@@ -36,10 +43,9 @@ async function verify({ prefix, id, pkg, version, tools, spawn, env }) {
   if (!declared.toLowerCase().startsWith(root.toLowerCase() + "\\")) return false;
   const shim = join(prefix, id + ".cmd");
   try {
-    const wrapper = fs.readFileSync(shim, "utf8").replaceAll("/", "\\").toLowerCase();
-    if (!wrapper.includes(declared.slice(prefix.length).toLowerCase())) return false;
+    if (!pointsToEntry(shim, declared)) return false;
     const entry = id === "opencode"
-      ? resolveOpencodeExecutable({ npm_config_prefix: prefix, APPDATA: prefix }) : declared;
+      ? resolveOpencodeExecutable({}, { ...fs, npmPrefix: prefix }) : declared;
     const binary = /\.exe$/i.test(entry);
     if (binary ? !isPortableExecutable(entry, fs) : !fs.statSync(entry).isFile()) return false;
     const result = await run(spawn, binary ? entry : tools.nodePath,
@@ -74,29 +80,26 @@ export async function runNpmInstall({ id, pkg, installedVersion, targetVersion, 
     return failure("当前 Node.js 版本不支持此次" + (installedVersion ? "更新" : "安装"), "npm_node_version");
   }
 
-  const scoped = pkg.split("/")[0] + ":registry";
-  const config = await npm(["config", "get", "ignore-scripts", "bin-links", "allow-scripts", scoped, "--global"]);
+  const config = await npm(["config", "get", "ignore-scripts", "bin-links", "allow-scripts", "--global"]);
   const policy = readConfig(config.stdout);
   if (!config.ok || !["true","false"].includes(policy["ignore-scripts"]) || policy["bin-links"] !== "true") {
     return failure("无法使用当前 npm 配置安装", policy["bin-links"] === "false" ? "npm_bin_links" : "npm_config");
-  }
-  if (![undefined, "undefined", "", registry, registry + "/"].includes(policy[scoped])) {
-    return failure("无法验证安装来源", "npm_registry");
   }
   const denied = (policy["allow-scripts"] ?? "").split(",").some(raw => {
     const spec = raw.trim();
     return spec === "!*" || spec === "!" + pkg || spec.startsWith("!" + pkg + "@") || spec === "!" + pkg.split("/")[0] + "/*";
   });
   // Kimi's global postinstall can migrate or remove existing PATH entries
-  // outside --prefix. Its JS CLI needs no migration. Only grant script
-  // execution to known binary installers, including during recovery.
+  // outside --prefix. Other clients keep the user's registry and script policy.
   const binaryInstaller = ["claude", "opencode", "grok"].includes(id);
   const scriptsBlocked = policy["ignore-scripts"] === "true" || denied;
   if (binaryInstaller && metadata.scripts && scriptsBlocked) return failure("npm 已禁用此安装所需的脚本", "npm_scripts");
   const install = async (dest, release) => {
-    const args = ["install", "--global", `--prefix=${dest}`, `--registry=${registry}`, "--no-fund", "--no-audit"];
-    if (id === "kimi" || (!binaryInstaller && release.scripts)) args.push("--ignore-scripts");
-    else if (release.scripts && semver.gte(npmVersion, "11.10.0")) args.push(`--allow-scripts=${pkg}`);
+    const args = ["install", "--global", `--prefix=${dest}`, "--no-fund", "--no-audit"];
+    if (id === "grok") {
+      args.push(`--registry=${registry}`);
+      if (release.scripts && semver.gte(npmVersion, "11.10.0")) args.push(`--allow-scripts=${pkg}`);
+    } else if (id === "kimi" || (!binaryInstaller && release.scripts)) args.push("--ignore-scripts");
     args.push(`${pkg}@${release.version}`);
     const result = await npm(args);
     if (result.ok) return { ok: true };
@@ -137,13 +140,28 @@ export async function runNpmInstall({ id, pkg, installedVersion, targetVersion, 
   const failed = live.ok ? failure("安装验证失败", "npm_verify") : live;
   if (!installedVersion || !parseVersion(installedVersion)) return failed;
   if (await verifyAt(prefix, installedVersion)) return { ...failed, message: failed.message + "，原版本仍可运行" };
-  const current = readPackage(root);
-  if (current && (current.name !== pkg || ![installedVersion, targetVersion].includes(current.version))) return failed;
-  if (fs.existsSync(root) && fs.lstatSync(root).isSymbolicLink()) return failed;
+  const unsafe = { ...failed, message: failed.message + "，无法安全恢复，请手动检查" };
+  function ownsEntry() {
+    try {
+      const current = readPackage(root);
+      if (current?.name !== pkg || ![installedVersion, targetVersion].includes(current.version)) return false;
+      const bin = typeof current.bin === "string" ? current.bin : current.bin?.[id];
+      if (!bin || fs.lstatSync(root).isSymbolicLink()) return false;
+      const entry = resolve(root, bin);
+      if (!entry.toLowerCase().startsWith(root.toLowerCase() + "\\")) return false;
+      for (const ext of [".cmd", ".ps1", ""]) {
+        const file = join(prefix, id + ext);
+        if (ext !== ".cmd" && !fs.existsSync(file)) continue;
+        if (!pointsToEntry(file, entry)) return false;
+      }
+      return !fs.existsSync(join(prefix, id + ".exe"));
+    } catch { return false; }
+  }
+  if (!ownsEntry()) return unsafe;
   const previous = await releases.getClientMetadata(id, installedVersion);
   if (previous?.state !== "ok" || previous.name !== pkg || previous.version !== installedVersion
     || (previous.node && !semver.satisfies(nodeVersion, previous.node)) || (binaryInstaller && previous.scripts && scriptsBlocked)
-    || !await checkReady({ recovery: true })) return { ...failed, message: failed.message + "，无法安全恢复，请手动检查" };
+    || !await checkReady({ recovery: true }) || !ownsEntry()) return unsafe;
   const restored = (await install(prefix, previous)).ok && await verifyAt(prefix, installedVersion);
   return { ...failed, restored, message: failed.message + (restored ? `，已恢复至 ${installedVersion}` : "，恢复失败，请手动检查") };
 }
