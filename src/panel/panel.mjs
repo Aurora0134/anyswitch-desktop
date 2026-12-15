@@ -2808,7 +2808,7 @@ export function createPanelRouter({
       return sendJson(res, 409, {
         ok: false,
         error: "busy",
-        message: `已有客户端任务在进行中（${id}），请等待完成`,
+        message: "正在更新，请稍后再试",
       });
     }
     const form = body.form ?? "cli";
@@ -2816,7 +2816,7 @@ export function createPanelRouter({
     try {
       const state = await (await getEnvironmentService()).getState({ force: true });
       const target = selectClientTarget(state, { clientId: id, form, edition: body.edition, action });
-      if (!target) return stale("未找到可代管的对应安装，请重新检测并确认组件和版本");
+      if (!target) return stale("无法确认安装状态，请重新检测");
       if (body.expectedBefore !== undefined && body.expectedBefore !== target.beforeVersion) return stale("本地版本已变化，请重新检测");
       const latest = await (await getReleaseService()).getClientLatest(target.remoteId, { force: true });
       const { compareVersions, parseVersion } = await import("../ops/version-check.mjs");
@@ -2833,8 +2833,8 @@ export function createPanelRouter({
         state: "running", startedAt: new Date().toISOString(), finishedAt: null, result: null,
       };
       const status = registerClientUpdate(updateJournalDir, run, spawnUpdateWorker);
-      if (status === "busy") return sendJson(res, 409, { ok: false, error: "busy", message: "该客户端或 npm 目录正在更新，请稍候" });
-      if (status === "spawn_failed") return sendJson(res, 500, { ok: false, error: status, message: "更新失败，请重新检测确认结果" });
+      if (status === "busy") return sendJson(res, 409, { ok: false, error: "busy", message: "正在更新，请稍后再试" });
+      if (status === "spawn_failed") return sendJson(res, 500, { ok: false, error: status, message: "更新失败，请重新检测" });
       return sendJson(res, 202, clientUpdateStatus(run));
     } catch {
       return sendJson(res, 503, { ok: false, error: "unavailable", message: "无法核实安装状态，请稍后重试" });
@@ -2845,7 +2845,7 @@ export function createPanelRouter({
     refreshClientUpdates();
     const run = readClientUpdateRun(updateJournalDir, runId);
     if (!run) {
-      return sendJson(res, 404, { ok: false, error: "unknown_run", message: "没有找到这个更新任务，请重新检测确认结果" });
+      return sendJson(res, 404, { ok: false, error: "unknown_run", message: "未找到更新任务，请重新检测" });
     }
     return sendJson(res, 200, clientUpdateStatus(run));
   }
@@ -3621,7 +3621,7 @@ export function createPanelRouter({
     }
     if (path.startsWith("/panel/api/environment/latest/") && method === "GET") {
       const id = path.slice("/panel/api/environment/latest/".length);
-      if (!["claude", "codex", "codex-desktop", "opencode", "pi", "kimi", "dsh", "dsh-desktop", "dsh-tui", "zcode", "qoder", "qoder-desktop-cn", "qoder-cli", "qoder-cli-cn", "grok", "claude-desktop", "kimi-desktop", "mcode"].includes(id)) {
+      if (!["claude", "codex", "codex-desktop", "opencode", "pi", "kimi", "dsh", "dsh-desktop", "zcode", "qoder", "qoder-desktop-cn", "qoder-cli", "qoder-cli-cn", "grok", "claude-desktop", "kimi-desktop", "mcode"].includes(id)) {
         return sendJson(res, 404, { error: "unknown_client", message: "未找到这个客户端" });
       }
       try {
@@ -3636,27 +3636,14 @@ export function createPanelRouter({
         }
         const extra = {};
         if (result.state === "ok" && result.version && service.getClientMetadata
-          && ["claude", "codex", "kimi", "opencode", "pi", "dsh", "dsh-tui"].includes(id)) {
+          && ["claude", "codex", "kimi", "opencode", "pi", "dsh"].includes(id)) {
           const metadata = await service.getClientMetadata(id, result.version, { force: url.searchParams.get("refresh") === "1" })
             .catch(() => null);
           if (metadata?.state === "ok") {
-            extra.nodeRequirement = metadata.node;
             const node = url.searchParams.get("nodeVersion");
             if (node && metadata.node) {
               const { default: semver } = await import("semver");
               extra.nodeCompatible = semver.satisfies(node, metadata.node);
-            }
-            if (id === "dsh") {
-              const { dshPluginCompatibility } = await import("../launchers/dsh-tui-update.mjs");
-              const state = await (await getEnvironmentService()).getState().catch(() => null);
-              const plugin = state?.clients?.find(c => c.id === "dsh")?.installations.find(i => i.kind === "tui");
-              if (plugin?.management === "plugin") {
-                extra.pluginCompatible = dshPluginCompatibility(result.version, plugin.peerRanges);
-              }
-            }
-            if (id === "dsh-tui") {
-              const { dshPluginCompatibility } = await import("../launchers/dsh-tui-update.mjs");
-              extra.compatible = dshPluginCompatibility(url.searchParams.get("coreVersion"), metadata.peers);
             }
           }
         }

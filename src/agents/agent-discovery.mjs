@@ -294,15 +294,6 @@ export function dshTuiLaunchProfileBin(base = process.env) {
   );
 }
 
-// Only report the profile that Anyswitch actually opens. Other profiles may
-// have unrelated plugin versions and are outside this operation.
-export function resolveDshTuiExecutable(base = process.env, io = { existsSync }) {
-  const override = absoluteOverride(base, "DSH_TUI_EXECUTABLE");
-  if (override !== null) return override;
-  const entry = dshTuiLaunchProfileBin(base);
-  return io.existsSync(entry) ? entry : null;
-}
-
 export function resolveZcodeExecutable(base = process.env) {
   return absoluteOverride(base, "ZCODE_EXECUTABLE") ?? join(
     base.LOCALAPPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Local"), "Programs", "zcode", "ZCode.exe",

@@ -4450,7 +4450,6 @@ async function api(method, path, body, signal) {
       pi: ["earendil-works/pi", "@earendil-works/pi-coding-agent"],
       kimi: ["MoonshotAI/kimi-code", "@moonshot-ai/kimi-code"],
       dsh: ["deepseek-ai/deepseek-harness", "@deepseek-ai/dsh"],
-      "dsh-tui": ["", "@deepseek-harness-tui/dsh-tui"],
       // 原生二进制没有公开仓库发布页，官方来源只有 npm 包页（与服务端 release-service 同源）。
       grok: ["", "@xai-official/grok"],
       "qoder-cli": ["", "@qoder-ai/qodercli"],
@@ -4520,15 +4519,12 @@ async function api(method, path, body, signal) {
       const version = installation.version;
       return installation.status === "found" && typeof version === "string" && /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version) ? version : null;
     }
-    const coreVersion = () => local?.clients.find(c => c.id === "dsh")?.installations.find(i => i.kind === "cli")?.version;
     function cacheKey(item) {
-      const related = item.remoteId === "dsh" ? local?.clients.find(c => c.id === "dsh")?.installations.find(i => i.kind === "tui")?.version
-        : item.kind === "tui" ? coreVersion() : "";
-      return [item.remoteId, validLocal(item), related, local?.tools?.nodeVersion].join(":");
+      return [item.remoteId, validLocal(item), local?.tools?.nodeVersion].join(":");
     }
     function componentKey(id, form, edition) { return [id, form || "cli", edition || ""].join(":"); }
-    function componentLabel(id, form, edition) {
-      const kind = form === "tui" ? "社区插件" : form === "desktop" ? "Desktop" : id === "dsh" ? "CLI 内核" : "CLI";
+    function componentLabel(form, edition) {
+      const kind = form === "desktop" ? "Desktop" : "CLI";
       return edition ? `${edition === "cn" ? "CN" : "国际"} · ${kind}` : kind;
     }
     function clientName(id) { return local?.clients.find(client => client.id === id)?.name || id; }
@@ -4541,6 +4537,7 @@ async function api(method, path, body, signal) {
     function installationAction(client, item) {
       const id = client.id;
       const remote = remoteCache.get(cacheKey(item))?.data;
+      if (!["cli", "desktop"].includes(item.kind)) return null;
       if (localFailed || !updatableClients.has(id) || remote?.state !== "ok") return null;
       const target = { id, form: item.kind, edition: item.edition ?? null, action: "update",
         expectedBefore: validLocal(item), expectedTarget: remote.version };
@@ -4553,12 +4550,11 @@ async function api(method, path, body, signal) {
         if (id === "claude" && !remote.version) return target;
         if (!["codex","dsh"].includes(id)) return null;
       }
-      if (item.kind === "tui" && (item.management !== "plugin" || !coreVersion() || remote.nodeCompatible === false)) return null;
       return remote.version && remote.comparison === "update_available" ? target : null;
     }
     function batchTargets() {
       return (local?.clients ?? []).flatMap(client => client.installations.map(item => installationAction(client, item)))
-        .filter(target => target?.action === "update" && target.expectedTarget && target.form !== "tui");
+        .filter(target => target?.action === "update" && target.expectedTarget);
     }
     function syncEnvironmentRefreshButton() {
       const button = get("aboutEnvironmentRefresh");
@@ -4582,28 +4578,29 @@ async function api(method, path, body, signal) {
       button.title = updating && !confirming ? "有更新任务正在进行" : "";
       syncEnvironmentRefreshButton();
     }
-    function clientUpdateModalPayload(names, many) {
+    function clientUpdateModalPayload(names) {
       return {
-        title: many ? `${names.length} 个客户端正在运行` : `${names[0]} 正在运行`,
-        body: `${names.join("、")} 正在运行，请先退出再继续。更新前会再次检查占用情况。`,
+        title: names.length === 1 ? `${names[0]} 正在运行` : `${names.length} 个客户端正在运行`,
+        body: names.length === 1 ? "请退出后再更新" : `请退出${names.join("、")}后再更新`,
+        confirmLabel: "重新检查",
       };
     }
     function showLifecycleModal({ title, body, confirmLabel }) {
       get("clientUpdateModalTitle").textContent = title;
       get("clientUpdateModalBody").textContent = body;
       // 确认键跟随本次动作命名（下载/应用/更新），不沿用上一次弹层留下的字面。
-      get("clientUpdateModalConfirm").textContent = confirmLabel || "仍要更新";
+      get("clientUpdateModalConfirm").textContent = confirmLabel || "重新检查";
       get("clientUpdateModal").classList.toggle("show", true);
       return new Promise((resolve) => { lifecycleModalResolve = resolve; });
     }
-    function showClientUpdateModal(names, many) {
-      return showLifecycleModal(clientUpdateModalPayload(names, many));
+    function showClientUpdateModal(names) {
+      return showLifecycleModal(clientUpdateModalPayload(names));
     }
     // 弹层是单例：已经有一个确认在屏上时，后到的请求排队等它答完再弹，
     // 否则两个并发任务会互相覆盖对方的标题与按钮归属。
-    function confirmClientUpdate(names, many) {
-      if (lifecycleModalResolve) return new Promise((resolve) => { lifecycleModalQueue.push({ ...clientUpdateModalPayload(names, many), resolve }); });
-      return showClientUpdateModal(names, many);
+    function confirmClientUpdate(names) {
+      if (lifecycleModalResolve) return new Promise((resolve) => { lifecycleModalQueue.push({ ...clientUpdateModalPayload(names), resolve }); });
+      return showClientUpdateModal(names);
     }
     // 自更新与客户端更新共用同一只弹层；自更新是全局单飞，不会与单行更新并发争抢，
     // 排队只是防「弹层还开着时用户点了别的确认」的兜底。
@@ -4651,9 +4648,11 @@ async function api(method, path, body, signal) {
     function reportLifecycleOutcome(status, run, batch) {
       const key = componentKey(run.clientId, run.form, run.edition);
       const ok = ["updated", "installed"].includes(status?.outcome);
-      const message = status?.message || (ok ? "更新成功" : "未能确认更新，请重新检测");
-      lastAttempts.set(key, { ok, message, after: status?.afterVersion });
-      if (!batch) notify(`${clientName(run.clientId)} ${componentLabel(run.clientId,run.form,run.edition)} · ${message}`, ok ? "ok" : status?.outcome === "unchanged" ? "warn" : true);
+      const install = run.action === "install";
+      const label = ok ? (install ? "已安装" : "已更新") : (install ? "安装未完成" : "更新未完成");
+      const message = status?.message || label;
+      lastAttempts.set(key, { ok, label, message, after: ok && status?.afterVersion, batch: !!batch });
+      if (!batch) notify(`${clientName(run.clientId)} ${componentLabel(run.form, run.edition)} · ${message}`, ok ? "ok" : status?.outcome === "unchanged" ? "warn" : true);
       return ok;
     }
     async function performLifecycleRun(target, batch = null, existing = null) {
@@ -4673,9 +4672,9 @@ async function api(method, path, body, signal) {
         return reportLifecycleOutcome(status, run, batch);
       } catch (error) {
         if (!active || gen !== lifecycleGen) return false;
-        const message = error?.code === "busy" ? "已有更新任务在进行中，请等待完成后重试"
-          : error?.code === "state_changed" ? "安装状态或官方版本已变化，请重新检测"
-          : "未能确认更新，请重新检测";
+        const message = error?.code === "busy" ? "正在更新，请稍后再试"
+          : error?.code === "state_changed" ? "安装状态已变化，请重新检测"
+          : action === "install" ? "无法确认安装结果，请重新检测" : "无法确认更新结果，请重新检测";
         return reportLifecycleOutcome({ message }, run, batch);
       } finally {
         if (lifecycleRuns.get(id) === run) lifecycleRuns.delete(id);
@@ -4691,19 +4690,22 @@ async function api(method, path, body, signal) {
       confirming = true;
       renderLocal();
       try {
-        const running = await runningClients([...new Set(targets.map(item => item.id))]);
-        if (gen !== lifecycleGen || !active) return;
-        if (running.length && !(await confirmClientUpdate(running.map(clientName), many))) return;
+        const ids = [...new Set(targets.map(item => item.id))];
+        while (true) {
+          const running = await runningClients(ids);
+          if (gen !== lifecycleGen || !active) return;
+          if (!running.length) break;
+          if (!await confirmClientUpdate(running.map(clientName)) || gen !== lifecycleGen || !active) return;
+        }
         if (gen !== lifecycleGen || !active || lifecycleRuns.size) return;
         const batch = many ? { total: targets.length, done: 0 } : null;
         lifecycleBatch = batch;
-        const failed = [];
+        let failed = 0;
         for (const target of targets) {
-          if (!await performLifecycleRun(target, batch)) failed.push(`${clientName(target.id)} ${componentLabel(target.id,target.form,target.edition)}`);
+          if (!await performLifecycleRun(target, batch)) failed++;
           if (!active || gen !== lifecycleGen) return;
         }
-        if (many) notify(`批量更新完成，${targets.length - failed.length} 个组件成功`
-          + (failed.length ? `，${failed.length} 个未生效（${failed.join("、")}）` : ""), !!failed.length);
+        if (many) notify(`已更新 ${targets.length - failed} 项` + (failed ? `，${failed} 项未完成` : ""), !!failed);
         lifecycleBatch = null;
         await loadEnvironment(true);
       } finally {
@@ -4951,9 +4953,15 @@ async function api(method, path, body, signal) {
       if (!system) return;
       const tools = local?.tools;
       const platform = ({ win32: "Windows", darwin: "macOS", linux: "Linux" })[system.platform] || "当前系统";
-      const toolInfo = tools ? `更新使用 Node ${tools.nodeVersion} · npm ${tools.npmVersion}` : "未检测到可用的 Node.js 和 npm 组合";
-      get("aboutSystem").textContent = `${platform} · 服务 Node ${system.nodeVersion || "版本未知"}` + (local ? ` · ${toolInfo}` : "");
-      get("aboutSystem").title = tools ? [tools.nodePath, tools.npmCli, tools.prefix].join("\n") : "";
+      const node = tools || local?.detectedNode;
+      const summary = get("aboutSystem");
+      summary.textContent = local
+        ? `${platform} · Node.js ${node?.nodeVersion || "未找到"} · npm ${tools?.npmVersion || (node ? "未找到" : "未检测")}`
+        : platform;
+      summary.title = [
+        system.nodeVersion && `服务 Node.js ${system.nodeVersion}`,
+        node?.nodePath, tools?.npmCli, tools?.prefix && `npm 全局目录 ${tools.prefix}`,
+      ].filter(Boolean).join("\n");
     }
     // 不一致提示行的状态指纹：同一「本地身份＋远端身份」组合只提示一次，点过
     // 「不再显示」后同状态静默；本地或远端任一变化即新状态、重新出现。
@@ -5069,50 +5077,48 @@ async function api(method, path, body, signal) {
       if (forms) name.title = forms;
       for (const item of client.installations) {
         const key = componentKey(client.id, item.kind, item.edition);
-        const label = componentLabel(client.id, item.kind, item.edition);
+        const label = componentLabel(item.kind, item.edition);
         const remote = remoteCache.get(cacheKey(item))?.data;
         const line = element("div", "about-version-line");
         line.dataset.component = key;
-        const version = validLocal(item);
+        const attempt = lastAttempts.get(key);
+        const receipt = attempt && !attempt.confirmed ? attempt : null;
+        const version = receipt?.after || validLocal(item);
         const missing = item.status === "not_found";
         const issue = item.issue === "not_runnable" ? "已安装但无法运行" : item.issue === "version_conflict" ? "版本信息冲突"
           : item.status === "error" ? "检测失败" : missing ? "未找到" : "版本无法读取";
         const current = element("span", "about-version", `本地 ${version || issue}`);
         if (!version && !missing) current.dataset.tone = "danger";
         line.append(element("span", "about-kind", label), current);
-        const community = item.kind === "tui";
-        const reference = community ? "插件最新" : "官方最新";
         let conclusion = "", tone = "";
         if (!item.remoteId) line.appendChild(element("span", "about-meta", "随客户端更新"));
         else if (!remote || loading) conclusion = "查询中…";
-        else if (remote.state !== "ok") { conclusion = "官方版本查询失败"; tone = "warn"; }
-        else if (!remote.version) conclusion = "官方未提供可比较的版本号";
-        else {
-          line.appendChild(element("span", "about-version", `${reference} ${remote.version}`));
+        else if (remote.state !== "ok") { conclusion = "查询失败"; tone = "warn"; }
+        else if (!remote.version) {
+          if (version && item.remoteId !== "claude-desktop") conclusion = "暂无法比较";
+        } else {
+          line.appendChild(element("span", "about-version", `官方最新 ${remote.version}`));
           if (version && !item.issue) {
-            conclusion = ({ update_available: "有新版本", current: community ? "与最新版本一致" : "与官方最新版本一致", ahead: "本地版本较新" })[remote.comparison] || "无法比较";
+            conclusion = ({ update_available: "有新版本", current: "与官方最新版本一致", ahead: "本地版本较新" })[remote.comparison] || "无法比较版本";
             tone = remote.comparison === "current" ? "ok" : remote.comparison === "update_available" ? "warn" : "";
           }
         }
-        if (item.management === "external") conclusion += " · 由原安装渠道管理";
-        if (item.npmIssue === "not_runnable") { conclusion += " · 另有无法运行的 npm 入口"; tone = "warn"; }
-        if (remote?.pluginCompatible === false) { conclusion += " · 已装插件未声明支持此内核版本"; tone = "warn"; }
-        if (item.management === "unavailable") conclusion += " · 未找到可用的 npm";
-        if (item.management === "conflict") conclusion = "检测到残留文件或其他入口，请检查安装目录";
-        if (community && remote?.compatible === false) { conclusion += " · 新插件与当前内核的版本要求不兼容"; tone = "warn"; }
-        if (remote?.nodeCompatible === false && ["npm","plugin"].includes(item.management)) {
-          conclusion += ` · 需要 Node ${remote.nodeRequirement}`; tone = "warn";
+        if (item.management === "conflict") { conclusion = "无法确认安装状态"; tone = "warn"; }
+        if (receipt) {
+          conclusion = receipt.label;
+          tone = receipt.ok ? "ok" : "warn";
+        }
+        if (missing && remote?.nodeCompatible === false && item.management === "npm") {
+          current.title = "当前 Node.js 版本不支持此次安装";
         }
         if (conclusion) {
-          const result = element("span", "about-result", conclusion.replace(/^ · /, ""));
+          const result = element("span", "about-result", conclusion);
+          if (attempt) result.title = attempt.message;
+          else if (remote?.nodeCompatible === false && item.management === "npm" && remote.comparison === "update_available") {
+            result.title = "当前 Node.js 版本不支持此次更新";
+          }
           result.dataset.tone = tone;
           line.appendChild(result);
-        }
-        const attempt = lastAttempts.get(key);
-        if (attempt && (!attempt.ok || !attempt.after || attempt.after === version)) {
-          const text = element("span", "about-result", attempt.message);
-          text.dataset.tone = attempt.ok ? "ok" : "warn";
-          line.appendChild(text);
         }
         const run = lifecycleRuns.get(client.id);
         const own = run && key === componentKey(run.clientId,run.form,run.edition);
@@ -5132,16 +5138,13 @@ async function api(method, path, body, signal) {
         const put = (title, text) => list.append(element("dt", "", title), element("dd", "", text));
         put(`${label} 路径`, item.path || issue);
         if (item.versionSource) put("版本来源", sourceText(item.versionSource));
-        if (item.management === "npm" && local.tools) put("npm 全局目录", local.tools.prefix);
-        if (community) put("插件说明", "仅单独更新 dsh-tui 配置中的社区插件");
-        if (remote?.nodeRequirement) put("Node 要求", remote.nodeRequirement);
         const href = safeLink(remote?.url, item.remoteId);
         if (href) {
           const target = element("dd", "");
-          const link = element("a", "about-link", community ? "查看上游版本" : "查看官方版本");
+          const link = element("a", "about-link", "查看官方版本");
           link.href = href; link.target = "_blank"; link.rel = "noopener noreferrer";
           target.appendChild(link);
-          list.append(element("dt", "", community ? "上游来源" : "官方来源"), target);
+          list.append(element("dt", "", "官方来源"), target);
         }
       }
       if (list.children.length) details.appendChild(list);
@@ -5172,6 +5175,7 @@ async function api(method, path, body, signal) {
       if (!active) return Promise.resolve(false);
       if (environmentTask) return environmentTask;
       const gen = ++environmentGen;
+      const attemptsAtStart = new Map(lastAttempts);
       const current = () => active && gen === environmentGen;
       if (refresh) remoteCache.clear();
       else for (const [key, item] of remoteCache) {
@@ -5179,6 +5183,7 @@ async function api(method, path, body, signal) {
       }
       get("aboutEnvironmentStatus").textContent = local ? "正在重新检测…" : "正在检测…";
       get("aboutEnvironmentStatus").dataset.tone = "";
+      get("aboutEnvironmentStatus").title = "";
       const appTask = loadApp(gen);
       const task = (async () => {
         let refreshed = false;
@@ -5206,8 +5211,7 @@ async function api(method, path, body, signal) {
               if (refresh) query.set("refresh", "1");
               const version = validLocal(installation);
               if (version) query.set("localVersion", version);
-              if (installation.kind === "tui" && coreVersion()) query.set("coreVersion", coreVersion());
-              if (local.tools?.nodeVersion && ["npm","plugin"].includes(installation.management)) query.set("nodeVersion", local.tools.nodeVersion);
+              if (local.tools?.nodeVersion && installation.management === "npm") query.set("nodeVersion", local.tools.nodeVersion);
               const suffix = query.size ? `?${query}` : "";
               let data;
               try { data = await fetchOnce(`/api/environment/latest/${encodeURIComponent(installation.remoteId)}${suffix}`); }
@@ -5219,9 +5223,18 @@ async function api(method, path, body, signal) {
           }
           await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, () => worker()));
           if (!current()) return false;
+          // A fresh reading replaces the receipt. A failed batch item keeps its reason on hover.
+          if (refreshed) {
+            for (const [key, attempt] of attemptsAtStart) {
+              if (lastAttempts.get(key) !== attempt) continue;
+              if (attempt.batch && !attempt.ok && !attempt.confirmed) attempt.confirmed = true;
+              else lastAttempts.delete(key);
+            }
+          }
           renderLocal();
           const failed = jobs.some(({ installation }) => remoteCache.get(cacheKey(installation))?.data.state !== "ok");
-          get("aboutEnvironmentStatus").textContent = failed ? "部分官方版本查询失败，可重新检测" : `本地检测时间 ${timeText(localAt)}`;
+          get("aboutEnvironmentStatus").textContent = failed ? "部分官方版本查询失败，可重新检测" : "检测完成";
+          get("aboutEnvironmentStatus").title = `本地检测时间 ${timeText(localAt)}`;
           get("aboutEnvironmentStatus").dataset.tone = failed ? "warn" : "";
           return refreshed;
         } catch {
@@ -11799,13 +11812,7 @@ async function api(method, path, body, signal) {
           if (!client || !TERMINAL_ADD_MENU_AGENT_IDS.includes(client.id)) continue;
           const installations = Array.isArray(client.installations) ? client.installations : [];
           const installed = installations.find((item) => item && item.status === "found" && item.kind === "cli");
-          // dsh 的 cli 记录是本体 harness，一键启动真正要的是界面插件 dsh-tui
-          //（kind "tui"，服务端另有同判据的启动闸）：只装本体没装插件时入口
-          // 不再给出，免得点开只剩一个秒死的页签。其余端点维持原判据。
-          const tuiInstalled = client.id === "dsh"
-            ? installations.find((item) => item && item.status === "found" && item.kind === "tui")
-            : true;
-          if (installed && tuiInstalled) agents.push({ id: client.id, name: client.name || client.id });
+          if (installed) agents.push({ id: client.id, name: client.name || client.id });
         }
         terminalAddMenuAgents = agents;
         terminalAddMenuAgentsAt = Date.now();

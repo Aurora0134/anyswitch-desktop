@@ -52,7 +52,7 @@ export function reapDeadClientUpdateRuns(dir, alive, now = () => new Date().toIS
       ...run,
       state: "done",
       finishedAt: now(),
-      result: { outcome: "failed", message: "更新中断，请重新检测确认结果" },
+      result: { outcome: "failed", message: "更新中断，请重新检测" },
     });
   }
 }
@@ -71,7 +71,10 @@ export function clientUpdateStatus(run) {
     state: run.state,
     startedAt: run.startedAt,
   };
-  if (run.state === "done") Object.assign(payload, { finishedAt: run.finishedAt }, run.result);
+  if (run.state === "done") {
+    const { reason, ...result } = run.result ?? {};
+    Object.assign(payload, { finishedAt: run.finishedAt }, result);
+  }
   return payload;
 }
 
@@ -117,7 +120,7 @@ export function registerClientUpdate(dir, run, start) {
     try { workerPid = start({ runId: run.runId, journalDir: dir }); } catch {}
     if (!Number.isInteger(workerPid) || workerPid <= 0) {
       writeClientUpdateRun(dir, { ...run, workerPid: null, state: "done", finishedAt: new Date().toISOString(),
-        result: { outcome: "failed", message: "更新失败，请重新检测确认结果" } });
+        result: { outcome: "failed", message: "更新失败，请重新检测" } });
       return "spawn_failed";
     }
     writeClientUpdateRun(dir, { ...run, workerPid });
@@ -148,12 +151,10 @@ export function selectClientTarget(state, { clientId, form = "cli", edition = nu
     if (leg.kind !== "npm" || row.status !== "not_found" || row.path || row.version) return null;
   } else if (action !== "update" || !installed(row)) return null;
   if (leg.kind === "npm" && (row.management !== "npm" || !state.tools?.prefix)) return null;
-  const core = form === "tui" ? rows.find(item => item.kind === "cli") : null;
-  if (leg.kind === "plugin" && (row.management !== "plugin" || !installed(core))) return null;
-  const tools = leg.kind === "npm" || leg.kind === "plugin" || clientId === "grok" ? state.tools : null;
+  const tools = leg.kind === "npm" || clientId === "grok" ? state.tools : null;
   return {
     form, edition: row.edition ?? null, remoteId: row.remoteId, commandPath: row.path ?? null,
-    beforeVersion: row.version ?? null, corePath: core?.path ?? null, coreVersion: core?.version ?? null,
+    beforeVersion: row.version ?? null,
     prefix: tools?.prefix ?? null, nodePath: tools?.nodePath ?? null, npmCli: tools?.npmCli ?? null,
   };
 }
@@ -175,7 +176,7 @@ $busy = Get-CimInstance Win32_Process | Where-Object {
 if ($busy) { 'busy' } else { 'idle' }`;
 
 export function clientIsRunning(run) {
-  const paths = [run.commandPath, run.corePath].filter(Boolean).map(p => p.replaceAll("/", "\\"));
+  const paths = [run.commandPath].filter(Boolean).map(p => p.replaceAll("/", "\\"));
   if (!paths.length) return false;
   // Also catch child binaries in an npm package and the app's install tree.
   for (const path of [...paths]) {
@@ -191,13 +192,13 @@ export function clientIsRunning(run) {
 }
 
 function describeFailure(command) {
-  if (command.timedOut) return "操作超时，请重新检测确认结果";
-  if (command.appRunning) return "客户端正在运行或状态已变化，请退出后重新检测";
+  if (command.timedOut) return command.originalUnchanged ? "操作超时，原版本未更改" : "操作超时，请重新检测";
+  if (command.appRunning) return "请退出客户端后重试";
   if (command.storePageOpened) return "已转到 Microsoft 商店，请在那里完成更新";
-  if (command.wingetMissing) return "未找到 winget，请通过 Microsoft 商店更新";
+  if (command.wingetMissing) return "请通过 Microsoft 商店更新";
   if (command.message) return command.message;
   if (command.networkError) return "网络请求失败，请稍后重试";
-  return "更新命令未完成，请重新检测或使用官方渠道";
+  return "更新未完成，请重新检测";
 }
 
 function evaluate(run, command, row, tools) {
@@ -208,17 +209,22 @@ function evaluate(run, command, row, tools) {
   const result = { beforeVersion: before, afterVersion: after, latestVersion: target,
     comparison: order === null ? "unknown" : order < 0 ? "update_available" : order > 0 ? "ahead" : "current" };
   const finish = (outcome, message) => ({ ...result, outcome, message });
-  if (!command.ok) return finish("failed", describeFailure(command));
-  if (row?.issue === "not_runnable") return finish("installed_not_runnable", "入口无法运行，请检查运行环境");
+  if (!command.ok) {
+    // Only retain a bounded diagnostic code. Command output can contain local paths and credentials.
+    const reason = command.timedOut ? "timeout" : command.reason ?? (command.appRunning ? "busy" : command.networkError ? "network" : null);
+    if (reason && /^[a-z0-9_]{1,64}$/i.test(reason)) result.reason = reason;
+    return finish("failed", describeFailure(command));
+  }
+  if (row?.issue === "not_runnable") return finish("installed_not_runnable", "客户端无法启动");
   if (!installed(row)) return finish("failed", "无法确认安装后的版本，请重新检测");
   const kind = clientLifecycleLegs(run.clientId).find(leg => leg.form === run.form)?.kind;
   const wrongPackage = kind === "npm" && (row.management !== "npm" || run.prefix !== tools?.prefix);
-  const wrongEntry = ["native", "plugin", "official-feed"].includes(kind) && row.path !== run.commandPath;
-  if (wrongPackage || wrongEntry || (kind === "plugin" && row.management !== "plugin")) {
-    return finish("failed", "检测到另一处安装，无法确认原入口已更新");
+  const wrongEntry = ["native", "official-feed"].includes(kind) && row.path !== run.commandPath;
+  if (wrongPackage || wrongEntry) {
+    return finish("failed", "无法确认更新结果");
   }
   if (before && compareVersions(after, before) === 0) {
-    return finish("unchanged", command.noUpgrade && order !== -1 ? "官方渠道未提供更新" : "版本未变化，请检查官方渠道");
+    return finish("unchanged", command.noUpgrade && order !== -1 ? "暂无更新" : "版本未变化");
   }
   if ((before && compareVersions(after, before) !== 1) || order !== 0) {
     return finish("failed", `检测到 ${after}，与目标版本 ${target ?? "未知"} 不符`);
@@ -243,20 +249,20 @@ export async function executeClientUpdate({
   let result;
   try {
     const state = await snapshot();
-    if (!sameTarget(state, run)) result = { outcome: "failed", message: "安装位置、版本或运行环境已变化，请重新检测" };
+    if (!sameTarget(state, run)) result = { outcome: "failed", message: "安装状态已变化，请重新检测" };
     else if (await isRunning(run)) result = { outcome: "failed", message: "请退出正在使用的客户端后再试" };
     else {
       const command = await runLifecycle({
         id: run.clientId, action: run.action, form: run.form, edition: run.edition,
         commandPath: run.commandPath, targetVersion: run.targetVersion, installedVersion: run.beforeVersion,
-        tools: state.tools, core: { path: run.corePath, version: run.coreVersion }, releases, checkReady,
+        tools: state.tools, releases, checkReady,
       });
       const current = await snapshot();
       const row = rowsFor(current, run.clientId).find(item =>
         item.kind === run.form && (item.edition ?? null) === run.edition && item.remoteId === run.remoteId);
       result = evaluate(run, command, row, current.tools);
     }
-  } catch { result = { outcome: "failed", message: "无法完成安装或验证，请重新检测" }; }
+  } catch { result = { outcome: "failed", message: "无法确认安装结果，请重新检测" }; }
   if (!alive(process.pid)) return result;
   withFileLock(join(journalDir, "registration"), () => {
     const current = readClientUpdateRun(journalDir, runId);

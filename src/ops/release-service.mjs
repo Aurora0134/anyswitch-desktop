@@ -20,8 +20,6 @@ export const CLIENTS = {
   pi: npmSource("@earendil-works/pi-coding-agent", "earendil-works/pi"),
   kimi: npmSource("@moonshot-ai/kimi-code", "MoonshotAI/kimi-code"),
   dsh: npmSource("@deepseek-ai/dsh", "deepseek-ai/deepseek-harness"),
-  // 社区插件和内核各自发版，各查对应包。
-  "dsh-tui": npmSource("@deepseek-harness-tui/dsh-tui", null, "https://www.npmjs.com/package/@deepseek-harness-tui/dsh-tui"),
   // Grok Build 的执行体是原生二进制，但官方分发与它自身的 `grok update` 都以
   // `@xai-official/grok` 的 npm dist-tag 为准，官方链接因此指 npm 包页而非仓库发布页。
   grok: npmSource("@xai-official/grok", null, "https://www.npmjs.com/package/@xai-official/grok"),
@@ -397,10 +395,8 @@ export function createReleaseService({ currentVersion, fetchFn = fetch, proxyRes
         });
         const data = response.ok && parseJson(text);
         if (data?.name !== name || data.version !== version) return { state: "error" };
-        const peers = id === "dsh-tui"
-          ? (await import("../launchers/dsh-tui-update.mjs")).dshPeerRanges(data) : [];
         return {
-          state: "ok", name, version, peers,
+          state: "ok", name, version,
           node: typeof data.engines?.node === "string" ? data.engines.node : null,
           scripts: ["preinstall", "install", "postinstall"].some(key => !!data.scripts?.[key]),
         };

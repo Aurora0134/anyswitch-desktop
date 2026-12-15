@@ -7,7 +7,6 @@ import { pipeline } from "node:stream/promises";
 import { resolveHttpProxy, openViaProxy } from "../ops/net-proxy.mjs";
 import { runNpmInstall } from "./npm-install.mjs";
 import { clientCommand } from "./client-command.mjs";
-import { updateDshPlugin } from "../launchers/dsh-tui-update.mjs";
 import { tmpdir } from "node:os";
 import { compareVersions, parseVersion } from "../ops/version-check.mjs";
 
@@ -97,7 +96,6 @@ export function clientLifecycleLegs(id) {
   if (Object.hasOwn(WINGET_CLIENTS, id)) legs.push({ form: "desktop", kind: "winget" });
   if (Object.hasOwn(OFFICIAL_MSIX_CLIENTS, id)) legs.push({ form: "desktop", kind: "official-msix" });
   if (Object.hasOwn(OFFICIAL_FEED_CLIENTS, id)) legs.push({ form: "desktop", kind: "official-feed" });
-  if (id === "dsh") legs.push({ form: "tui", kind: "plugin" });
   return Object.freeze(legs);
 }
 
@@ -363,7 +361,7 @@ async function downloadInstaller(file, path, fetchFn, timeoutMs) {
     const verify = new Transform({
       transform(chunk, encoding, next) {
         size += chunk.length;
-        if (size > file.size) return next(new Error("size"));
+        if (size > file.size) return next(Object.assign(new Error("size"), { code: "SIZE_MISMATCH" }));
         hash.update(chunk);
         next(null, chunk);
       },
@@ -409,20 +407,25 @@ function desktopProcessRunning({ processName, spawn }) {
 async function runOfficialFeedUpdate(spec, options) {
   const { spawn, fetchFn, timeoutMs, commandPath, targetVersion, checkReady } = options;
   let dir;
+  let phase = "metadata";
   try {
     const feed = await readFeed(spec.feedUrl, fetchFn, timeoutMs);
-    if (!feed || feed.version !== targetVersion) return { ok: false, message: "发布清单无效或版本已改变，请重新检测" };
+    if (!feed || feed.version !== targetVersion) return { ok: false, reason: "feed_changed", message: "无法确认更新版本，请重新检测" };
     const busy = () => desktopProcessRunning({ processName: spec.processName, spawn });
     if (await busy()) return { ok: false, appRunning: true };
+    phase = "download";
     dir = fs.mkdtempSync(join(tmpdir(), "anyswitch-dsh-"));
     const installerPath = join(dir, "setup.exe");
     if (!await downloadInstaller(feed.file, installerPath, fetchFn, timeoutMs)) {
-      return { ok: false, message: "安装包大小或 SHA-512 校验失败" };
+      return { ok: false, reason: "installer_integrity", message: "安装包校验失败" };
     }
     if (await busy() || !await checkReady()) return { ok: false, appRunning: true };
+    phase = "install";
     return await runInstaller({ ...options, installerPath, spec: { installDir: dirname(commandPath) } });
   } catch (error) {
-    return { ok: false, networkError: true, timedOut: error?.name === "TimeoutError", message: "下载安装包或校验文件失败" };
+    if (error?.code === "SIZE_MISMATCH") return { ok: false, reason: "installer_size", message: "安装包校验失败" };
+    const message = { metadata: "无法获取安装信息", download: "安装包下载失败", install: "安装失败" }[phase];
+    return { ok: false, reason: "feed_" + phase, timedOut: error?.name === "TimeoutError", message };
   } finally {
     if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
@@ -460,11 +463,11 @@ async function runOfficialMsixUpdate(spec, { spawn, io, timeoutMs, maxOutputChar
   const meta = await ps(PS_MSIX_METADATA, { ...psEnv, ANYS_MSIX_METADATA_URL: spec.metadataUrl, ANYS_MSIX_DEVICE_ID: readMsixDeviceId(io) ?? "" });
   const metadata = meta.ok ? lastJsonLine(meta.stdout) : null;
   if (typeof metadata?.version !== "string" || typeof metadata?.url !== "string") {
-    return { ok: false, networkError: true, timedOut: meta.timedOut, output: meta.output };
+    return { ok: false, networkError: true, reason: "msix_metadata", message: "无法获取安装信息", timedOut: meta.timedOut, output: meta.output };
   }
   const targetVersion = normalizeMsixVersion(metadata.version);
   const order = compareVersions(installedVersion, targetVersion);
-  if (order === null || !/^https:\/\/[^/\s]+\/[^\s]+\.msix(?:[?#].*)?$/i.test(metadata.url)) return { ok: false, message: "MSIX 元数据无效" };
+  if (order === null || !/^https:\/\/[^/\s]+\/[^\s]+\.msix(?:[?#].*)?$/i.test(metadata.url)) return { ok: false, reason: "msix_metadata", message: "无法获取安装信息" };
   if (order >= 0) return { ok: true, noUpgrade: true, timedOut: false, output: "" };
   const running = await ps(PS_MSIX_RUNNING, psEnv);
   if (!running.ok || /^running$/m.test(running.stdout.trim())) return { ok: false, appRunning: true, timedOut: false, output: running.output };
@@ -472,13 +475,13 @@ async function runOfficialMsixUpdate(spec, { spawn, io, timeoutMs, maxOutputChar
   const packagePath = join(dir, "Claude.msix");
   try {
     const download = await ps(PS_MSIX_DOWNLOAD, { ...psEnv, ANYS_MSIX_URL: metadata.url, ANYS_MSIX_OUT: packagePath }, MSIX_DOWNLOAD_TIMEOUT_MS);
-    if (!download.ok) return { ok: false, networkError: true, timedOut: download.timedOut, output: download.output };
+    if (!download.ok) return { ok: false, networkError: true, reason: "msix_download", message: "安装包下载失败", timedOut: download.timedOut, output: download.output };
     const sig = await ps(PS_MSIX_SIGNATURE, { ...psEnv, ANYS_MSIX_OUT: packagePath });
     const signature = sig.ok ? lastJsonLine(sig.stdout) : null;
     if (signature?.status !== "Valid" || signature?.name !== spec.packageName || signature.samePublisher !== true
       || normalizeMsixVersion(signature.version) !== targetVersion
       || !String(signature.signer ?? "").split(/,\s*(?=[A-Z]+=)/).includes(`CN="${spec.publisherPattern}"`)) {
-      return { ok: false, timedOut: sig.timedOut, output: sig.output };
+      return { ok: false, reason: "msix_signature", message: "安装包校验失败", timedOut: sig.timedOut, output: sig.output };
     }
     const again = await ps(PS_MSIX_RUNNING, psEnv);
     if (!again.ok || again.stdout.trim() || !await checkReady()) return { ok: false, appRunning: true };
@@ -512,7 +515,6 @@ export async function runClientLifecycle(options = {}) {
     case "official-msix": return runOfficialMsixUpdate(OFFICIAL_MSIX_CLIENTS[id], shared);
     case "official-feed": return runOfficialFeedUpdate(OFFICIAL_FEED_CLIENTS[id], shared);
     case "native": return runNativeSelfUpdate(shared);
-    case "plugin": return updateDshPlugin(shared);
     case "npm": return runNpmInstall({ ...shared, pkg: CLIENT_PACKAGES[id] });
   }
 }

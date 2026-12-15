@@ -5,7 +5,7 @@ import {
   resolveClaudeExecutable, resolveOpencodeExecutable, resolveCodexExecutable, isPortableExecutable,
   resolvePiExecutable, resolveKimiExecutable, resolveDshExecutable,
   resolveZcodeExecutable, resolveGrokExecutable, resolveQoderCliExecutable,
-  resolveZcodeCliExecutable, resolveDshTuiExecutable, resolveWorkbuddyExecutable,
+  resolveZcodeCliExecutable, resolveWorkbuddyExecutable,
   resolveQoderDesktopExecutable, resolveQoderCnCliLaunchExecutable, resolveQoderCnDesktopExecutable,
   resolveDshDesktopExecutable,
   resolveKimiDesktopExecutable, resolveWorkbuddyDesktopExecutable,
@@ -122,10 +122,6 @@ export const CLIENT_ENTRY_FORMS = Object.freeze({
   codex: Object.freeze(["CLI", "Desktop"]),
   qoder: Object.freeze(["CLI", "Desktop"]),
   claude: Object.freeze(["CLI", "Desktop"]),
-  // 官方桌面端上线后 DSH 与 kimi 同形：一个端点 id、一份家目录之上有终端与
-  // 桌面两个界面。官方 Desktop 捆绑 Web（desktop-runtime.json：三件同包），
-  // Web 是附带入口，不单列——终端形态本身由本体 harness 与界面插件 dsh-tui
-  // 两个组件构成，但那是同一种形态的两个部分，不是两个入口。
   dsh: Object.freeze(["CLI", "Desktop"]),
   pi: Object.freeze(["CLI"]),
   opencode: Object.freeze(["CLI"]),
@@ -150,7 +146,6 @@ export const CLIENT_PACKAGE_NAMES = Object.freeze({
   pi: "@earendil-works/pi-coding-agent",
   kimi: "@moonshot-ai/kimi-code",
   dsh: "@deepseek-ai/dsh",
-  "dsh-tui": "@deepseek-harness-tui/dsh-tui",
 });
 
 function missing(error) {
@@ -511,26 +506,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
     }
   }
 
-  // 插件版本只对应实际启动的 profile，另取包声明的内核兼容范围用于提示。
-  async function inspectDshTui() {
-    const result = { kind: "tui", remoteId: "dsh-tui", status: "not_found", path: null, version: null, versionSource: null, issue: "entry_missing" };
-    try {
-      const path = resolveDshTuiExecutable(base, resolverIo);
-      if (!path || !isFile(path)) return result;
-      const found = { ...result, status: "found", path, issue: "version_unavailable" };
-      const version = packageVersion("dsh-tui", path);
-      if (!version) return found;
-      const { dshPeerRanges } = await import("../launchers/dsh-tui-update.mjs");
-      const manifest = JSON.parse(readText(join(dirname(path), "..", "package.json")));
-      return { ...found, version, versionSource: "package.json", issue: null, peerRanges: dshPeerRanges(manifest) };
-    } catch (error) {
-      if (missing(error) && result.status !== "found") return result;
-      return { ...result, status: "error", issue: ["EACCES", "EPERM"].includes(error.code) ? "access_denied" : "discovery_failed" };
-    }
-  }
-
   function management(id, item, tools) {
-    if (item.kind === "tui") return base.DSH_TUI_EXECUTABLE ? "external" : "plugin";
     if (item.kind !== "cli") return null;
     if (["grok", "qoder"].includes(id)) return "native";
     const name = id === "opencode" ? "@opencode/cli" : CLIENT_PACKAGE_NAMES[id];
@@ -562,18 +538,14 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
   let pending = null;
   let generation = 0;
   async function collect(at, epoch) {
-    const toolsPromise = resolveTools({ base, io }).catch(() => null);
+    let detectedNode = null;
+    const toolsPromise = resolveTools({ base, io, onNode: node => { detectedNode ??= node; } }).catch(() => null);
     const clients = await Promise.all(CLIENTS.map(async ([id, name, resolver]) => {
       const desktopInstallations = {
         codex: inspectCodexDesktop,
         dsh: inspectDshDesktop,
         claude: inspectClaudeDesktop,
         kimi: () => inspect("kimi-desktop", "desktop", resolveKimiDesktopExecutable),
-      };
-      // 主记录与桌面记录之外的附加安装项（同一端点的同一形态里的第二个组件）。
-      // 只追加在后，不改变 index 0/1 的既有语义。
-      const extraInstallations = {
-        dsh: inspectDshTui,
       };
       const installations = await Promise.all(id === "workbuddy"
         ? [inspectWorkbuddyCli(), inspectWorkbuddyDesktop()]
@@ -598,10 +570,7 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
           // 的主形态：desktop 守 index 0 是有意为之，CLI 记录只追加在后。
           ? [inspect(id, "desktop", resolver), inspectZcodeCli()]
           : [inspect(id, DESKTOP_CLIENTS.has(id) ? "desktop" : "cli", resolver),
-            ...(desktopInstallations[id] ? [desktopInstallations[id]()] : []),
-            // 同一形态的附加组件：dsh 的终端插件 dsh-tui 追加在两条主记录之后，
-            // 前两条（harness CLI、桌面端）的顺序与语义都不动。
-            ...(extraInstallations[id] ? [extraInstallations[id]()] : [])]);
+            ...(desktopInstallations[id] ? [desktopInstallations[id]()] : [])]);
       return { id, name, entryForms: CLIENT_ENTRY_FORMS[id], installations };
     }));
     const tools = await toolsPromise;
@@ -609,13 +578,10 @@ export function createEnvironmentService({ base = process.env, now = Date.now, i
       for (const item of installations) {
         const source = management(id, item, tools);
         if (source) item.management = source;
-        if (id === "claude" && item.kind === "cli" && tools?.prefix && source === "external") {
-          const npmExe = join(tools.prefix, "node_modules", CLIENT_PACKAGE_NAMES.claude, "bin", "claude.exe");
-          if (io.existsSync(npmExe) && !isPortableExecutable(npmExe, io)) item.npmIssue = "not_runnable";
-        }
       }
     }
     const state = { platform: process.platform, nodeVersion: process.version, tools, clients };
+    if (!tools && detectedNode) state.detectedNode = detectedNode;
     if (epoch === generation) cache = { at, state };
     return state;
   }

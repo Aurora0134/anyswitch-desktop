@@ -66,7 +66,7 @@ export function shimNodePath(base, io = fs) {
 // Only run node.exe with a recognized npm entry. No shell dispatch through
 // npm.cmd, no assumption that the bundled service runtime ships with npm.
 export async function resolveNodeTools({ base = process.env, io = fs, execPath = process.execPath,
-  probe = runProbe } = {}) {
+  probe = runProbe, onNode } = {}) {
   if (base.ANYSWITCH_DESKTOP_SANDBOX_ROOT) return null;
   const npmHint = envValue(base, "npm_execpath");
   const dirs = nodeDirs(base, io, execPath);
@@ -79,6 +79,7 @@ export async function resolveNodeTools({ base = process.env, io = fs, execPath =
     let nodeVersion;
     try { nodeVersion = semver.valid(await probe(nodePath, ["--version"], base)); } catch { continue; }
     if (!nodeVersion) continue;
+    onNode?.({ nodePath, nodeVersion });
     const entries = new Set([...hinted, sibling, ...roots.map(cliAt)]);
     for (let npmCli of entries) {
       if (!io.existsSync(npmCli)) continue;
