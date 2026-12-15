@@ -22,6 +22,10 @@ const PREVIOUS = 'previous-setup.exe';
 const RETAINED_SETUPS = [NEXT, PREVIOUS].map(name => [name, name.replace('.exe', '-retained.exe')]);
 const APP_EXE = 'AnyswitchDesktop.exe';
 const NODE = 'node.exe';
+// dev 同步写入的构建编号都以它开头。
+const DEV_BUILD_PREFIX = 'dev-';
+// 开发版本不参与更新安装：这是一条状态，不是故障。
+const DEV_BUILD_MESSAGE = '当前为开发版本，不支持应用更新。请先还原官方版本后再更新。';
 const RUNNER = 'update-recovery.mjs';
 const MANIFEST = 'update-manifest.cjs';
 
@@ -75,6 +79,11 @@ function packedTrust(app, build) {
     if (app.getVersion() !== build.version) return null;
     return Object.freeze({ version: build.version, buildId: build.buildId });
   } catch { return null; }
+}
+
+// dev 同步写入的构建编号带 dev- 前缀：这类构建不参与更新安装。
+function isDevBuild(build) {
+  return typeof build?.buildId === 'string' && build.buildId.startsWith(DEV_BUILD_PREFIX);
 }
 
 function releaseView(release) {
@@ -230,6 +239,9 @@ function createDesktopUpdater({
   const isHealthProbe = verifyInstalled !== true && !migrationCommitted
     && argv.some(arg => arg.startsWith('--desktop-health-file='));
   const trust = isHealthProbe ? null : packedTrust(app, build);
+  // 开发构建不参与更新安装：安装记账描述的是官方安装包，dev 身份与它没有对应
+  // 关系，继续走到准备阶段只会报一条看不懂的失败。检查更新照常可用。
+  const devBuild = isDevBuild(build);
   const source = releaseSource ?? runtimeReleaseSource(runtime);
   const downloader = installerDownloader ?? runtimeInstallerDownloader(runtime);
   const cache = new Map();
@@ -269,7 +281,7 @@ function createDesktopUpdater({
   }
 
   async function check(channel, force) {
-    const base = { currentVersion: build?.version ?? null, edition: 'desktop', channel, track: channel, drift: null };
+    const base = { currentVersion: build?.version ?? null, edition: 'desktop', channel, track: channel, drift: null, dev: devBuild };
     const unavailable = (errorCode = 'update_unavailable') => ({
       status: { ...base, state: 'error', checkedAt: stamp(), release: null, errorCode },
     });
@@ -436,6 +448,7 @@ function createDesktopUpdater({
   }
 
   async function startDownload(paths, channel, automatic) {
+    if (devBuild) return fail(409, 'dev_build', DEV_BUILD_MESSAGE);
     if (!trust || disposed) return fail(409, 'no_update', '当前没有可安装的更新，请先检查更新');
     if (operation || (await applyStatus(paths))?.state === 'running') return fail(409, 'busy', '已有更新任务在进行中，请等待完成');
     if (operation || disposed) return fail(409, 'busy', '已有更新任务在进行中，请等待完成');
@@ -467,6 +480,7 @@ function createDesktopUpdater({
   }
 
   async function apply(paths, channel, runId) {
+    if (devBuild) return fail(409, 'dev_build', DEV_BUILD_MESSAGE);
     if (runtime.isolated || process.env.ANYSWITCH_DESKTOP_SANDBOX_ROOT) return fail(409, 'update_unavailable', FAILED);
     if (operation) return fail(409, 'busy', '已有更新任务在进行中，请等待完成');
     const install = await applyStatus(paths);

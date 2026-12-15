@@ -30,7 +30,7 @@ import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { modulesRoot, nodeRelease, root, stageService, stageShell } from './stage-desktop.mjs';
+import { modulesRoot, nodeRelease, root, stageNode, stageService, stageShell } from './stage-desktop.mjs';
 
 const EXE = 'AnyswitchDesktop.exe';
 const EXIT_FLAG = '--desktop-dev-exit';
@@ -296,6 +296,9 @@ export async function runDevSync({
     io.log('安装：' + installRoot + '（v' + installedBuild.version + '，buildId ' + installedBuild.buildId + '）');
     io.log('应用：' + (running.length ? '运行中' : '未运行'));
     if (head) io.log('检出：' + sourceRoot + '（HEAD ' + head.slice(0, 8) + (dirty ? '，有未提交改动' : '') + '）');
+    if (manifest.version !== installedBuild.version) {
+      io.log('源码版本：v' + manifest.version + '（与安装版本不同，同步后以源码版本为准）');
+    }
     const devOn = typeof installedBuild.buildId === 'string' && installedBuild.buildId.startsWith(DEV_PREFIX);
     if (!devOn && !marker) {
       io.log('dev：关闭。');
@@ -323,8 +326,11 @@ export async function runDevSync({
       refuse('安装目录缺少保留的官方安装器（desktop-installed-setup.exe/.json）：改用完整安装包重装。');
     }
     const record = JSON.parse(await readFile(setupJson, 'utf8'));
+    // dev 同步把安装目录的版本改成了源码版本，保留的官方安装器仍是安装版版本：
+    // 两者不同是正常状态，还原后以官方版本为准。安装器本身的完整性仍照常校验。
     if (record.version !== installedBuild.version) {
-      refuse('保留安装器版本（' + record.version + '）与当前安装（' + installedBuild.version + '）不一致，拒绝还原。');
+      io.log('提示：当前安装的是开发构建（v' + installedBuild.version + '），保留的官方安装器是 v'
+        + record.version + '，还原后以官方版本为准。');
     }
     const stat = await lstat(setupExe);
     assert(stat.isFile(), 'Unexpected retained installer path');
@@ -343,28 +349,34 @@ export async function runDevSync({
   }
 
   // ── 同步：版本与运行时门禁 ─────────────────────────────────────────────
-  if (manifest.version !== installedBuild.version) {
-    refuse('版本不一致（源码 ' + manifest.version + ' / 安装 ' + installedBuild.version
-      + '）：版本变更需完整构建并重装。');
-  }
+  // dev 构建有自己的版本身份：源码版本、壳内版本与构建编号由同一次同步一起改写，
+  // 三者始终自洽。因此源码版本与安装版本不同不再阻断同步——阻断它会让「发版与
+  // 迭代并行」无法进行，那正是快速更新运行时最需要的状态。
+  const versionDrift = manifest.version !== installedBuild.version;
   const asarVersion = JSON.parse(shellFile('package.json') ?? '{}').version;
-  if (asarVersion !== installedBuild.version) {
+  // 壳版本只用来判断安装目录是否处于更新中断状态。同步会重打壳，壳内版本落后
+  // 于源码不再是问题；只有壳内版本与安装构建编号、源码版本互相矛盾才说明装坏了。
+  if (asarVersion && asarVersion !== installedBuild.version && asarVersion !== manifest.version) {
     refuse('安装目录的壳版本（' + asarVersion + '）与构建编号（' + installedBuild.version
-      + '）不一致：安装可能处于更新中断状态，请用安装包修复。');
+      + '）和源码版本（' + manifest.version + '）都不一致：安装可能处于更新中断状态，请用安装包修复。');
   }
   const installedElectron = (await readFile(join(installRoot, 'version'), 'utf8')).trim();
   const sourceElectron = (await readFile(electronConfig, 'utf8')).match(/^electronVersion:[ \t]*(\S+)[ \t]*$/m)?.[1];
   assert(sourceElectron, 'electron-builder.yml has no electronVersion');
+  if (installedElectron !== sourceElectron) {
+    // Electron 烤在可执行文件里，随安装包交付，同步通道换不了它。
+    refuse('Electron 版本不一致（安装 ' + installedElectron + ' / 源码 ' + sourceElectron
+      + '）：Electron 随安装包交付，无法通过同步更新，请完整构建并重装。');
+  }
+  // 内置 Node 是可独立替换的文件，版本不同不是阻断，只是要随本次同步投递。
   const sourceNode = nodeRelease.replace(/^node-(v[^-]+)-.*$/, '$1');
   const installedNode = processes.nodeVersion(join(resources, 'node', 'node.exe'));
-  const runtimeDrift = [];
-  if (installedElectron !== sourceElectron) runtimeDrift.push('Electron 安装 ' + installedElectron + ' / 源码 ' + sourceElectron);
-  if (installedNode !== sourceNode) runtimeDrift.push('内置 Node 安装 ' + installedNode + ' / 源码 ' + sourceNode);
-  if (runtimeDrift.length) {
-    refuse('运行时与源码不一致（' + runtimeDrift.join('；') + '）：运行时变更需完整构建并重装。');
-  }
+  const nodeDrift = installedNode !== sourceNode;
 
-  let buildId = head ? DEV_PREFIX + head.slice(0, 8) + (dirty ? '-dirty' : '') : null;
+  // 构建编号带版本与检查点：版本区分「哪个版本的 dev」，短哈希区分同一版本里的
+  // 具体检查点。构建编号的字符集不含 '+'，语义化版本的构建元数据先去掉。
+  const versionTag = manifest.version.replace(/\+.*$/, '').replace(/[^0-9A-Za-z._-]/g, '-');
+  let buildId = head ? DEV_PREFIX + versionTag + '-' + head.slice(0, 8) + (dirty ? '-dirty' : '') : null;
   if (!buildId || !BUILD_ID_PATTERN.test(buildId)) buildId = DEV_PREFIX + randomUUID().slice(0, 8);
   const markerCommit = marker?.commit;
   const ahead = head && markerCommit && head !== markerCommit ? git(['rev-list', '--count', markerCommit + '..HEAD']) : null;
@@ -375,6 +387,10 @@ export async function runDevSync({
     const stagedService = join(staging, 'service');
     const shellFiles = await stageShell(stagedApp, manifest);
     await stageService(stagedService, manifest.version, modulesRoot(env));
+    // 内置 Node 与安装版不同才投递：它是可独立替换的文件，随同步换掉即可，
+    // 不必为它重建整个安装包。干跑只报告计划，不去下载运行时。
+    const stagedNode = nodeDrift && !dryRun ? join(staging, 'node') : null;
+    if (stagedNode) await stageNode(env, stagedNode, staging);
     const { toCopy, toDelete } = await diffTree(stagedService, serviceRoot);
     const shellChanged = [];
     for (const file of shellFiles) {
@@ -394,6 +410,9 @@ export async function runDevSync({
 
     io.log('检出：' + sourceRoot + (head ? '（HEAD ' + head.slice(0, 8) + (dirty ? '，有未提交改动' : '') + '）' : ''));
     io.log('安装：' + installRoot + '（v' + installedBuild.version + '，buildId ' + installedBuild.buildId + '）');
+    if (versionDrift) {
+      io.log('版本：' + installedBuild.version + ' → ' + manifest.version + '（随本次同步改写为源码版本）');
+    }
     io.log('检查点：' + installedBuild.buildId + ' → ' + buildId
       + (installedBuild.buildId === buildId ? '（已是当前检出）' : ahead === null ? '' : '（领先 ' + ahead + ' 个提交）'));
     io.log('service 同步：更新 ' + toCopy.length + ' 个文件，删除 ' + toDelete.length + ' 个文件。');
@@ -402,10 +421,11 @@ export async function runDevSync({
     if (shellChanged.length) io.log('壳侧同步（app.asar）：' + preview(shellChanged).join(', '));
     else io.log('壳侧一致（' + shellFiles.length + ' 个文件）。');
     if (scriptChanges.length) io.log('随装脚本：' + preview(scriptChanges.map(entry => entry.source)).join(', '));
+    if (nodeDrift) io.log('内置 Node：' + (installedNode ?? '未安装') + ' → ' + sourceNode + '（随本次同步投递）');
     // 安装内容与检查点都已是当前检出时，运行中的实例加载的正是这份内容：让它
     // 退出再启动不会带来任何变化，只会结束正在运行的内置终端。
     const current = !toCopy.length && !toDelete.length && !shellChanged.length && !scriptChanges.length
-      && installedBuild.buildId === buildId;
+      && !nodeDrift && installedBuild.buildId === buildId && installedBuild.version === manifest.version;
     const markerState = { schema: 1, checkout: sourceRoot, commit: head, dirty };
     const markerFresh = () => ({ ...markerState, syncedAt: new Date().toISOString() });
     if (dryRun) {
@@ -476,9 +496,23 @@ export async function runDevSync({
       }
     }
     for (const { targetPath, current } of scriptChanges) await writeFile(targetPath, current);
-    if (installedBuild.buildId !== buildId) {
-      await writeJsonAtomic(buildPath, { version: installedBuild.version, buildId });
-      io.log('buildId：' + installedBuild.buildId + ' → ' + buildId);
+    if (stagedNode) {
+      // Node 运行时在服务子进程退出后才写：dev 同步已经请应用退出，文件不再被
+      // 占用。先写临时文件再改名顶替，避免中途失败留下半个可执行文件。
+      await mkdir(join(resources, 'node'), { recursive: true });
+      for (const name of ['node.exe', 'LICENSE']) {
+        const destination = join(resources, 'node', name);
+        const temporary = destination + '.dev-sync-tmp';
+        await copyFile(join(stagedNode, name), temporary);
+        await rename(temporary, destination);
+      }
+    }
+    if (installedBuild.buildId !== buildId || installedBuild.version !== manifest.version) {
+      // dev 构建的身份跟着源码走：版本与构建编号同一次改写，壳、服务与构建
+      // 编号始终自洽。
+      await writeJsonAtomic(buildPath, { version: manifest.version, buildId });
+      io.log('构建身份：' + installedBuild.version + '/' + installedBuild.buildId
+        + ' → ' + manifest.version + '/' + buildId);
     }
     await writeJsonAtomic(markerPath, markerFresh());
     io.log('同步完成（dev ' + buildId + '）。');

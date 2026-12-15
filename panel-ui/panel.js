@@ -4892,7 +4892,9 @@ async function api(method, path, body, signal) {
         trackSelfUpdate(started.runId, started.targetVersion || target, "staging", false);
       } catch (error) {
         selfUpdateRun = null;
-        notify(error?.code === "busy" ? "已有更新任务在进行中" : "更新未能启动，请稍后重试", true);
+        notify(error?.code === "busy" ? "已有更新任务在进行中"
+          : error?.code === "dev_build" ? "当前为开发版本，不支持应用更新。请先还原官方版本后再更新。"
+            : "更新未能启动，请稍后重试", error?.code === "dev_build" ? "" : true);
         renderUpdate();
       } finally {
         selfUpdateStarting = false;
@@ -4906,7 +4908,10 @@ async function api(method, path, body, signal) {
         await request("POST", "/api/self-update/apply", { runId: staged.runId });
         trackSelfUpdate(staged.runId, staged.targetVersion, "installing", true);
       } catch (error) {
-        notify(error?.code === "busy" ? "已有更新任务在进行中" : error?.code === "no_staged" ? "没有已下载待应用的更新，请先检查更新" : "更新未能启动，请稍后重试", true);
+        notify(error?.code === "busy" ? "已有更新任务在进行中"
+          : error?.code === "no_staged" ? "没有已下载待应用的更新，请先检查更新"
+            : error?.code === "dev_build" ? "当前为开发版本，不支持应用更新。请先还原官方版本后再更新。"
+              : "更新未能启动，请稍后重试", error?.code === "dev_build" ? "" : true);
         void adoptSelfUpdate();
       }
     }
@@ -5021,6 +5026,20 @@ async function api(method, path, body, signal) {
       const selfBtn = get("aboutSelfUpdate");
       if (selfUpdateRun) {
         selfBtn.hidden = true;
+        return;
+      }
+      // 开发版本不支持应用更新：状态行交代这件事，更新按钮不出现。检查更新照常
+      // 可用，用户仍能知道官方最新是哪个版本。
+      if (update?.dev) {
+        selfBtn.hidden = true;
+        const devStatus = get("aboutUpdateStatus");
+        devStatus.textContent = "当前为开发版本，不支持应用更新。请先还原官方版本后再更新。";
+        devStatus.dataset.tone = "";
+        get("aboutUpdateTime").textContent = update?.checkedAt ? `检查时间 ${timeText(update.checkedAt)}` : "";
+        const devLink = get("aboutReleaseLink");
+        const devHref = safeLink(update?.release?.url, "app");
+        devLink.hidden = !devHref;
+        if (devHref) devLink.href = devHref; else devLink.removeAttribute("href");
         return;
       }
       // 已下载待应用：状态行与「应用更新」按钮归 staged 渲染，检查结果不插话——
