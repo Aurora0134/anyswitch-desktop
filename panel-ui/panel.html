@@ -141,7 +141,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
   //    的目标，不是首帧该露的屏）；
   // ④ 主视图取 panel-view，值为 "board"/缺失/不在册时看板就是 HTML 默认态，不写属性。
   if (window.panelStartupLaunch) return;
-  const VIEW_NAMES = ["skills", "presets", "store", "stats", "sessions", "settings", "terminal"];
+  const VIEW_NAMES = ["skills", "presets", "mcp", "store", "stats", "sessions", "settings", "terminal"];
   const SUB_TAB_NAMES = ["general", "advanced", "route", "theme", "about"];
   let view = null;
   let subTab = null;
@@ -588,6 +588,10 @@ if (window.panelStartupController) panelStartupPlay();
     </button>
     <button class="rail-tab" id="railTabPresets" role="tab" aria-selected="false" title="预设">
       ❑ <span class="rail-tab-label">预设</span>
+    </button>
+    <button class="rail-tab" id="railTabMcp" role="tab" aria-selected="false" title="MCP" aria-controls="mcpView">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3"/></svg>
+      <span class="rail-tab-label">MCP</span>
     </button>
     <button class="rail-tab" id="railTabSessions" role="tab" aria-selected="false" title="会话">
       ☰ <span class="rail-tab-label">会话</span>
@@ -1686,6 +1690,57 @@ if (window.panelStartupController) panelStartupPlay();
     </div>
   </section>
 
+  <section class="skills-view" id="mcpView" hidden>
+    <div class="skills-grid">
+      <div class="skills-col">
+        <div class="panel-card">
+          <div class="card-header"><h2 class="card-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 6h5m4 0h11M2 18h11m4 0h5M7 2v8m10 4v8"/></svg>
+            管理视图</h2>
+          </div>
+          <div class="card-body">
+            <div class="seg-switch mcp-seg" id="mcpMode" role="group" aria-label="管理视图">
+              <button class="seg-switch-btn" data-mcp-mode="servers">按服务器管理</button>
+              <button class="seg-switch-btn" data-mcp-mode="agents">按 Agent 管理</button>
+            </div>
+            <label class="skills-skill-row" id="mcpAgentRow" hidden>当前 Agent<select id="mcpAgent" class="sessions-sel"></select></label>
+          </div>
+        </div>
+        <div class="panel-card">
+          <div class="card-header"><h2 class="card-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+            服务器列表</h2><span class="badge badge-neutral" id="mcpCount">0</span></div>
+          <div class="card-body">
+            <div class="skills-btn-row">
+              <button class="btn" id="mcpAdd">新增服务器</button>
+              <button class="btn" id="mcpImport">从本机导入</button>
+              <button class="btn" id="mcpRefresh">刷新</button>
+            </div>
+            <input id="mcpFilter" class="skills-path-input" type="search" placeholder="过滤名称 / 标签 / 描述 / 类型…" aria-label="过滤服务器">
+            <div id="mcpSelection" class="skills-btn-row" hidden></div>
+            <div id="mcpList" class="skills-list"></div>
+          </div>
+        </div>
+      </div>
+      <div class="skills-col">
+        <div class="panel-card">
+          <div class="card-header"><h2 class="card-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3"/></svg>
+            服务器详情</h2><span id="mcpType"></span></div>
+          <div id="mcpDetailBody" class="card-body"></div>
+        </div>
+        <div class="panel-card folded" id="mcpIssues">
+          <div class="card-header">
+            <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 2 21h20zM12 9v6m0 2v2"/></svg>待处理</h2>
+            <span class="skills-anomaly-head-tools"><span class="badge badge-warn" id="mcpIssueCount" hidden></span>
+            <button type="button" class="agent-detail-fold" id="mcpFold" aria-expanded="false">展开 ▾</button></span>
+          </div>
+          <div class="card-body" id="mcpIssueBody" hidden></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Store 管理视图：左列（总览 + 渠道列表），右列（渠道详情含模型管理） -->
   <section class="skills-view store-view" id="storeView" hidden>
     <div class="skills-grid">
@@ -2592,8 +2647,8 @@ if (window.panelStartupController) panelStartupPlay();
               <div class="modal-item-title">导出配置包</div>
               <div class="data-bundle-status" id="dataExportStatus" role="status" aria-live="polite" hidden></div>
               <div class="data-bundle-meta" id="dataExportMeta"></div>
-              <div class="data-bundle-note">包内含渠道、号池、模型映射、提示词预设、Skills 目录与 API 密钥；用量统计不在包内。</div>
-              <div class="data-bundle-note" data-tone="warn">zip 未加密，包内是明文 API 密钥，等同于把密钥带在手上；导入完成后请删除该文件。</div>
+              <div class="data-bundle-note">包内含渠道、号池、模型映射、提示词预设、MCP 服务器、Skills 目录与 API 密钥。用量统计不在包内。</div>
+              <div class="data-bundle-note" data-tone="warn">zip 未加密，包含明文 API 密钥和 MCP 连接凭据。请妥善保管，导入完成后请删除该文件。</div>
             </div>
             <button type="button" class="btn btn-mini" id="dataExportBtn">选择位置并导出</button>
           </div>
@@ -3185,6 +3240,7 @@ if (window.panelStartupController) panelStartupPlay();
 <script src="/panel/assets/xterm-unicode11.js" defer></script>
 <script src="/panel/assets/xterm-webgl.js" defer></script>
 <script src="/panel/assets/wallpaper-theme.js" defer></script>
+<script src="/panel/assets/mcp.js" defer></script>
 <script src="/panel/assets/panel.js" defer></script>
 </body>
 </html>

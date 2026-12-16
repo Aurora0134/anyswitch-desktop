@@ -21,6 +21,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 │    settings.json     —— relay 与面板持久设置                         │
 │    prompts.json      —— 提示词预设与端点开关                         │
 │    skills.json       —— Skills 仓库配置                              │
+│    mcp.json          —— MCP 定义密文、摘要、分配关系与写入指纹        │
 │    relay-token*      —— 本地环回服务鉴权令牌与轮换链                 │
 └───────┬───────────────────────────────────┬──────────────────────────┘
         │ 只读 + 请求时解密                  │ 只读（同步写各家配置）
@@ -184,6 +185,26 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/backup-location.mjs` — 配置备份目录迁移与 EXDEV 安全回退管理。
 - `src/agents/shim-manager.mjs` / `src/agents/shim-reconcile.mjs` — 管理安装根目录下的分发入口 `anyswitch.cmd` 与真实用户目录 `%USERPROFILE%\.config\anyswitch-bin` 下的客户端 shim、`HKCU` `Path` 状态对账及 `WM_SETTINGCHANGE` 环境广播。
 - `tools/stage-desktop.mjs` / `tools/build-desktop.mjs` / `electron-builder.yml` / `installer/desktop/*` — 桌面应用打包、随包 Node.js/xterm/node-pty 准备、版本与构建编号元数据、NSIS 安装恢复脚本。
+
+### MCP 服务器管理
+
+`panel-ui/mcp.js` 复用面板的导航、模态框、右键菜单和请求封装。`/panel/api/mcp/state` 提供脱敏摘要，编辑时通过受面板来源校验保护的 POST 读取单条配置。MCP 由 panel-host 管理，不随 Relay 启停。启动、浏览和刷新页面不会执行 MCP 命令。
+
+`src/agents/mcp/` 中的 `service.mjs` 负责扫描、导入与差异处理，`library.mjs` 管理封存和提交，`adapters.mjs` 将公共连接字段转换为原生字段，`formats.mjs` 对单个条目进行读写与回读校验。客户端特有字段由 `overrides` 按下表中的 ID 提供。
+
+| Agent ID | 用户级配置范围 |
+| --- | --- |
+| `codex`、`grok` | 各自 config.toml 中的 mcp_servers 表。Codex 使用 http_headers。 |
+| `claude` | .claude.json 顶层 mcpServers，保留 projects。 |
+| `opencode` | opencode.json 与 opencode.jsonc 中的 mcp。新建写入 JSON，已导入的 JSONC 条目沿用原文件。 |
+| `pi`、`kimi`、`mcode`、`workbuddy` | 各自数据目录的 mcp.json。WorkBuddy 连接器条目不接管。 |
+| `zcode` | cli/config.json 中的 mcp.servers。 |
+| `qoder` | 已初始化的国际版与 CN 版 settings.json 中的 mcpServers。 |
+| `dsh` | 已初始化的 profiles 下各 cordis.patch.yml 中的 dsh-mcp-client 插件。 |
+
+每个关联记录原生键名与最近一次确认的配置指纹。写入先校验归属，再与模型同步共用跨进程锁，按文件原始哈希提交。中途失败时按逆序回退本次已写的内容，遇到外部更新则拒绝覆盖。停用时单独封存原生扩展字段以便恢复。只有显式导入才建立既有配置的归属。跨机导出只迁移服务器定义，凭据随配置包内的 credentials.json 传递。
+
+`probe.mjs` 只执行协议发现或初始化，不调用工具。检测有超时，离开 MCP 页会取消当前请求。旧版 SSE 仅允许同源回传地址。
 
 ## 5. 安全模型（概要）
 
