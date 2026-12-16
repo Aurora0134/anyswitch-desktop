@@ -33,6 +33,7 @@ import { loadStore, resolveCredentialPath, storePaths, writeStore } from "./stor
 import { validateCredentialRef } from "./credential-ref.mjs";
 import { defaultSettingsPath, relayDataRoot } from "../relay/relay-settings.mjs";
 import { promptsPath } from "../agents/agent-prompts.mjs";
+import { exportLibrary, importLibrary, parseLibraryBundle } from "../agents/mcp/library.mjs";
 import { migrateModelMappings, validateStore } from "./store-schema.mjs";
 import { readBackupRoot } from "../ops/backup-location.mjs";
 
@@ -287,6 +288,7 @@ export function createDataBundleService({
       if (Object.hasOwn(entry, "plaintextBase64")) entry.plaintextBase64 = "";
     }
     ticket.credentialEntries = null;
+    ticket.mcp = null;
     ticket.favorites = null;
     ticket.summary = null;
     ticket.dir = null;
@@ -319,10 +321,11 @@ export function createDataBundleService({
     }
   }
 
-  function issueTicket(dir, summary, credentialEntries, favorites) {
+  function issueTicket(dir, summary, credentialEntries, favorites, mcp) {
     sweepExpiredTickets();
     const token = randomUUID();
     const ticket = { dir, summary, credentialEntries, favorites, expiresAt: now() + TICKET_TTL_MS, timer: null };
+    ticket.mcp = mcp;
     tickets.set(token, ticket);
     return scheduleTicketExpiry(token, ticket) ? token : null;
   }
@@ -409,7 +412,10 @@ export function createDataBundleService({
           plaintext?.fill?.(0);
         }
       }
-      writeFileSync(join(staging, CREDENTIALS_NAME), JSON.stringify({ entries: credentials }, null, 2) + "\n", "utf8");
+      const mcp = await exportLibrary(root, { protect, unprotect });
+      const payload = { entries: credentials };
+      if (mcp.length) payload.mcp = mcp;
+      writeFileSync(join(staging, CREDENTIALS_NAME), JSON.stringify(payload, null, 2) + "\n", "utf8");
 
       const manifest = {
         edition: DESKTOP_EDITION,
@@ -429,6 +435,7 @@ export function createDataBundleService({
           modelMappings: store.modelMappings?.length ?? 0,
           presets: promptsText === null ? 0 : countPresets(promptsText),
           skillDirs: skillDirs.length,
+          ...(mcp.length ? { mcp: mcp.length } : {}),
           credentials: credentials.length,
           credentialsSkipped: skippedCredentials.length,
         },
@@ -499,7 +506,7 @@ export function createDataBundleService({
       // 解包一落地，明文密钥就在 %TEMP% 里了。读进票据内存、把盘上这份立刻删掉：
       // 用户看完摘要放弃导入时，Temp 里剩下的只是渠道、预设这些不含密钥的部分。
       const credentialEntries = liftCredentialsOut(staging);
-      const token = issueTicket(staging, checked.summary, credentialEntries, checked.favorites);
+      const token = issueTicket(staging, checked.summary, credentialEntries, checked.favorites, checked.mcp);
       if (token === null) return { ok: false, error: "导入确认已过期或无效，请重新选择导出包" };
       // 落点选择的两个候选在预览时给界面：本机已配的仓库（可能为空）与未配仓库
       // 时的默认落点。包里记录的导出机原路径只作摘要信息展示，不再是落点候选。
@@ -610,6 +617,12 @@ export function createDataBundleService({
       }
     }
     const compatibilityNotices = [...modelNormalizationNotices];
+    let mcp = [];
+    if (!isWebBundle && credentials.mcp !== undefined) {
+      try { mcp = parseLibraryBundle(JSON.stringify({ servers: credentials.mcp })); }
+      catch { return { ok: false, error: "包内 MCP 服务器配置无效" }; }
+      if (mcp.length) compatibilityNotices.push("MCP 仅导入服务器库。同名不同配置将另存，需自行选择 Agent 启用。");
+    }
     if (Object.keys(parsedStore.routingChains ?? {}).length) {
       compatibilityNotices.push("原自动路由会转为停用的顺序回退映射。请在「模型路由映射」中启用，再到客户端选择新名称。");
     }
@@ -639,6 +652,7 @@ export function createDataBundleService({
       // 就要拿包内凭据集合）；只在本模块内部消费，不进对界面/面板的返回值。
       store: parsedStore,
       credentialEntries: credentials.entries,
+      mcp,
       favorites,
       summary: {
         compatibilityNotices,
@@ -651,6 +665,7 @@ export function createDataBundleService({
           modelMappings: parsedStore.modelMappings?.length ?? 0,
           presets: promptsText === null ? 0 : countPresets(promptsText),
           skillDirs: skillDirs.length,
+          ...(mcp.length ? { mcp: mcp.length } : {}),
           credentials: credentials.entries.length,
         },
         includes: {
@@ -659,7 +674,7 @@ export function createDataBundleService({
           skills: skillDirs.length > 0,
         },
         skillsSourcePath: manifest.source?.repoPathOfSkills ?? null,
-        hasPlaintextKeys: credentials.entries.length > 0,
+        hasPlaintextKeys: credentials.entries.length > 0 || mcp.length > 0,
       },
     };
   }
@@ -730,6 +745,9 @@ export function createDataBundleService({
       // 不能让异常穿透路由落 500、用户对盘上已有的安全备份一无所知。
       try {
         const applied = { store: true, settings: false, prompts: false, skills: false, credentials: 0, credentialFailures: [] };
+        if (got.ticket.mcp?.length) {
+          applied.mcp = await importLibrary(root, got.ticket.mcp, { protect, unprotect });
+        }
         let favoritesRepoPath = null;
         const settingsText = readTextIfExists(join(dir, "settings.json"));
         if (settingsText !== null) {

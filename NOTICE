@@ -32,3 +32,7 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 The bundled service uses npm's semver library under the ISC license.
 See node_modules/semver/LICENSE in the service directory.
+
+The MCP module uses toml-eslint-parser, eslint-visitor-keys, jsonc-parser,
+yaml, cross-spawn, which, isexe, path-key, shebang-command and shebang-regex.
+Their license files are distributed with the service under node_modules.

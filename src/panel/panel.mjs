@@ -33,6 +33,7 @@ import { getRelayStatus, startRelay, stopRelay, restartRelay, RELAY_PORT } from 
 import { spawnAgentSync } from "../agents/agent-sync-spawn.mjs";
 import { readSyncStatus, writeSyncStatus, syncStatusFromResult } from "../shared/sync-status.mjs";
 import { createSkillsService, pickFile, pickFolder } from "../agents/agent-skills.mjs";
+import { createMcpService } from "../agents/mcp/service.mjs";
 import { createDataBundleService } from "../store/data-bundle.mjs";
 import { applyBackupRoot, backupRootInfo, deleteBackup, listBackups, readBackupRoot } from "../ops/backup-location.mjs";
 import { createPromptsService } from "../agents/agent-prompts.mjs";
@@ -1279,6 +1280,7 @@ export function createPanelRouter({
   // unit-testable without real home directories, junctions, or PowerShell.
   // `null` lazily builds the real service on first skills request.
   skillsService = null,
+  mcpService = null,
   // 数据搬迁包服务（data-bundle.mjs）。可注入以便单测；`null` 时首次请求
   // 按当前 base 惰性建真服务。两个原生选择框同样可注入，单测不起对话框进程。
   dataBundleService = null,
@@ -3548,6 +3550,9 @@ export function createPanelRouter({
       return servePanelFile(res, req, REPO_PANEL_CSS, "text/css; charset=utf-8");
     }
 
+    if (path === "/panel/assets/mcp.js" && hostKind === "panel-host" && (method === "GET" || method === "HEAD")) {
+      return servePanelFile(res, req, join(APP_DIR, "panel-ui", "mcp.js"), "text/javascript; charset=utf-8");
+    }
     if (path === "/panel/assets/panel.js" && (method === "GET" || method === "HEAD")) {
       if (hostKind !== "panel-host") {
         res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
@@ -4319,6 +4324,31 @@ export function createPanelRouter({
       }
 
       return sendJson(res, 404, { ok: false, error: "not found" });
+    }
+
+    // MCP metadata is redacted. Only trusted POSTs can request a full definition.
+    if (path.startsWith("/panel/api/mcp/")) {
+      if (hostKind !== "panel-host") return sendJson(res, 404, { ok: false });
+      res.setHeader("Cache-Control", "no-store");
+      const action = path.slice("/panel/api/mcp/".length);
+      const cancel = new AbortController();
+      res.once("close", () => cancel.abort());
+      try {
+        if (!mcpService) {
+          await refreshEndpointVisibility();
+          ensureEndpointVisibilityFreshness();
+          mcpService ??= createMcpService({ base, isEndpointVisible });
+        }
+        if (method === "GET" && action === "state") return sendJson(res, 200, { ok: true, ...mcpService.getState() });
+        if (method !== "POST") return sendJson(res, 405, { ok: false });
+        const body = await readJsonBody(req);
+        const result = await mcpService.run(action, body, cancel.signal);
+        return sendJson(res, 200, { ok: true, ...result });
+      } catch (error) {
+        const message = error.mcp ? error.message : error.code?.startsWith?.("DPAPI_")
+          ? "Windows 凭据保护失败，请检查当前用户权限" : "MCP 操作失败，请检查配置和文件权限";
+        return sendJson(res, error.statusCode ?? 500, { ok: false, error: message });
+      }
     }
 
     // ── Skills tab routes ──────────────────────────────────────────────

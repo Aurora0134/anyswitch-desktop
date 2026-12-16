@@ -379,6 +379,9 @@ async function api(method, path, body, signal) {
     if (typeof initRailCollapse === "function") initRailCollapse();
     if (typeof initTerminalRail === "function") initTerminalRail();
     initRelayControls();
+    if (typeof window.createMcpTab === "function") {
+      mcpTab = window.createMcpTab({ api, toast, escapeHtml, showSkillsModal, hideSkillsModal, popSkillsContextMenu, revealStackedDetail });
+    }
     initSkillsTab();
     initPresetsTab();
     initStoreTab();
@@ -427,6 +430,7 @@ async function api(method, path, body, signal) {
   // 当前视图：agents/stability 数据只喂看板卡片，非看板视图暂停其轮询；
   // status 保持常开（头部状态灯跨视图可见）。首次立即取数不做门控，保证首刷。
   let currentView = "board";
+  let mcpTab = null;
   // restoreView 恢复视图时置位：首屏/刷新恢复不播入场动画，switchView 消费一次即复位
   let suppressViewEnter = false;
   // 重启恢复（panelStartupRestart）时 restoreView 记下的待播入场动画视图名；
@@ -3670,7 +3674,7 @@ async function api(method, path, body, signal) {
     const baseName = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || "";
     const COUNT_LABELS = [
       ["providers", "渠道"], ["pools", "号池"], ["modelMappings", "模型映射"],
-      ["presets", "预设"], ["skillDirs", "Skills"], ["credentials", "密钥"],
+      ["presets", "预设"], ["mcp", "MCP"], ["skillDirs", "Skills"], ["credentials", "密钥"],
     ];
     const countsText = (counts = {}) =>
       COUNT_LABELS.filter(([k]) => typeof counts[k] === "number").map(([k, label]) => `${label} ${counts[k]}`).join(" · ");
@@ -17009,7 +17013,7 @@ async function api(method, path, body, signal) {
   }
 
   function initSkillsTab() {
-    for (const [railId, view] of [["railTabBoard", "board"], ["railTabSkills", "skills"], ["railTabPresets", "presets"], ["railTabSessions", "sessions"], ["railTabStore", "store"], ["railTabStats", "stats"]]) {
+    for (const [railId, view] of [["railTabBoard", "board"], ["railTabSkills", "skills"], ["railTabPresets", "presets"], ["railTabMcp", "mcp"], ["railTabSessions", "sessions"], ["railTabStore", "store"], ["railTabStats", "stats"]]) {
       const railTab = $(railId);
       if (railTab) railTab.onclick = () => switchView(view);
     }
@@ -17152,8 +17156,9 @@ async function api(method, path, body, signal) {
       skillsModalBusy = true;
       btn.disabled = true;
       btn.textContent = "处理中…";
+      let keepOpen = false;
       try {
-        await fn();
+        keepOpen = await fn() === false;
       } finally {
         skillsModalBusy = false;
         // 回调内改开了新弹窗（如 merge-local 的 conflict 兜底）：
@@ -17161,7 +17166,7 @@ async function api(method, path, body, signal) {
         if (skillsModalGen === gen) {
           btn.disabled = false;
           btn.textContent = label;
-          hideSkillsModal();
+          if (!keepOpen) hideSkillsModal();
         }
       }
     };
@@ -17195,6 +17200,7 @@ async function api(method, path, body, signal) {
   const VIEW_ENTER_TARGETS = {
     skills: "skillsView",
     presets: "presetsView",
+    mcp: "mcpView",
     store: "storeView",
     stats: "statsView",
     settings: "settingsView",
@@ -17240,6 +17246,8 @@ async function api(method, path, body, signal) {
     document.querySelector(".telemetry-view").hidden = !board;
     $("skillsView").hidden = !(name === "skills");
     $("presetsView").hidden = !presets;
+    $("mcpView").hidden = name !== "mcp";
+    if (name !== "mcp") mcpTab?.leave();
     $("storeView").hidden = !store;
     $("statsView").hidden = !stats;
     $("sessionsView").hidden = !sessions;
@@ -17270,7 +17278,7 @@ async function api(method, path, body, signal) {
     if (settings) syncSettingsSubTabUi(settingsSubTabToRestore);
     // 标题只读标签，以免将预设和会话的字符图标带入标题。
     const pageTitle = $("pageTitle");
-    for (const [railId, on] of [["railTabBoard", board], ["railTabSkills", name === "skills"], ["railTabPresets", presets], ["railTabSessions", sessions], ["railTabStore", store], ["railTabStats", stats], ["railTabTerminal", terminal]]) {
+    for (const [railId, on] of [["railTabBoard", board], ["railTabSkills", name === "skills"], ["railTabPresets", presets], ["railTabMcp", name === "mcp"], ["railTabSessions", sessions], ["railTabStore", store], ["railTabStats", stats], ["railTabTerminal", terminal]]) {
       const railTab = $(railId);
       if (!railTab) continue;
       railTab.classList.toggle("active", on);
@@ -17313,6 +17321,7 @@ async function api(method, path, body, signal) {
       let viewReady;
       if (name === "skills") viewReady = refreshSkillsState();
       if (presets) viewReady = refreshPresetsState();
+      if (name === "mcp") viewReady = mcpTab?.refresh();
       if (store) viewReady = refreshStoreState();
       if (stats) viewReady = enterStatsView(); else leaveStatsView();
       if (sessions) viewReady = enterSessionsView(); else leaveSessionsView();
@@ -17469,9 +17478,10 @@ async function api(method, path, body, signal) {
     // switchView，无条件置位会让标志残留，顺延吞掉下一次主动切换的动画。
     // 重启恢复（panelStartupRestart）同样先置位静默：此刻开屏层还盖着，立即播会在
     // 底下播完；改为记 restartEnterView，init() 末尾在开屏 ready() 之后、与淡出同步起播。
-    if (saved === "skills" || saved === "presets" || saved === "store" || saved === "stats" || saved === "sessions") suppressViewEnter = true;
+    if (saved === "skills" || saved === "presets" || saved === "mcp" || saved === "store" || saved === "stats" || saved === "sessions") suppressViewEnter = true;
     if (saved === "skills") switchView("skills");
     else if (saved === "presets") switchView("presets");
+    else if (saved === "mcp") switchView("mcp");
     else if (saved === "store") switchView("store");
     else if (saved === "stats") switchView("stats");
     else if (saved === "sessions") switchView("sessions");
@@ -17503,7 +17513,7 @@ async function api(method, path, body, signal) {
     if (window.panelStartupRestart) {
       // saved 为 "board"/null/无效值时看板是 HTML 默认显示的、不经 switchView，同样
       // 靠这个标记补播。
-      restartEnterView = (saved === "skills" || saved === "presets" || saved === "store" || saved === "stats" || saved === "sessions") ? saved : "board";
+      restartEnterView = (saved === "skills" || saved === "presets" || saved === "mcp" || saved === "store" || saved === "stats" || saved === "sessions") ? saved : "board";
       if (settingsOpen && !terminalOpen) restartEnterView = "settings";
       if (terminalOpen) restartEnterView = "terminal";
     }
@@ -19252,6 +19262,7 @@ async function api(method, path, body, signal) {
     $("skillsModal").classList.remove("show", "skills-modal-edit");
     skillsModalConfirm = null;
     skillsModalCloseHandler = null;
+    if ($("mcpDialog")) $("skillsModalBody").replaceChildren();
     skillBodySession = null;
   }
 

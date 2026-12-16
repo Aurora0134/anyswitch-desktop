@@ -61,6 +61,9 @@ Key capabilities:
 - **Pools and model routing** — Expose models from several channels or pools under one name. Choose ordered fallback or load balancing based on active requests and response quality.
 - **Usage statistics and local sessions**: Tracks request counts, token usage, time to first token (TTFT), tokens per second (TPS), and a 90-day heatmap, alongside read-only browsing of local client session histories.
 - **Integrated terminal, Skills, and presets**: Run PowerShell or installed CLI clients in the virtual terminal, sync shared prompt presets, and deploy Skills from a local repository via NTFS junctions.
+- **MCP servers**: Create a server with a form or JSON, or import existing user-level definitions. Assign servers to individual agents independently of Relay. Review external changes before overwriting them. Removing a library entry keeps client configurations by default. The optional connectivity check can execute a local command or contact a remote service. Use only trusted definitions.
+
+MCP connection details are sealed with Windows DPAPI in the library. Native client files can contain plaintext credentials. Exported ZIP files are unencrypted and include MCP credentials. Importing a ZIP merges server definitions without deploying them or running commands.
 
 ## Build from source
 
