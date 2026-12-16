@@ -910,17 +910,23 @@ export class ResponsesSseTranslator {
     return out;
   }
 
-  // One parsed chat.completion.chunk -> zero or more Responses SSE frames.
+  // Keep the string API for callers that collect output. The relay consumes
+  // the iterator directly so a blocked write pauses serialization as well.
   chunk(parsed) {
-    if (this.finished) return "";
+    return [...this.chunkFrames(parsed)].join("");
+  }
+
+  *chunkFrames(parsed) {
+    if (this.finished) return;
     if (isPlainObject(parsed?.error)) {
-      return this.fail(parsed.error.message ?? "upstream stream error", parsed.error.type);
+      yield this.fail(parsed.error.message ?? "upstream stream error", parsed.error.type);
+      return;
     }
 
     if (nonEmptyString(parsed?.id)) this.responseId = responseIdFromChatId(parsed.id);
     if (nonEmptyString(parsed?.model)) this.model = parsed.model;
     if (num(parsed?.created) !== null) this.createdAt = parsed.created;
-    let out = this.start();
+    if (!this.started) yield this.start();
 
     if (isPlainObject(parsed?.usage)) {
       const segment = chatUsageToResponsesUsage(parsed.usage);
@@ -928,24 +934,23 @@ export class ResponsesSseTranslator {
     }
 
     const choice = Array.isArray(parsed?.choices) ? parsed.choices[0] : null;
-    if (!isPlainObject(choice)) return out;
+    if (!isPlainObject(choice)) return;
     const delta = isPlainObject(choice.delta) ? choice.delta : {};
 
     const reasoningText = this.deltaReasoningText(delta);
-    if (reasoningText !== null) out += this.pushReasoningDelta(reasoningText);
+    if (reasoningText !== null) yield this.pushReasoningDelta(reasoningText);
 
-    if (nonEmptyString(delta.content)) out += this.pushContentDelta(delta.content);
+    if (nonEmptyString(delta.content)) yield* this.pushContentDelta(delta.content);
 
     if (Array.isArray(delta.tool_calls)) {
-      out += this.flushInlineThinkAtBoundary();
-      out += this.finalizeReasoning();
+      yield* this.flushInlineThinkAtBoundary();
+      yield* this.finalizeReasoning();
       for (const toolCall of delta.tool_calls) {
-        if (isPlainObject(toolCall)) out += this.pushToolCallDelta(toolCall);
+        if (isPlainObject(toolCall)) yield this.pushToolCallDelta(toolCall);
       }
     }
 
     if (nonEmptyString(choice.finish_reason)) this.finishReason = choice.finish_reason;
-    return out;
   }
 
   deltaReasoningText(delta) {
@@ -957,60 +962,46 @@ export class ResponsesSseTranslator {
 
   // String content may open with an inline <think> block; the prefix decides
   // reasoning vs text, and an undecided prefix buffers until it does.
-  pushContentDelta(delta) {
+  *pushContentDelta(delta) {
     if (this.inlineThink.mode === "text") {
-      return this.finalizeReasoning() + this.pushTextDelta(delta);
+      yield* this.finalizeReasoning();
+      yield this.pushTextDelta(delta);
+      return;
     }
     this.inlineThink.buffer += delta;
-    if (this.inlineThink.mode === "reasoning") return this.drainCompleteInlineThink();
-    switch (thinkPrefixDecision(this.inlineThink.buffer)) {
-      case "needmore":
-        return "";
-      case "reasoning":
-        this.inlineThink.mode = "reasoning";
-        return this.drainCompleteInlineThink();
-      default: {
-        this.inlineThink.mode = "text";
-        const text = this.inlineThink.buffer;
-        this.inlineThink.buffer = "";
-        return this.finalizeReasoning() + this.pushTextDelta(text);
-      }
+    if (this.inlineThink.mode === "detecting") {
+      const decision = thinkPrefixDecision(this.inlineThink.buffer);
+      if (decision === "needmore") return;
+      if (decision === "reasoning") this.inlineThink.mode = "reasoning";
+    }
+    if (this.inlineThink.mode === "reasoning") {
+      const split = splitLeadingThinkBlock(this.inlineThink.buffer);
+      if (!split) return;
+      yield* this.flushInlineThinkAtBoundary(split);
+    } else {
+      yield* this.flushInlineThinkAtBoundary();
     }
   }
 
-  drainCompleteInlineThink() {
-    const split = splitLeadingThinkBlock(this.inlineThink.buffer);
-    if (!split) return "";
-    this.inlineThink.mode = "text";
-    this.inlineThink.buffer = "";
-    let out = "";
-    if (split.reasoning) out += this.pushReasoningDelta(split.reasoning) + this.finalizeReasoning();
-    if (split.answer) out += this.pushTextDelta(split.answer);
-    return out;
-  }
-
-  // Tool calls starting (or the stream ending) decides a still-undecided
-  // prefix as text, and an unterminated think block as reasoning.
-  flushInlineThinkAtBoundary() {
-    const mode = this.inlineThink.mode;
-    if (mode === "text") return "";
-    const buffered = this.inlineThink.buffer;
+  // At a boundary an undecided prefix is text and an unterminated think
+  // block is reasoning. A completed block also carries any following answer.
+  *flushInlineThinkAtBoundary(split = null) {
+    const { mode, buffer } = this.inlineThink;
+    if (mode === "text") return;
     this.inlineThink.buffer = "";
     this.inlineThink.mode = "text";
-    if (!buffered) return "";
+    if (!buffer) return;
     if (mode === "detecting") {
-      return this.finalizeReasoning() + this.pushTextDelta(buffered);
+      yield* this.finalizeReasoning();
+      yield this.pushTextDelta(buffer);
+      return;
     }
-    let out = "";
-    const split = splitLeadingThinkBlock(buffered);
-    if (split) {
-      if (split.reasoning) out += this.pushReasoningDelta(split.reasoning) + this.finalizeReasoning();
-      if (split.answer) out += this.pushTextDelta(split.answer);
-      return out;
+    const reasoning = split?.reasoning ?? stripLeadingThinkOpenTag(buffer) ?? buffer;
+    if (reasoning) {
+      yield this.pushReasoningDelta(reasoning);
+      yield* this.finalizeReasoning();
     }
-    const reasoning = stripLeadingThinkOpenTag(buffered) ?? buffered;
-    if (reasoning) out += this.pushReasoningDelta(reasoning) + this.finalizeReasoning();
-    return out;
+    if (split?.answer) yield this.pushTextDelta(split.answer);
   }
 
   pushReasoningDelta(delta) {
@@ -1122,8 +1113,8 @@ export class ResponsesSseTranslator {
     });
   }
 
-  finalizeReasoning() {
-    if (!this.reasoning.added || this.reasoning.done) return "";
+  *finalizeReasoning() {
+    if (!this.reasoning.added || this.reasoning.done) return;
     const outputIndex = this.reasoning.outputIndex ?? 0;
     const item = {
       id: this.reasoning.itemId,
@@ -1133,26 +1124,25 @@ export class ResponsesSseTranslator {
     };
     this.outputItems.push([outputIndex, item]);
     this.reasoning.done = true;
-    let out = sseEvent("response.reasoning_summary_text.done", {
+    yield sseEvent("response.reasoning_summary_text.done", {
       type: "response.reasoning_summary_text.done",
       item_id: this.reasoning.itemId,
       output_index: outputIndex,
       summary_index: 0,
       text: this.reasoning.text,
     });
-    out += sseEvent("response.reasoning_summary_part.done", {
+    yield sseEvent("response.reasoning_summary_part.done", {
       type: "response.reasoning_summary_part.done",
       item_id: this.reasoning.itemId,
       output_index: outputIndex,
       summary_index: 0,
       part: { type: "summary_text", text: this.reasoning.text },
     });
-    out += sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
-    return out;
+    yield sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
   }
 
-  finalizeText() {
-    if (!this.text.added || this.text.done) return "";
+  *finalizeText() {
+    if (!this.text.added || this.text.done) return;
     const outputIndex = this.text.outputIndex ?? 0;
     const item = {
       id: this.text.itemId,
@@ -1163,26 +1153,24 @@ export class ResponsesSseTranslator {
     };
     this.outputItems.push([outputIndex, item]);
     this.text.done = true;
-    let out = sseEvent("response.output_text.done", {
+    yield sseEvent("response.output_text.done", {
       type: "response.output_text.done",
       item_id: this.text.itemId,
       output_index: outputIndex,
       content_index: 0,
       text: this.text.text,
     });
-    out += sseEvent("response.content_part.done", {
+    yield sseEvent("response.content_part.done", {
       type: "response.content_part.done",
       item_id: this.text.itemId,
       output_index: outputIndex,
       content_index: 0,
       part: { type: "output_text", text: this.text.text, annotations: [] },
     });
-    out += sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
-    return out;
+    yield sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
   }
 
-  finalizeTools() {
-    let out = "";
+  *finalizeTools() {
     for (const [chatIndex, state] of [...this.tools.entries()].sort((a, b) => a[0] - b[0])) {
       if (state.done) continue;
       if (!state.added) {
@@ -1191,7 +1179,7 @@ export class ResponsesSseTranslator {
         if (!state.name) state.name = "unknown_tool";
         state.outputIndex = this.nextOutputIndex++;
         state.itemId = `${this.customTools.has(state.name) ? "ctc_" : "fc_"}${state.callId}`;
-        out += sseEvent("response.output_item.added", {
+        yield sseEvent("response.output_item.added", {
           type: "response.output_item.added",
           output_index: state.outputIndex,
           item: this.customTools.has(state.name)
@@ -1205,7 +1193,7 @@ export class ResponsesSseTranslator {
         : { id: state.itemId, type: "function_call", status: "completed", call_id: state.callId, name: state.name, arguments: state.arguments };
       state.done = true;
       this.outputItems.push([state.outputIndex ?? 0, item]);
-      out += isCustom
+      yield isCustom
         ? sseEvent("response.custom_tool_call_input.delta", {
             type: "response.custom_tool_call_input.delta",
             item_id: state.itemId,
@@ -1219,9 +1207,8 @@ export class ResponsesSseTranslator {
             output_index: state.outputIndex ?? 0,
             arguments: state.arguments,
           });
-      out += sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: state.outputIndex ?? 0, item });
+      yield sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: state.outputIndex ?? 0, item });
     }
-    return out;
   }
 
   completedOutputItems() {
@@ -1243,21 +1230,24 @@ export class ResponsesSseTranslator {
   // Close every open item, then response.completed + a literal [DONE].
   // Idempotent.
   finish() {
-    if (this.finished) return "";
+    return [...this.finishFrames()].join("");
+  }
+
+  *finishFrames() {
+    if (this.finished) return;
     this.finished = true;
-    let out = this.start();
-    out += this.flushInlineThinkAtBoundary();
-    out += this.finalizeReasoning();
-    out += this.finalizeText();
-    out += this.finalizeTools();
+    if (!this.started) yield this.start();
+    yield* this.flushInlineThinkAtBoundary();
+    yield* this.finalizeReasoning();
+    yield* this.finalizeText();
+    yield* this.finalizeTools();
 
     const status = this.finishReason === "length" ? "incomplete" : "completed";
     const response = this.baseResponse(status, this.completedOutputItems());
     if (status === "incomplete") response.incomplete_details = { reason: "max_output_tokens" };
     copyResponseRequestFields(response, this.request);
-    out += sseEvent("response.completed", { type: "response.completed", response });
-    out += "data: [DONE]\n\n";
-    return out;
+    yield sseEvent("response.completed", { type: "response.completed", response });
+    yield "data: [DONE]\n\n";
   }
 
   // An upstream failure mid-stream ends the turn with response.failed; no

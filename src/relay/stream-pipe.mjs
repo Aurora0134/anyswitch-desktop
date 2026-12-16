@@ -18,7 +18,8 @@
 //   - The retry loop latches the 502 fault exactly once, at exhaustion; a
 //     departed client records an abort instead of a fault.
 
-import { OpenAIStreamGuard, UPSTREAM_INCOMPLETE_CODE } from "./openai-stream-guard.mjs";
+import { DownstreamClosed, endStream, memoryContext, readStream, writeStream } from "./stream-flow.mjs";
+import { OpenAIStreamGuard, StreamLimitError, UPSTREAM_INCOMPLETE_CODE } from "./openai-stream-guard.mjs";
 import { StreamTranslator, SSEParser, sseEvent } from "./stream.mjs";
 import { ResponsesSseTranslator } from "./responses-translate.mjs";
 import { computeRetryDelay } from "../shared/keepalive-backoff.mjs";
@@ -132,7 +133,11 @@ export function appendFailoverContext(result, attemptedMembers) {
 //            needs id/created/model on every chunk, so the guard repairs
 //            genuine gaps before forwarding. null (default) leaves the
 //            stream byte-identical for every other client.
-export async function pipeGuardedStream(res, upstreamBody, { format, wireId, responsesCtx, onTier = false, tracker = null, abortController = null, fillChunkEnvelope = null, resumeState = null }) {
+export async function pipeGuardedStream(res, upstreamBody, {
+  format, wireId, responsesCtx, onTier = false, tracker = null, abortController = null,
+  fillChunkEnvelope = null, resumeState = null, drainTimeoutMs, readTimeoutMs = 180_000, logger, limits,
+}) {
+  abortController ??= new AbortController();
   const isOpenAI = format === "openai";
   const isResponses = format === "responses";
   // A resume re-enters this function for the same logical response. The
@@ -142,6 +147,11 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
   // The guard's chunk envelope likewise survives, so the upstream's second
   // generation cannot change id/created/model mid-stream.
   const guard = new OpenAIStreamGuard({
+    captureShadow: onTier,
+    retainOutput: isResponses,
+    retainedBytes: resumeState?.retainedBytes ?? 0,
+    limits,
+    onUsage: isOpenAI ? usage => { usageExtracted = usage; } : null,
     fillChunkEnvelope,
     envelopeSeed: resumeState?.envelope ?? null,
     // Calls the client already has from earlier segments: the guard drops a
@@ -161,7 +171,6 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
   // Set when the verdict is "resume": the response stays open so the next
   // upstream attempt can append its output to the same SSE stream.
   let heldOpenForResume = false;
-  let sseBuffer = ""; // OpenAI passthrough: raw-line buffer for usage extraction
   // Last bytes written to the client (OpenAI passthrough only). A later segment
   // of the same response must not be spliced into an event the previous one
   // left unterminated; see closeOpenEvent.
@@ -173,12 +182,16 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
   // in-flight read — that rejected promise escaped the old try/catch, surfaced
   // as an unhandledRejection, and killed the relay process the moment a client
   // pressed ESC mid-stream. Bodies without getReader (async-generator mocks,
-  // node streams) keep the for-await path below.
+  // node streams) use the same deadlines via their iterator.
   const streamReader = typeof upstreamBody?.getReader === "function" ? upstreamBody.getReader() : null;
 
+  const iterator = streamReader ? null : upstreamBody[Symbol.asyncIterator]?.() ?? upstreamBody[Symbol.iterator]();
+  let upstreamDone = false;
   const cancelUpstream = () => {
+    if (upstreamDone) return;
+    upstreamDone = true;
     try {
-      const pending = (streamReader ?? upstreamBody)?.cancel?.();
+      const pending = streamReader ? streamReader.cancel() : iterator.return?.();
       pending?.catch?.(() => {}); // a refused cancel is never fatal
     } catch {
       // stream body might not support cancel or already closed
@@ -194,8 +207,8 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
     // the writableEnded check below).
     if (!res.writableEnded) {
       clientAborted = true;
+      abortController.abort();
       cancelUpstream();
-      if (isOpenAI) tracker?.recordEnd({ aborted: true, usage: usageExtracted });
     }
   };
 
@@ -221,10 +234,12 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
   // the caller before emit, never inside it — on the pre-content hold the pass
   // verdict flushes the turn through emit without a recordFirstChunk, exactly
   // as the original copy did.
-  const emit = (text) => {
+  const output = { signal: abortController?.signal, logger, drainTimeoutMs };
+  const write = (text) => writeStream(res, text, output);
+  const emit = async (text) => {
     if (!text) return;
     commit();
-    res.write(text);
+    await write(text);
     wireTail = (wireTail + text).slice(-8);
   };
 
@@ -235,98 +250,60 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
   // second data line of it: exactly the multi-JSON payload that kills strict
   // clients with "Unexpected non-whitespace character after JSON". Closing the
   // event first costs one blank line and keeps every later frame its own event.
-  const closeOpenEvent = () => {
+  const closeOpenEvent = async () => {
     if (!wireTail) return;
     if (wireTail.endsWith("\n\n") || wireTail.endsWith("\r\n\r\n")) return;
-    emit("\n");
+    await emit("\n");
   };
 
   // Anthropic: parse + translate guarded text; only real translated events
   // count as a first chunk.
-  const feed = (text) => {
+  const feed = async (text) => {
     if (!text) return;
     for (const parsed of parser.push(text)) {
       if (parsed?.usage) usageExtracted = parsed.usage;
-      const events = translator.chunk(parsed);
-      if (events.length > 0) {
+      const frames = isResponses ? translator.chunkFrames(parsed) : [translator.chunk(parsed)];
+      for (const events of frames) {
+        if (!events) continue;
         markFirstChunk();
         commit();
-        res.write(events);
+        await write(events);
       }
     }
   };
 
-  // OpenAI passthrough only: scan raw decoded lines for a usage payload,
-  // including bytes the guard still holds.
-  const processSseLine = (line) => {
-    if (!line.startsWith("data:")) return;
-    const data = line.slice(5).trim();
-    if (!data || data === "[DONE]") return;
-    if (data.includes('"usage"')) {
-      try {
-        const parsed = JSON.parse(data);
-        if (parsed && parsed.usage) {
-          usageExtracted = parsed.usage;
-        }
-      } catch {
-        // ignore parsing error for metrics extraction
-      }
-    }
-  };
-
-  const processChunk = (chunk) => {
-    const text = decoder.decode(chunk, { stream: true });
-
+  // The guard observes usage even on held lines. Keep only one copy of a
+  // partial SSE line, so its size check also covers the metrics path.
+  const processChunk = async (text) => {
     if (isOpenAI) {
-      // Buffer and process complete lines across TCP packet boundaries
-      sseBuffer += text;
-      let newlineIdx;
-      while ((newlineIdx = sseBuffer.indexOf("\n")) !== -1) {
-        const line = sseBuffer.slice(0, newlineIdx).replace(/\r$/, "");
-        sseBuffer = sseBuffer.slice(newlineIdx + 1);
-        processSseLine(line);
-      }
       const safe = guard.chunk(text);
       if (safe) markFirstChunk();
-      emit(safe);
+      await emit(safe);
     } else {
       const guarded = guard.chunk(text);
-      feed(guarded);
+      await feed(guarded);
     }
   };
 
-  try {
-    if (streamReader) {
-      for (;;) {
-        if (clientAborted || abortController?.signal?.aborted) break;
-        // A concurrent cancelUpstream() resolves this pending read with
-        // done:true, so the loop exits promptly on client abort.
-        const { done, value } = await streamReader.read();
-        if (done) break;
-        processChunk(value);
+  const forward = async () => {
+    while (!clientAborted && !abortController.signal.aborted) {
+      const { done, value } = await readStream(streamReader, iterator, abortController.signal, readTimeoutMs);
+      if (done) {
+        upstreamDone = true;
+        break;
       }
-    } else {
-      for await (const chunk of upstreamBody) {
-        if (clientAborted || abortController?.signal?.aborted) break;
-        processChunk(chunk);
-      }
+      await processChunk(decoder.decode(value, { stream: true }));
     }
 
     const flushTail = decoder.decode();
-    if (flushTail) {
-      if (isOpenAI) {
-        sseBuffer += flushTail;
-        const safeTail = guard.chunk(flushTail);
-        if (safeTail) markFirstChunk();
-        emit(safeTail);
-      } else {
-        const guarded = guard.chunk(flushTail);
-        feed(guarded);
+    if (flushTail) await processChunk(flushTail);
+    if (isOpenAI && guard.partial.startsWith("data:") && guard.partial.includes('"usage"')) {
+      try {
+        const parsed = JSON.parse(guard.partial.slice(5));
+        if (parsed?.usage) usageExtracted = parsed.usage;
+      } catch {
+        // An incomplete last line may contain no usable metrics.
       }
-    }
-    if (isOpenAI && sseBuffer.trim().length > 0) {
-      processSseLine(sseBuffer.replace(/\r$/, ""));
-      sseBuffer = "";
     }
 
     if (clientAborted || abortController?.signal?.aborted) {
@@ -355,19 +332,20 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
     }
 
     // Anthropic: pass / error both release the withheld terminator tail first.
-    if (!isOpenAI && verdict.tail) feed(verdict.tail);
+    if (!isOpenAI && verdict.tail) await feed(verdict.tail);
 
     // 3. Normal healthy stream completion
     if (verdict.action === "pass") {
       if (isOpenAI) {
         commit();
-        emit(verdict.tail);
+        await emit(verdict.tail);
         tracker?.recordEnd({ usage: usageExtracted });
       } else {
-        const finalEvents = translator.finish();
-        if (finalEvents.length > 0) {
+        const frames = isResponses ? translator.finishFrames() : [translator.finish()];
+        for (const finalEvents of frames) {
+          if (!finalEvents) continue;
           commit();
-          res.write(finalEvents);
+          await write(finalEvents);
         }
       }
       return { outcome: "ok", committed, usage: usageExtracted };
@@ -394,7 +372,7 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
       guard.resumeShadow() !== null;
     if (canResume) {
       heldOpenForResume = true;
-      closeOpenEvent();
+      await closeOpenEvent();
       return {
         outcome: "resume",
         reason: verdict.reason,
@@ -405,7 +383,7 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
         // Everything the next attempt must inherit to look like the same
         // response: the translator (open content blocks, no second
         // message_start) and the guard's chunk envelope.
-        resumeState: { translator, envelope: guard.envelope },
+        resumeState: { translator, envelope: guard.envelope, retainedBytes: guard.retainedBytes },
         usage: usageExtracted,
         // The verdict's three-slot error is unused while the resume succeeds,
         // but if the budget runs out it is what the client ends up reading.
@@ -419,8 +397,8 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
     // client-side, and the panel sees a 502 instead of a healthy-looking
     // completion.
     if (isOpenAI) {
-      closeOpenEvent();
-      emit(verdict.errorLine);
+      await closeOpenEvent();
+      await emit(verdict.errorLine);
       const message = verdict.error?.error?.message || "the upstream stream ended malformed after content was delivered";
       if (verdict.truncated) {
         tracker?.recordEnd({ status: 502, error: { status: 502, message }, usage: usageExtracted });
@@ -457,7 +435,7 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
       if (verdict.truncated) {
         tracker?.recordEnd?.({ status: 502, error: { status: 502, message: errorMessage }, usage: usageExtracted });
       }
-    res.write(isResponses
+    await write(isResponses
       ? translator.fail(errorMessage, errorType, errorCode)
       : sseEvent("error", errorBody(errorType, errorMessage, errorCode)));
     if (verdict.truncated) {
@@ -467,10 +445,34 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
       return { outcome: "terminal", committed, error: errorMessage, usage: usageExtracted };
     }
     return { outcome: "ok", committed, usage: usageExtracted };
-  } catch (streamErr) {
+  };
+
+  const onStreamError = async (streamErr) => {
+    if (streamErr instanceof DownstreamClosed) throw streamErr;
     if (clientAborted || abortController?.signal?.aborted) {
       if (isOpenAI) tracker?.recordEnd({ aborted: true, usage: usageExtracted });
       return { outcome: "terminal", committed, clientAborted: true, usage: usageExtracted };
+    }
+
+    // Replaying the same oversized response would repeat the allocation.
+    // A previous attempt may already have committed headers on this socket.
+    if (streamErr instanceof StreamLimitError) {
+      cancelUpstream();
+      const message = streamErr.message;
+      const code = UPSTREAM_INCOMPLETE_CODE;
+      const body = isOpenAI || isResponses
+        ? openAIError("api_error", message, code)
+        : errorBody("api_error", message, code);
+      if (!res.headersSent) {
+        sendJson(res, 502, body);
+      } else {
+        commit();
+        await closeOpenEvent();
+        await write(isOpenAI ? `data: ${JSON.stringify(body)}\n\n`
+          : isResponses ? translator.fail(message, "api_error", code) : sseEvent("error", body));
+      }
+      if (isOpenAI) tracker?.recordEnd({ status: 502, error: { status: 502, message }, usage: usageExtracted });
+      return { outcome: "terminal", committed, reason: "stream_limit", error: message, usage: usageExtracted };
     }
 
     // Upstream died before any content was delivered -> retryable candidate
@@ -487,7 +489,7 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
     // exactly as for the verdict-path resume above.
     if (onTier === true && guard.resumeShadow() !== null) {
       heldOpenForResume = true;
-      closeOpenEvent();
+      await closeOpenEvent();
       return {
         outcome: "resume",
         reason: "stream_error_after_content",
@@ -495,7 +497,7 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
         shadow: guard.resumeShadow(),
         // Everything the next attempt must inherit to look like the same
         // response, same as the verdict-path resume.
-        resumeState: { translator, envelope: guard.envelope },
+        resumeState: { translator, envelope: guard.envelope, retainedBytes: guard.retainedBytes },
         usage: usageExtracted,
         // Only read if the budget runs out: the loop's exhaustion path swaps
         // in the resume-exhausted wording but keeps this frame's code (502).
@@ -509,30 +511,37 @@ export async function pipeGuardedStream(res, upstreamBody, { format, wireId, res
     // so it carries the same 502.
     if (isOpenAI) {
       tracker?.recordEnd({ status: 502, error: { status: 502, message: streamErr?.message || "upstream stream error" }, usage: usageExtracted });
-      try {
-        closeOpenEvent();
-        res.write(`data: ${JSON.stringify(openAIError("api_error", "the upstream stream failed mid-response", UPSTREAM_INCOMPLETE_CODE))}\n\n`);
-      } catch {
-        // socket already gone
-      }
+      await closeOpenEvent();
+      await write(`data: ${JSON.stringify(openAIError("api_error", "the upstream stream failed mid-response", UPSTREAM_INCOMPLETE_CODE))}\n\n`);
       return { outcome: "terminal", committed, error: streamErr };
     }
     commit();
-    res.write(isResponses
+    await write(isResponses
       ? translator.fail("the upstream stream failed mid-response", "api_error", UPSTREAM_INCOMPLETE_CODE)
       : sseEvent("error", errorBody("api_error", "the upstream stream failed mid-response", UPSTREAM_INCOMPLETE_CODE)));
     return { outcome: "terminal", committed, error: "the upstream stream failed mid-response", usage: usageExtracted };
+  };
+
+  try {
+    return await forward().catch(onStreamError);
+  } catch (err) {
+    if (!(err instanceof DownstreamClosed)) throw err;
+    clientAborted = true;
+    if (!res.destroyed) res.destroy();
+    if (isOpenAI) tracker?.recordEnd({ aborted: true, usage: usageExtracted });
+    return { outcome: "terminal", committed, clientAborted: true, usage: usageExtracted };
   } finally {
     res.removeListener("close", onResClose);
     // Belt-and-braces upstream teardown for early exits (client abort, stream
     // error). On normal completion the stream is already closed and this
     // resolves as a no-op.
     cancelUpstream();
+    streamReader?.releaseLock?.();
     // A resume hands the still-open response back to the keep-alive loop: the
     // client's connection must survive so the continued output can be appended
     // to the same SSE stream. Every other path (ok / terminal / retryable)
     // closes the response here, exactly as before.
-    if (committed && !heldOpenForResume) {
+    if (committed && !heldOpenForResume && !clientAborted && !res.destroyed) {
       res.end();
     }
   }
@@ -756,7 +765,7 @@ export async function runStreamWithKeepAlive(res, channel) {
               logger?.warn?.(`keep-alive: ${logLabel}${identity} failed${settleDetail} (last: upstream status ${result.status})`);
             }
           }
-          channel.onTerminalResult(appendFailoverContext(result, memberIndex + 1), member);
+          await channel.onTerminalResult(appendFailoverContext(result, memberIndex + 1), member);
           return;
         }
 
@@ -904,7 +913,13 @@ export async function runStreamWithKeepAlive(res, channel) {
   // nothing was exhausted, so an empty upstream must not pollute the metric.
   if (attemptsUsed > 1) tracker?.noteKeepAliveExhausted?.();
   channel.onExhaustedLog?.(message, lastOutcome, retryCtx, lastIdentity);
-  channel.sendExhausted(message, lastOutcome);
+  await channel.sendExhausted(message, lastOutcome);
+}
+
+function streamFaultDetail(res, outcome, message) {
+  return outcome.reason === "stream_limit"
+    ? `stream stopped: ${message}, ${memoryContext(res)}`
+    : `stream fault after content was delivered: ${message}`;
 }
 
 // ── Channel descriptors ────────────────────────────────────────────────────
@@ -934,8 +949,8 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
     onMemberEnd,
     logLabel: "request",
     pipe: (result, keepAliveConfig, resumeState = null) => {
-      const onTier = keepAliveConfig?.mode === "on";
-      return pipeGuardedStream(res, result.stream, { format: "openai", onTier, tracker, abortController, fillChunkEnvelope, resumeState });
+      const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
+      return pipeGuardedStream(res, result.stream, { logger, format: "openai", onTier, tracker, abortController, fillChunkEnvelope, resumeState });
     },
     onCallError: (err) => {
       tracker?.recordEnd({ status: 500, error: { status: 500, message: err.message } });
@@ -955,12 +970,7 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
         // byte — and this terminal result is a later attempt's answer on the
         // same response. The wire can no longer carry a status line, so the
         // definitive error must ride an SSE error line.
-        try {
-          res.write(`data: ${JSON.stringify(result.body)}\n\n`);
-        } catch {
-          // socket already gone
-        }
-        res.end();
+        return endStream(res, `data: ${JSON.stringify(result.body)}\n\n`, abortController, logger);
       } else {
         sendJson(res, result.status, result.body);
       }
@@ -974,7 +984,7 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
         if (detail) logger?.info?.(`keep-alive: request${identity} recovered${detail}`);
       }
       if (outcome.outcome === "terminal" && outcome.error) {
-        logger?.warn?.(`request${identity} stream fault after content was delivered: ${outcome.error}`);
+        logger?.warn?.(`request${identity} ${streamFaultDetail(res, outcome, outcome.error)}`);
       }
     },
     exhaustedMessage: (lastOutcome, retryCtx) => {
@@ -1007,13 +1017,7 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
         // the client holds partial output and must be able to tell this fault
         // apart from a generic upstream error.
         const code = lastOutcome?.error?.error?.code ?? null;
-        try {
-          res.write(`data: ${JSON.stringify(openAIError("api_error", message, code))}\n\n`);
-        } catch {
-          // socket already gone
-        }
-        res.end();
-        return;
+        return endStream(res, `data: ${JSON.stringify(openAIError("api_error", message, code))}\n\n`, abortController, logger);
       }
       const retryableReason = lastOutcome?.reason;
       if (retryableReason && retryableReason !== "empty_stream" && retryableReason !== "stream_error_before_content" && lastOutcome.error) {
@@ -1051,14 +1055,8 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
 // onMemberSuccess contract as the other channels.
 export function responsesStreamChannel({ res, tracker, abortController, deps, agentId, responsesCtx, originalBody = null, callUpstream, callUpstreams, shouldFailover, onMemberSuccess, onMemberFault, onMemberBegin, onMemberEnd }) {
   const logger = deps?.logger;
-  const writeFailedFrame = (message, type, code = null) => {
-    try {
-      res.write(new ResponsesSseTranslator(responsesCtx).fail(message, type, code));
-    } catch {
-      // socket already gone
-    }
-    res.end();
-  };
+  const writeFailedFrame = (message, type, code = null) =>
+    endStream(res, new ResponsesSseTranslator(responsesCtx).fail(message, type, code), abortController, logger);
   return {
     deps,
     agentId,
@@ -1076,8 +1074,8 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
     onMemberEnd,
     logLabel: "responses request",
     pipe: (result, keepAliveConfig, resumeState = null) => {
-      const onTier = keepAliveConfig?.mode === "on";
-      return pipeGuardedStream(res, result.stream, { format: "responses", responsesCtx, onTier, tracker, abortController, resumeState });
+      const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
+      return pipeGuardedStream(res, result.stream, { logger, format: "responses", responsesCtx, onTier, tracker, abortController, resumeState });
     },
     onCallError: (err) => {
       tracker?.recordEnd({ status: 500, error: { status: 500, message: err.message } });
@@ -1092,7 +1090,7 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
         tracker?.recordEnd({ status: result.status, usage: result.body?.usage });
       }
       if (res.headersSent) {
-        writeFailedFrame(result.body?.error?.message || "Error", result.body?.error?.type);
+        return writeFailedFrame(result.body?.error?.message || "Error", result.body?.error?.type);
       } else {
         sendJson(res, result.status, result.body);
       }
@@ -1111,7 +1109,7 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
         // Terminal fault: a mid-stream failure after content was committed.
         const message = typeof outcome.error === "string" ? outcome.error : outcome.error?.message || "the upstream stream failed";
         tracker?.recordEnd?.({ status: 502, error: { status: 502, message }, usage: outcome.usage });
-        logger?.warn?.(`responses request${identity} stream fault after content was delivered: ${message}`);
+        logger?.warn?.(`responses request${identity} ${streamFaultDetail(res, outcome, message)}`);
       }
     },
     exhaustedMessage: (lastOutcome, retryCtx) => {
@@ -1140,8 +1138,7 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
         // A spent resume budget still reports the upstream-incomplete code: the
         // client holds partial output and must be able to tell this fault apart
         // from a generic upstream error (same contract as the Anthropic channel).
-        writeFailedFrame(message, "api_error", lastOutcome?.error?.error?.code ?? null);
-        return;
+        return writeFailedFrame(message, "api_error", lastOutcome?.error?.error?.code ?? null);
       }
       const retryableReason = lastOutcome?.reason;
       if (retryableReason && retryableReason !== "empty_stream" && retryableReason !== "stream_error_before_content" && lastOutcome.error) {
@@ -1192,8 +1189,8 @@ export function anthropicStreamChannel({ res, tracker, abortController, deps, ag
     onMemberEnd,
     logLabel,
     pipe: (result, keepAliveConfig, resumeState = null) => {
-      const onTier = keepAliveConfig?.mode === "on";
-      return pipeGuardedStream(res, result.stream, { format: "anthropic", wireId: result.wireId, onTier, tracker, abortController, resumeState });
+      const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
+      return pipeGuardedStream(res, result.stream, { logger, format: "anthropic", wireId: result.wireId, onTier, tracker, abortController, resumeState });
     },
     onCallError: (err) => {
       tracker?.recordEnd({ error: { status: 500, message: err?.message || "relay error" } });
@@ -1217,12 +1214,7 @@ export function anthropicStreamChannel({ res, tracker, abortController, deps, ag
         // An earlier attempt already committed the SSE headers; the
         // definitive error must ride an `event: error` frame instead of a
         // status line the wire can no longer carry.
-        try {
-          res.write(sseEvent("error", result.body));
-        } catch {
-          // socket already gone
-        }
-        res.end();
+        return endStream(res, sseEvent("error", result.body), abortController, logger);
       } else {
         sendJson(res, result.status, result.body);
       }
@@ -1240,7 +1232,7 @@ export function anthropicStreamChannel({ res, tracker, abortController, deps, ag
       } else {
         // Terminal fault: a mid-stream failure after content was committed.
         tracker?.recordEnd?.({ status: 502, error: { status: 502, message: outcome.error || "the upstream stream failed" }, usage: outcome.usage });
-        logger?.warn?.(`${logLabel}${identity} stream fault after content was delivered: ${outcome.error || "the upstream stream failed"}`);
+        logger?.warn?.(`${logLabel}${identity} ${streamFaultDetail(res, outcome, outcome.error || "the upstream stream failed")}`);
       }
     },
     exhaustedMessage: anthropicExhaustedMessage,
@@ -1259,12 +1251,7 @@ export function anthropicStreamChannel({ res, tracker, abortController, deps, ag
       if (res.headersSent) {
         // The headers are already on the wire, so the definitive error must
         // ride an `event: error` SSE frame instead of a 5xx status line.
-        try {
-          res.write(sseEvent("error", errorBody("api_error", message, code)));
-        } catch {
-          // socket already gone
-        }
-        res.end();
+        return endStream(res, sseEvent("error", errorBody("api_error", message, code)), abortController, logger);
       } else {
         sendJson(res, 502, errorBody("api_error", message, code));
       }

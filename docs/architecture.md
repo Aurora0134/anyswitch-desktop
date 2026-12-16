@@ -102,6 +102,16 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/relay/stream.mjs` — SSE 流翻译（纯状态机）：把上游 OpenAI `chat.completion.chunk` 流翻译为 Anthropic Messages SSE 事件序列。
 - `src/relay/openai-stream-guard.mjs` — OpenAI 流式响应守卫（坏流过滤、孤儿 tool_call 拦截、reasoning 字段即时放行）；可选的信封补齐（`fillChunkEnvelope`，仅 grok 开启）为缺 `id`/`created`/`model` 的数据块补字段并回显首值。
 
+### 模型流的资源限制
+
+三种协议共用 [转发管线](../src/relay/stream-pipe.mjs) 和 [读写控制](../src/relay/stream-flow.mjs)。客户端写缓冲达到高水位时，中继暂停读取上游，等缓冲排空后再继续。Responses 的结束事件依次生成和发送，大帧分段写入，同一事件的内容和顺序保持不变。
+
+- 等待客户端排空超过 60 秒，中继取消上游并关闭本次连接，不重试。客户端断开或取消会立即终止等待。
+- 单次等待上游数据超过 180 秒，按断流处理，沿用请求的保活和重试配置。等待客户端期间不计上游空闲时间。
+- [流式守卫](../src/relay/openai-stream-guard.mjs) 按 UTF-8 字节计量。单行上限 4 MiB，首字前暂存、待判定思考标签前缀和单个未完成工具调用的暂存各限 8 MiB，工具索引和已完成调用各限 4096 个。
+- 需要保留的正文、推理内容及工具调用帧共用 32 MiB 预算，续接沿用之前的用量。关闭保活后不保留续接副本。Responses 仍需保留完整输出以生成结束事件。上述限制约束单条流中的数据量，进程实际内存还包括对象、序列化与并发请求等开销。
+- 超限即取消上游，不再续接、重试或切换成员。发出响应头之前返回 HTTP 502，之后按当前协议发送错误事件并结束流。
+
 ### relay / 服务层
 - `src/relay/handler.mjs` — Anthropic 路径请求处理器：恒定时间 token 鉴权 → 加载 store → 档位映射接管预检（仅 Claude 端点、仅严格解析已拒的档位名）→ 解包 wire ID → generation 校验 → 解密凭据 → 协议转换 → fallback URL 列表发上游；除该预检外全程 fail-closed。两条请求路径（本模块与原生路径处理器）在凭据取不到时都会落一条带端点名、原因分类与耗时的 error 日志，并把这次失败计入 relay 自检——客户端只看到一句泛化的 502，日志不含任何密钥材料。
 - `src/relay/openai-handler.mjs` — OpenAI 原生路径处理器：`/v1/models` 与 `/chat/completions` 直通到 OpenAI 兼容上游（不做协议翻译）。

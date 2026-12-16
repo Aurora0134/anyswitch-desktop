@@ -108,6 +108,28 @@ const THINK_ONLY_MESSAGE =
 // line is swallowed instead of forwarded.
 const PER_CALL_HOLD_TOOL_ARGS = true;
 
+// UTF-8 byte limits on pending data, not a cap on the lifetime of a stream.
+// Tool frames also count against the retained budget (validation, replay and
+// translation all keep their arguments). Bound collection sizes independently.
+const RETAINED_FIELDS = ["content", ...REASONING_FIELDS];
+const DEFAULT_LIMITS = {
+  lineBytes: 4 * 1024 * 1024,
+  holdBytes: 8 * 1024 * 1024,
+  retainedBytes: 32 * 1024 * 1024,
+  toolCalls: 4096,
+};
+
+export class StreamLimitError extends Error {
+  constructor(kind, max) {
+    super(`relay stream exceeded the ${kind} limit (${max})`);
+  }
+}
+
+function checkLimit(kind, size, max) {
+  if (size > max) throw new StreamLimitError(kind, max);
+  return size;
+}
+
 function streamError(message, code = null) {
   const error = { type: ERROR_TYPE, message };
   if (code !== null && code !== undefined) error.code = code;
@@ -247,7 +269,17 @@ function rewriteDataLine(line, parsed, envelope, thinkingTouched = false) {
 }
 
 export class OpenAIStreamGuard {
-  constructor({ fillChunkEnvelope = null, envelopeSeed = null, priorCalls = [] } = {}) {
+  constructor({
+    fillChunkEnvelope = null, envelopeSeed = null, priorCalls = [], captureShadow = true,
+    retainOutput = false, limits, retainedBytes = 0, onUsage = null,
+  } = {}) {
+    this.captureShadow = captureShadow;
+    this.retainOutput = retainOutput || captureShadow;
+    this.limits = { ...DEFAULT_LIMITS, ...limits };
+    this.onUsage = onUsage;
+    this.retainedBytes = retainedBytes;
+    this.partialBytes = 0;
+    this.heldBytes = 0;
     // Chunk-envelope repair state (null = off). Only the OpenAI passthrough
     // channel enables it, and only for grok; see the header note. The request
     // model is the fallback for a stream that never names a model itself, and
@@ -290,6 +322,7 @@ export class OpenAIStreamGuard {
     // finished before the cut; forwarding it would run the tool twice. Same
     // name + same arguments = the same call, dropped on sight.
     this.priorCalls = Array.isArray(priorCalls) ? priorCalls.map((c) => ({ ...c })) : [];
+    this.priorCallCount = this.priorCalls.length;
     // The tool call whose arguments are still streaming. Held per call: the
     // deltas the client has not seen yet. One open call at a time — a turn
     // that interleaves two open calls is malformed upstream behaviour, and
@@ -299,9 +332,6 @@ export class OpenAIStreamGuard {
     // the next blank line belongs to that frame and must not be forwarded on
     // its own (the separator is re-attached on release).
     this.frameBlankHeld = false;
-    // The last open call that was dropped for being incomplete: the verdict
-    // needs to know a call was cut even though its bytes never left the guard.
-    this.droppedOpenCall = null;
     this.sawDone = false; // a [DONE] terminator line was seen
     this.sawFinishReason = false; // a choice carried a finish_reason
     // An in-stream error frame was seen before the turn legitimately
@@ -321,15 +351,40 @@ export class OpenAIStreamGuard {
   // Feed decoded upstream text; returns the text safe to forward now.
   chunk(text) {
     if (this.finished) return "";
-    this.partial += text;
     let out = "";
-    let nl;
-    while ((nl = this.partial.indexOf("\n")) !== -1) {
-      const line = this.partial.slice(0, nl + 1);
-      this.partial = this.partial.slice(nl + 1);
+    // Scan each new fragment just once, even for a long unterminated line.
+    for (let start = 0; start < text.length;) {
+      const nl = text.indexOf("\n", start);
+      const part = text.slice(start, nl === -1 ? undefined : nl + 1);
+      this.partialBytes = checkLimit("SSE line bytes", this.partialBytes + Buffer.byteLength(part), this.limits.lineBytes);
+      if (nl === -1) {
+        this.partial += part;
+        break;
+      }
+      const line = this.partial + part;
+      this.partial = "";
+      this.partialBytes = 0;
       out += this.line(line);
+      start = nl + 1;
     }
     return out;
+  }
+
+  hold(line) {
+    this.heldBytes = checkLimit("pre-content bytes", this.heldBytes + Buffer.byteLength(line), this.limits.holdBytes);
+    this.held += line;
+  }
+
+  holdTool(line) {
+    const open = this.openCall;
+    const frame = withFrameSeparator(line);
+    open.bytes = checkLimit("pending tool bytes", open.bytes + Buffer.byteLength(frame), this.limits.holdBytes);
+    open.withheld += frame;
+    this.frameBlankHeld = true;
+  }
+
+  charge(bytes) {
+    this.retainedBytes = checkLimit("retained bytes", this.retainedBytes + bytes, this.limits.retainedBytes);
   }
 
   line(line) {
@@ -349,7 +404,7 @@ export class OpenAIStreamGuard {
       // Withhold the terminator until the verdict: a rejected stream must
       // not look like a normal completion.
       this.sawDone = true;
-      if (this.holding) this.held += line;
+      if (this.holding) this.hold(line);
       else {
         this.pendingDone = line;
         this.holdBlank = true;
@@ -375,6 +430,7 @@ export class OpenAIStreamGuard {
       return this.holdOrEmit(line);
     }
 
+    if (parsed.usage) this.onUsage?.(parsed.usage);
     const upstreamError = extractUpstreamError(parsed);
     if (upstreamError !== null) {
       // Dropped, never forwarded: the client's SDK fails the whole turn on
@@ -388,6 +444,15 @@ export class OpenAIStreamGuard {
       return "";
     }
 
+    const delta = parsed.choices?.[0]?.delta;
+    if (this.retainOutput && delta) {
+      for (const key of RETAINED_FIELDS) {
+        if (typeof delta[key] === "string") this.charge(Buffer.byteLength(delta[key]));
+      }
+    }
+    if (Array.isArray(parsed.choices) && parsed.choices.some(c => c?.delta?.tool_calls?.length)) {
+      this.charge(Buffer.byteLength(line));
+    }
     const thinkingTouched = this.applyThinkingRepair(parsed);
     this.trackToolCalls(parsed);
     this.trackContent(parsed);
@@ -395,7 +460,7 @@ export class OpenAIStreamGuard {
     // usable, so a first-word failure is still a clean retry; the per-call hold
     // below is orthogonal to it.
     if (this.holding) {
-      this.held += rewriteDataLine(line, parsed, this.envelope, thinkingTouched);
+      this.hold(rewriteDataLine(line, parsed, this.envelope, thinkingTouched));
       if (this.isHealthy(parsed)) {
         this.sawContent = true;
         this.holding = false;
@@ -415,7 +480,7 @@ export class OpenAIStreamGuard {
 
   holdOrEmit(line) {
     if (!this.holding) return line;
-    this.held += line;
+    this.hold(line);
     return "";
   }
 
@@ -436,17 +501,16 @@ export class OpenAIStreamGuard {
   // withheld bytes stay held.
   releaseHeld() {
     let out = "";
-    let partial = "";
     const text = this.held;
     this.held = "";
-    for (let i = 0; i < text.length; i += 1) {
-      partial += text[i];
-      if (text[i] === "\n") {
-        out += this.releaseHeldLine(partial);
-        partial = "";
-      }
+    this.heldBytes = 0;
+    // hold() only receives complete lines. Avoid a rope per character.
+    for (let start = 0; start < text.length;) {
+      const end = text.indexOf("\n", start) + 1;
+      if (!end) break;
+      out += this.releaseHeldLine(text.slice(start, end));
+      start = end;
     }
-    this.held = partial;
     return out;
   }
 
@@ -477,6 +541,7 @@ export class OpenAIStreamGuard {
   // — a completed call is recovered from completedCalls, and an open call's
   // bytes stay with the guard until it closes.
   shadowForward(parsed) {
+    if (!this.captureShadow) return;
     const delta = parsed?.choices?.[0]?.delta;
     if (!delta) return;
     if (typeof delta.content === "string") this.forwardedText += delta.content;
@@ -495,6 +560,9 @@ export class OpenAIStreamGuard {
     if (delta === null || typeof delta !== "object") return false;
     if (typeof delta.content !== "string" || delta.content.length === 0) return false;
     const { text, reasoning } = this.thinkingRepair.push(delta.content);
+    // A reasoning delta can have lifted the pre-content hold already, while
+    // leading whitespace in subsequent text still awaits the opening tag.
+    checkLimit("thinking prefix bytes", Buffer.byteLength(this.thinkingRepair.buffer), this.limits.holdBytes);
     if (reasoning === "" && text === delta.content) return false;
     delta.content = text;
     if (reasoning !== "") {
@@ -541,8 +609,7 @@ export class OpenAIStreamGuard {
       // with it, so the client never sees the call's tail before its args.
       // The frame keeps its blank separator, and the physical one that follows
       // is swallowed (see frameBlankSwallowed).
-      this.openCall.withheld += withFrameSeparator(forward);
-      this.frameBlankHeld = true;
+      this.holdTool(forward);
       // finish_reason proves no further argument deltas are coming, which is
       // what makes an argument-less call whole.
       if (delta?.finish_reason) this.openCall.sawFinish = true;
@@ -570,6 +637,7 @@ export class OpenAIStreamGuard {
       name: hasText(call.function?.name) ? call.function.name : "",
       args: "",
       withheld: "",
+      bytes: 0,
     };
   }
 
@@ -580,8 +648,7 @@ export class OpenAIStreamGuard {
   absorbCallFrame(calls, forward) {
     const open = this.openCall;
     if (open === null) return "";
-    open.withheld += withFrameSeparator(forward);
-    this.frameBlankHeld = true;
+    this.holdTool(forward);
     for (const call of calls) {
       if (call.index !== open.index) continue;
       if (typeof call.function?.arguments === "string") open.args += call.function.arguments;
@@ -619,7 +686,6 @@ export class OpenAIStreamGuard {
     if (!whole) {
       // Dropped: an incomplete call is invisible to the client, so the turn
       // can be resumed instead of poisoning the client's parser.
-      this.droppedOpenCall = open;
       return "";
     }
     // A resumed segment may replay a call the client already has. Drop this
@@ -631,7 +697,10 @@ export class OpenAIStreamGuard {
       this.priorCalls.splice(prior, 1);
       return "";
     }
-    this.completedCalls.push({ id: open.id, name: open.name, args: open.args });
+    if (this.captureShadow) {
+      checkLimit("completed tool count", this.completedCalls.length + this.priorCallCount + 1, this.limits.toolCalls);
+      this.completedCalls.push({ id: open.id, name: open.name, args: open.args });
+    }
     return open.withheld;
   }
 
@@ -663,6 +732,7 @@ export class OpenAIStreamGuard {
           // empty string counts as missing — a "" id/name is as unusable
           // as an absent one, and some upstreams stream "" continuations.
           rec = { firstHadId: hasText(call.id), hasId: false, hasName: false, args: "" };
+          checkLimit("tool count", this.calls.size + 1, this.limits.toolCalls);
           this.calls.set(call.index, rec);
         }
         if (hasText(call.id)) rec.hasId = true;
