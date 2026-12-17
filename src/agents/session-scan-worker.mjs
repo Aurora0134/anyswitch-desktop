@@ -79,7 +79,7 @@ export function createSessionScanOffload({
     failures += 1;
     degradedUntil = Date.now() + reviveCooldownMs;
     logger?.warn?.(
-      `session scan worker unavailable (${failures}), scanning in-process; retry in ${Math.round(reviveCooldownMs / 1000)}s: ${error?.message}`,
+      `session scan worker unavailable (${failures}); retry in ${Math.round(reviveCooldownMs / 1000)}s: ${error?.message}`,
     );
     try {
       worker?.terminate();
@@ -170,6 +170,9 @@ export function createSessionScanOffload({
     scanAll: () => run("all", {}, () => fallback.scanAll()),
     // 单端点扫描（终端会话 ↔ 对话存档绑定、复活兜底）。
     scanAgent: (agentId) => run("agent", { agentId }, () => fallback.scanAgent(agentId)),
+    // 指标读取必须能区分「扫描失败」与「没有会话」。线程不可用时由采集器按未知
+    // 处理，避免在 Relay 或面板主线程上同步重扫整份存档。
+    scanMetrics: (agentId) => run("metrics", { agentId }, () => null),
     // 会话消息读取（会话管理右栏）：adapter 的同步 fs 读取＋parse＋JSON 序列化
     // 全在 worker 里跑——大载荷（百 MB 级 transcript）不许按住面板进程的事件循环。
     // 返回值就是路由修前的响应串（{ ok, messages, turns } 的 JSON 文本），逐字节
@@ -215,6 +218,13 @@ if (!isMainThread) {
           return;
         }
         result = JSON.stringify({ ok: true, messages, turns: buildTurns(messages) });
+      } else if (kind === "metrics") {
+        try {
+          result = await scanner.adapters.get(agentId).scan();
+        } catch {
+          // 例如 SQLite 正被独占，不能把读失败当作空表覆盖已有父子映射。
+          result = null;
+        }
       } else if (kind === "agent") {
         result = await scanner.scanEndpoint(agentId);
       } else {

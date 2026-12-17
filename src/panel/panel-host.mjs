@@ -298,6 +298,8 @@ export async function startPanelHost(options = {}) {
       await close();
     } catch {
       /* already closed */
+    } finally {
+      metricsCollector?.dispose?.();
     }
   };
   if (!desktopMode) {

@@ -1,5 +1,6 @@
 import { exec, spawn } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWriteFile } from "../store/atomic-write.mjs";
 import { DEFAULT_SPARK_WINDOW_POINTS, parseSparkWindowPoints, loadSettings } from "../relay/relay-settings.mjs";
@@ -1233,12 +1234,11 @@ const WORKBUDDY_SESSIONS_DIRNAME = "sessions";
 // 调用方 fail-open，不等于「没有会话」）；返回数组（可为空）＝ 扫描成功。
 async function listWorkbuddySessionMetas(configRoot) {
   if (typeof configRoot !== "string" || configRoot.length === 0) return null;
-  const { readdirSync } = await import("node:fs");
   const metas = [];
   const dir = join(configRoot, WORKBUDDY_SESSIONS_DIRNAME);
   let names;
   try {
-    names = readdirSync(dir);
+    names = await readdir(dir);
   } catch (err) {
     // 目录不存在（还没写过任何注册行）＝合法空表；其余读不出＝未知。
     return err && err.code === "ENOENT" ? [] : null;
@@ -1249,7 +1249,7 @@ async function listWorkbuddySessionMetas(configRoot) {
     if (!/^\d+$/.test(pidText)) continue;
     let record;
     try {
-      record = JSON.parse(readFileSync(join(dir, name), "utf8"));
+      record = JSON.parse(await readFile(join(dir, name), "utf8"));
     } catch {
       continue;
     }
@@ -1296,12 +1296,12 @@ async function listWorkbuddySessionMetas(configRoot) {
 // 三态与注册表同款：projects 根不存在＝合法空表（Map，从没开过会话）；其余读
 // 不出＝null（未知，调用方 fail-open）；单文件 stat 不出按无文件跳过。同名
 // 会话文件理论上只会在唯一的项目目录（cwd 唯一决定目录），万一撞名取更新的。
-function listWorkbuddyConversationActivity(configRoot) {
+async function listWorkbuddyConversationActivity(configRoot) {
   if (typeof configRoot !== "string" || configRoot.length === 0) return null;
   const root = join(configRoot, WORKBUDDY_PROJECTS_DIRNAME);
   let projectDirs;
   try {
-    projectDirs = readdirSync(root, { withFileTypes: true });
+    projectDirs = await readdir(root, { withFileTypes: true });
   } catch (err) {
     return err && err.code === "ENOENT" ? new Map() : null;
   }
@@ -1310,14 +1310,14 @@ function listWorkbuddyConversationActivity(configRoot) {
     if (!projectDir.isDirectory()) continue;
     let entries;
     try {
-      entries = readdirSync(join(root, projectDir.name), { withFileTypes: true });
+      entries = await readdir(join(root, projectDir.name), { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       try {
-        const mtimeMs = statSync(join(root, projectDir.name, entry.name)).mtimeMs;
+        const mtimeMs = (await stat(join(root, projectDir.name, entry.name))).mtimeMs;
         const sessionId = entry.name.slice(0, -6);
         const prev = activity.get(sessionId);
         if (prev === undefined || mtimeMs > prev) activity.set(sessionId, mtimeMs);
@@ -3626,6 +3626,18 @@ export function createAgentMetricsCollector(options = {}) {
   // never list session rows and must not pay session-scan's sqlite/zlib imports
   // for nothing). Tests inject codexSessionLookup / opencodeSessionLookup /
   // zcodeSessionLookup.
+  // 和列表页分开排队，避免全量扫描或载入长对话占住实时指标的读取。
+  let metricsScanHost = null;
+  let disposed = false;
+  async function scanSessionMetas(agentId) {
+    if (!metricsScanHost) {
+      const { createSessionScanOffload } = await import("./session-scan-worker.mjs");
+      if (disposed) return null;
+      metricsScanHost ??= createSessionScanOffload({ logger: options.logger });
+    }
+    return metricsScanHost.scanMetrics(agentId);
+  }
+
   const sessionLookups = {
     codex: options.codexSessionLookup ?? null,
     opencode: options.opencodeSessionLookup ?? null,
@@ -3797,7 +3809,7 @@ export function createAgentMetricsCollector(options = {}) {
       } else {
         const metas = injected !== null
           ? await injected()
-          : await (await import("./session-scan.mjs")).defaultScanner.adapters.get(agentId).scan();
+          : await scanSessionMetas(agentId);
         if (metas === null) scanOk = false;
         else sessions = metas;
       }
@@ -3881,7 +3893,7 @@ export function createAgentMetricsCollector(options = {}) {
       }
       ok = map instanceof Map;
     } else {
-      map = listWorkbuddyConversationActivity(workbuddySessionRoot);
+      map = await listWorkbuddyConversationActivity(workbuddySessionRoot);
       ok = map !== null;
     }
     wbActivitySnapshotCache = { at: now, map: ok ? map : null, ok };
@@ -6956,6 +6968,9 @@ export function createAgentMetricsCollector(options = {}) {
     // 撤掉本 collector 对模块级 WB 注册表反查的接管（测试同进程建多个 collector
     // 会互相覆盖；谁最后创建谁生效，销毁时恢复前一个，防泄漏）。
     dispose: () => {
+      disposed = true;
+      metricsScanHost?.close();
+      metricsScanHost = null;
       if (zcodeRefreshTimer !== null) {
         clearRefreshTimer(zcodeRefreshTimer);
         zcodeRefreshTimer = null;

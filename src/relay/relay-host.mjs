@@ -993,7 +993,7 @@ export async function startResidentRelay(options = {}) {
     storeWatcher?.close();
     stopTokenRotation?.();
     clearPid();
-    await close();
+    try { await close(); } finally { deps.metricsCollector?.dispose?.(); }
   };
   if (!desktopMode) {
     process.on("SIGINT", () => shutdown("SIGINT").then(() => process.exit(0)));
