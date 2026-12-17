@@ -1824,6 +1824,12 @@ if (window.panelStartupController) panelStartupPlay();
         </nav>
       </div>
       <div class="stats-header-actions">
+        <span class="stats-card-note" id="statsSyncStatus" role="status" hidden></span>
+        <select class="logs-sel" id="statsSource" aria-label="统计数据来源" title="直连用量来自本地会话。成功率、首字耗时、生成速度和活跃工时仅统计中继请求。">
+          <option value="all">全部请求</option>
+          <option value="direct">仅直连</option>
+          <option value="relay">仅中继</option>
+        </select>
         <button class="btn" id="statsRefreshBtn" title="立即重新拉取使用统计数据（页面停留期间每 30s 也会自动刷新）">刷新</button>
       </div>
     </div>
@@ -1844,11 +1850,11 @@ if (window.panelStartupController) panelStartupPlay();
           </div>
           <div class="card-body">
             <div class="stats-ov-list">
-              <div class="stats-ov-row"><span class="stats-ov-label">请求数</span><span class="stats-ov-val" id="statsOvRequests">—</span></div>
+              <div class="stats-ov-row"><span class="stats-ov-label" title="直连仅计有用量的记录。Grok Build 按每轮每个模型计一条。">请求数</span><span class="stats-ov-val" id="statsOvRequests">—</span></div>
               <div class="stats-ov-row"><span class="stats-ov-label">总 Tokens</span><span class="stats-ov-val" id="statsOvTokens">—</span></div>
               <div class="stats-ov-row"><span class="stats-ov-label">缓存命中率</span><span class="stats-ov-val" id="statsOvCache">—</span></div>
-              <div class="stats-ov-row"><span class="stats-ov-label">平均 TTFT</span><span class="stats-ov-val" id="statsOvTtft">—</span></div>
-              <div class="stats-ov-row"><span class="stats-ov-label">成功率（不含取消）</span><span class="stats-ov-val" id="statsOvSuccess">—</span></div>
+              <div class="stats-ov-row"><span class="stats-ov-label" title="仅统计中继请求">平均 TTFT</span><span class="stats-ov-val" id="statsOvTtft">—</span></div>
+              <div class="stats-ov-row"><span class="stats-ov-label" title="仅统计中继请求">成功率（不含取消）</span><span class="stats-ov-val" id="statsOvSuccess">—</span></div>
             </div>
           </div>
         </div>

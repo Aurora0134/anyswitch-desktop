@@ -3193,4 +3193,4 @@ export const deleteSessions = (items) => defaultScanner.deleteSessions(items);
 // Directory rows for one transcript. Exported for the panel router: turns come
 // out of this module so the nine formats' quirks stay in one place instead of
 // being re-derived in the browser.
-export { buildTurns };
+export { buildTurns, defaultRoots, dshSessionFile, parseTimestampMs, scanZstdFrames };

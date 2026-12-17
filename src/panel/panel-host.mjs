@@ -22,6 +22,7 @@ import { dirname, join } from "node:path";
 import { createPanelRouter, startRelayLogBridge } from "./panel.mjs";
 import { createLogger, formatLogStamp } from "../shared/logger.mjs";
 import { createAgentMetricsCollector } from "../agents/agent-metrics.mjs";
+import { createSessionUsage } from "../agents/session-usage/service.mjs";
 import { storePaths } from "../store/store-io.mjs";
 import { defaultSettingsPath, createLoggingEnabledGate, relayDataRoot } from "../relay/relay-settings.mjs";
 import { reconcileShims } from "../agents/shim-reconcile.mjs";
@@ -79,6 +80,7 @@ export function createPanelServer(options = {}) {
     // 启动预热就会真的起 worker 扫全机存档、真的跑 reg.exe/PowerShell 探针——
     // 与 environmentService/promptsService 透传是同一条纪律，见 panel.mjs 注入语义。
     sessionScanService: options.sessionScanService,
+    sessionUsage: options.sessionUsage,
   });
   // Cold-scan prewarm (environment detection + sessions snapshot): same deal —
   // the first scan moves from the first user request to process startup. The
@@ -262,8 +264,10 @@ export async function startPanelHost(options = {}) {
     }
   }
   const createServerFn = options.createPanelServerFn ?? createPanelServer;
-  const { server, logger, metricsCollector, router } = createServerFn({ ...options, reconcileShimsFn });
   const paths = options.paths ?? storePaths();
+  const sessionUsage = desktopMode && !desktopRestricted
+    ? createSessionUsage({ dir: join(paths.root, "usage") }) : null;
+  const { server, logger, metricsCollector, router } = createServerFn({ ...options, reconcileShimsFn, sessionUsage });
   const preferredPort = options.port ?? PANEL_PORT;
   // Never fatal to the panel — see discoverTerminalBackend.
   if (!desktopMode) await discoverTerminalBackend(paths.root, { logger, ensureFn: options.ensureTerminalHostFn });
@@ -273,6 +277,11 @@ export async function startPanelHost(options = {}) {
     return { port, close, reused: true };
   }
   logger.info(`Anyswitch control panel running at http://127.0.0.1:${port}/panel`);
+
+  if (sessionUsage) {
+    server.once("close", () => sessionUsage.close());
+    sessionUsage.start(logger);
+  }
 
   // Relay log bridge: re-publish the relay process's log entries (keep-alive
   // retries, stream faults) into this logger so the panel's 实时输出 window

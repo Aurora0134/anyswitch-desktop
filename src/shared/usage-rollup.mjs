@@ -135,7 +135,7 @@ export function foldRequestRows(fold, rows) {
       a.prompt += p;
       a.completion += c;
       a.points.push(ts);
-      a.intervals.push([ts, ts + Math.max(0, num(r.durationMs))]);
+      if (r.source !== "direct") a.intervals.push([ts, ts + Math.max(0, num(r.durationMs))]);
     }
     if (r.ok === true) {
       const ttft = num(r.ttftMs);
@@ -171,6 +171,10 @@ export function foldRequestRows(fold, rows) {
     d.prompt += p;
     d.completion += c;
     d.cached += num(r.cached);
+    if (r.source === "direct") {
+      d.unrated = (d.unrated ?? 0) + 1;
+      if (r.cached == null) d.unknownCache = (d.unknownCache ?? 0) + p;
+    }
     if (r.ok === true) {
       d.ok += 1;
       const ttft = num(r.ttftMs);
@@ -229,7 +233,7 @@ export function trimSessionDetail(fold) {
   }
 }
 
-function detailCutoff(today) {
+export function detailCutoff(today) {
   const [y, m, d] = today.split("-").map(Number);
   return dayKey(new Date(y, m - 1, d - DETAIL_DAYS).getTime());
 }

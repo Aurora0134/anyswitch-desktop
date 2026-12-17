@@ -7,24 +7,44 @@
 
 ## 1. 数据口径（每卡的来源 / 时间窗 / 单位）
 
-数据源：usage journal（`%LOCALAPPDATA%\Anyswitch Desktop\usage\`，requests/sessions-YYYY-MM-DD.jsonl，按日滚动，90 天自清理）。
-聚合：usage-stats.mjs `createUsageStats().getState(days)` **只合并窗口内的日汇总**，不逐行扫日志。日汇总由 usage-rollup.mjs 维护：每个日文件折叠一次（按本地小时分桶的渠道/端点/型号 token 与请求数、TTFT 样本、TPS 分子分母、端点活动点与忙区间、当日总量），文件签名（大小/mtime）不变直接复用、变了只读新增尾巴（journal `listDayFiles` / `readDayTail`，半行不消费）；只有最近 9 天保留小时级明细，更早的只留当日总量（热力图口径）。窗口边界全部落在本地整点，所以按小时合并不丢精度。
+统计页合并中继日志与客户端会话用量。两者都保存在用户数据目录的 `usage/` 下，查询范围为含今天的 90 个本地自然日。中继继续按日写入 `requests-YYYY-MM-DD.jsonl` 和 `sessions-YYYY-MM-DD.jsonl`。面板在独立工作线程中维护 `session-usage.sqlite`，只向统计页提供去重后的会话用量。看板实时指标、终端归属与中继健康监测沿用中继记录。
+
+桌面应用启动后首次扫描，随后每轮结束约 30 秒后再次扫描。刷新按钮读取已同步的数据。总览和请求日志共用页头筛选，两条接口都接受 `source=all|direct|relay`，缺省或非法值回落到 `all`。直连渠道键为 `@direct`，显示「直连」。后台同步尚未完成或出现错误时，页头显示提示。单个客户端暂时不可读时保留已有数据，后续自动重试。
+
+| 客户端 | 本地来源与计数单位 |
+|---|---|
+| Codex | 普通和归档会话的 rollout JSONL 与 Zstandard 压缩文件。按响应取用量，配对 `token_usage_record` 和 `token_count`，旧格式使用单次值或累计差值。根据轮次和线程设置识别模型。 |
+| Claude Code、Qoder | 项目与子代理的助手消息。同一响应的分段记录合并，输入包含缓存读取和写入。 |
+| Kimi Code | 各代理的 wire.jsonl，按已完成步骤或旧版助手消息计数。 |
+| DeepSeek Harness | 每个会话使用版本最高的普通或多帧压缩日志，读取模型回复和压缩摘要。 |
+| Pi | 会话中的助手、带用量的工具结果和摘要等记录。 |
+| WorkBuddy | 消息或函数调用中的原始用量，按事件去重。 |
+| Grok Build | 普通和归档会话内每轮完成事件，按模型记一条汇总。模型缺失时使用整轮总量。 |
+| OpenCode | 只读查询 opencode.db，合并两代消息表中的已结束回复和压缩记录。 |
+| ZCode | 只读查询 model_usage，跳过运行中和已取消的请求。 |
+| MiniMax Code | 只读查询 runtime-state.sqlite 的 local_runtime_token_usage。 |
+
+`src/agents/session-usage/` 下的 `sources.mjs` 定位数据源，用完整行、完整压缩帧或数据库更新时间和行号续读。`events.mjs` 把缓存命中纳入输入总量，按客户端字段定义处理推理输出。索引保留时间、端点、模型、用量、标识摘要与解析进度，文件路径、会话标识使用散列，不写对话正文、命令、工具结果或凭据。已入账记录随 90 天窗口到期清理，删除客户端会话不会同时清除用量。
+
+`index.mjs` 在同一事务内写入会话用量与读取进度。按响应或事件标识防止重复导入，跳过识别出的托管记录。剩余记录与前后 90 秒内的中继记录按端点、会话、模型和 Token 数匹配，中继优先，每笔匹配只使用一次。Grok Build 的每轮汇总按时间和模型排除对应中继活动。中继日志变动会触发相邻日期复核。缺失唯一标识、映射模型、日志延迟和并行请求可能影响归属，直连请求数仅表示可识别的用量记录数。
+
+聚合：usage-stats.mjs `createUsageStats().getState({ days, source })` **只合并窗口内的日汇总**，不逐行扫日志。日汇总由 usage-rollup.mjs 维护：每个日文件折叠一次（按本地小时分桶的渠道/端点/型号 token 与请求数、TTFT 样本、TPS 分子分母、端点活动点与忙区间、当日总量），文件签名（大小/mtime）不变直接复用、变了只读新增尾巴（journal `listDayFiles` / `readDayTail`，半行不消费）；只有最近 9 天保留小时级明细，更早的只留当日总量（热力图口径）。窗口边界全部落在本地整点，所以按小时合并不丢精度。
 接口：`GET /panel/api/stats/state?days=1|7`（panel.mjs，days 经 clampStatDays 单点钳制；usage 块恒同时返回 24h+7d 双窗口，见 R-04）；请求日志子 tab：`GET /panel/api/stats/logs`（行级透传，口径见 R-23）。
 
 | 卡 | 口径 |
 |---|---|
-| 请求日志（子 tab） | journal requests 行**原样透传不聚合**，读侧装饰 providerLabel（channelLabel 解析）与 modelDisplay（剥 wire 前缀）。时间窗 today/1d/7d/14d/30d/all/custom；1d 滚动 24 小时，7/14/30 天含当天，all=90 天 retention 窗；custom 为分钟级闭区间，结束端包含所选分钟，最长 30 天并可跟随当前时刻。本地日期/快捷天数范围按自然日边界。失败行可带 errMsg（上游错误原文，截 200，R-22）。**取消请求不出现**（R-13 延伸）。 |
-| 今日概览 | **本地自然日**，与 days seg 无关。请求数 / 总 tokens(prompt+completion) / 缓存命中率(cached/prompt) / 平均 TTFT(仅成功且 ttftMs>0) / 成功率（**不含用户取消**，abort 不落行）。 |
+| 请求日志（子 tab） | 中继与直连行按时间合并返回。直连行显示「已记录」，缺失的耗时显示「—」，状态筛选只匹配中继请求，读侧装饰 providerLabel（channelLabel 解析）与 modelDisplay（剥 wire 前缀）。时间窗 today/1d/7d/14d/30d/all/custom；1d 滚动 24 小时，7/14/30 天含当天，all=90 天 retention 窗；custom 为分钟级闭区间，结束端包含所选分钟，最长 30 天并可跟随当前时刻。本地日期/快捷天数范围按自然日边界。失败行可带 errMsg（上游错误原文，截 200，R-22）。中继取消请求不出现（R-13）。 |
+| 今日概览 | **本地自然日**，与 days seg 无关。请求数 / 总 tokens(prompt+completion) / 缓存命中率（缺少缓存数据的直连行不进入分母）/ 平均 TTFT 和成功率（仅中继，不含用户取消）。 |
 | 90 天热力图 | 固定 90 天日轴（日历运算防 DST），tokens=prompt+completion，**只算 request 行**，零填充。 |
 | Token 趋势 | days=1 → 24×1h 本地整点桶；days=7 → 21×8h 桶（对齐本地 0/8/16 点）；末桶进行中。三口径：渠道=providerId / 端点=agentId / 模型=`providerId/model` 复合键。值=各桶 prompt+completion。 |
 | 模型用量卡 | **独立时间 seg（近 24h/近 7 日）**，不随全局 days seg；后端单次响应同时下发 `usage["1"]`/`usage["7"]` 双窗口，切换只本地重渲。窗口内单节点总量；**model 口径=裸模型名跨渠道合并**（与趋势的复合键不同，usage-stats.mjs buildUsage 注释）。**版式：卡体左右两栏**——左=环形图+图例排行榜，右=竖直柱状图（同源同排序同色，复用 `statsUsageColorOf(key, allNodes)`，「其他」灰同出场；柱从地面线生长，与环同一 `USAGE_REVEAL_MS`/easeOutCubic/同一 rAF，触发时机同一 `revealNow` 判定）。 |
 | TTFT | 仅 `ok===true && ttftMs>0` 的行；按桶 avg/p95（nearest-rank）+ 按模型 Top5（**按 avg 升序，越快越前**，并列按 key 字母序，见 R-27）。**非流式请求的 ttftMs 是全时长代理**（采集侧约定）。**样本 <10 的模型整行不显示**（与 TPS 同一机制，见 R-21）。 |
 | TPS | 每模型 `Σcompletion / Σ((durationMs-ttftMs)/1000)`（总量加权，非单请求平均）；排除 completion<=0 或生成段 <0.2s。**卡内榜单 Top10**（avgTps 降序，并列按 key 字母序，见 R-27）。**非流式流量因 ttft 代理恒被排除**（见 R-14）。**样本 <10 的模型整行不显示**（小样本均值被单请求噪声主导，见 R-17）。 |
-| 端点工时表 | 按 agentId 只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`（busy 区间并集），不合并 `session-end` 行。 |
+| 端点工时表 | 按 agentId 只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`（仅中继的忙碌区间并集，无中继采样显示「—」），不合并 `session-end` 行。 |
 
 布局：页头为「使用统计」标题 + 双子 tab（总览 | 请求日志，localStorage `panel-stats-subtab` 存档，默认总览）；总览包含全部统计卡片。TTFT 与 TPS 两卡在 `.skills-grid.stats-quad` 网格并排一行（左列=TTFT，右列=TPS，窄屏折行）。**双卡等高**（以 TTFT 卡为准，网格 stretch + 卡片纵向撑满，见 R-28）；卡内榜单不足固定行数（TTFT 5 / TPS 10）时尾部补虚线占位行；**就绪空态（数据已落地且该卡为空，见 R-29）为例外**，不等高、不补占位。**不可见不取数不渲染**（R-25）。
 
-子 tab：统计页分「总览 | 请求日志」（页头标题右侧，localStorage `panel-stats-subtab` 记忆，默认总览）。总览=本节上述全部卡片，原样保留。请求日志=journal 行级透传列表：`GET /panel/api/stats/logs` → usage-journal `readRequestsLog`，范围 today/1d/7d/14d/30d/all/custom（1d 滚动 24 小时；自然日范围分别回推 0/6/13/29/89 天，日历运算防 DST；custom 传起止分钟或实时结束标记），筛选=来源/渠道/模型/状态，排序=时间/用时双向（表头点击），服务端分页 20/50/100，子 tab 激活且页面可见时 5s 轮询。时间按钮打开日期范围弹层，含六种预设、分钟级起止时间、日历选择、范围校验与结束时间实时跟随。渠道名读取时解析（R-16 同一解析器），模型显示名剥 wire 前缀（`stripWirePrefix`，与聚合层同一实现）。失败行整行淡红底，点击就地展开详情（错误信息/接口格式/流式/实例/请求模型/渠道 ID/精确时间）。
+子 tab：统计页分「总览 | 请求日志」（页头标题右侧，localStorage `panel-stats-subtab` 记忆，默认总览）。总览=本节上述全部卡片，原样保留。请求日志合并接收中继行和直连用量记录：`GET /panel/api/stats/logs` → usage-journal `readRequestsLog`，范围 today/1d/7d/14d/30d/all/custom（1d 滚动 24 小时；自然日范围分别回推 0/6/13/29/89 天，日历运算防 DST；custom 传起止分钟或实时结束标记），筛选=来源/渠道/模型/状态，排序=时间/用时双向（表头点击），服务端分页 20/50/100，子 tab 激活且页面可见时 5s 轮询。时间按钮打开日期范围弹层，含六种预设、分钟级起止时间、日历选择、范围校验与结束时间实时跟随。渠道名读取时解析（R-16 同一解析器），模型显示名剥 wire 前缀（`stripWirePrefix`，与聚合层同一实现）。失败行整行淡红底，点击就地展开详情（错误信息/接口格式/流式/实例/请求模型/渠道 ID/精确时间）。
 
 ## 2. 红线约束
 
@@ -121,13 +141,13 @@ codex 卡的实例行只对应 codex.exe 引擎进程（桌面 GUI 每会话拉�
 - 锚点：usage-journal.mjs `ERR_MSG_MAX` / `sanitizeErrMsg` / `appendRequest`；agent-metrics.mjs 两处 journal 写点
 - 钉住：usage-journal.test.mjs errMsg 消毒组
 
-### R-23 请求日志=行级透传，facets 只受时间范围影响
-`readRequestsLog` 不做聚合与字段改写，行原样返回；渠道显示名与模型显示名由 panel 路由在读取时附加为新键（providerLabel/modelDisplay），journal 缓存对象禁原地改。facets（来源/渠道/模型 distinct 值）在「仅时间范围过滤」的行集上收集——筛选项不会把自己从下拉里筛没。`agentId="__none__"` 是「未知来源」（agentId null/缺键行）的查询哨兵。
+### R-23 请求日志行级透传，facets 受数据来源和时间范围影响
+`readRequestsLog` 不做聚合与字段改写，行原样返回；渠道显示名与模型显示名由 panel 路由在读取时附加为新键（providerLabel/modelDisplay），journal 缓存对象禁原地改。facets（来源/渠道/模型 distinct 值）在已选数据来源和时间范围内收集——筛选项不会把自己从下拉里筛没。`agentId="__none__"` 是「未知来源」（agentId null/缺键行）的查询哨兵。
 - 锚点：usage-journal.mjs `readRequestsLog` / `AGENT_ID_NONE`；panel.mjs `/panel/api/stats/logs` 行映射
 - 钉住：usage-journal.test.mjs readRequestsLog 组；panel-logs.test.mjs
 
 ### R-24 logs API 参数钳制：非法值一律回落默认
-range∈{today,7d,30d,all}、status∈{all,ok,http_429,http_5xx,http_4xx,network,timeout}、sort∈{ts,durationMs}、dir∈{asc,desc} 非法一律回落默认；pageSize 只认 {20,50,100}（非法→20）；page<1→1。枚举钳制单点在 panel.mjs 路由常量，journal 侧另有数值兜底。
+source∈{all,direct,relay}、range∈{today,1d,7d,14d,30d,all,custom}、status∈{all,ok,http_429,http_5xx,http_4xx,network,timeout}、sort∈{ts,durationMs}、dir∈{asc,desc} 非法一律回落默认；pageSize 只认 {20,50,100}（非法→20）；page<1→1。枚举钳制单点在 panel.mjs 路由常量，journal 侧另有数值兜底。
 - 锚点：panel.mjs `LOG_RANGES` / `LOG_RANGE_BACK_DAYS` / `LOG_STATUSES` / `LOG_PAGE_SIZES`
 - 钉住：panel-logs.test.mjs 参数钳制组
 

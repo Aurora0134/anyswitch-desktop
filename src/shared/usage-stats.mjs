@@ -151,7 +151,7 @@ function emptyCounters() {
   return { requests: 0, prompt: 0, completion: 0, cached: 0, ok: 0, ttftSum: 0, ttftCnt: 0 };
 }
 
-export function createUsageStats({ journal, now = () => Date.now(), channelLabel = null } = {}) {
+export function createUsageStats({ journal, now = () => Date.now(), channelLabel = null, sessionUsage = null } = {}) {
   // Channel display-name resolution (read-time, never stored): journal rows
   // are keyed by the immutable provider/pool id, so the stats views must map
   // id → displayName at aggregation time for renames to propagate. The host
@@ -160,13 +160,14 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
   // 未知渠道 fallback at every call site.
   const labelChannel = (key) => {
     if (key === "") return "未知渠道";
+    if (key === "@direct") return "直连";
     const label = typeof channelLabel === "function" ? channelLabel(key) : null;
     return typeof label === "string" && label.length > 0 ? label : key;
   };
   // 日汇总缓存：一次构建常驻，文件变了只读新增尾巴（详见 usage-rollup.mjs）。
   const rollups = createUsageRollups({ journal, now });
 
-  function getState({ days } = {}) {
+  function getState({ days, source = "all" } = {}) {
     const windowDays = clampStatDays(days);
     const nowTs = now();
     const today = dayKey(nowTs);
@@ -176,7 +177,8 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
 
     // 请求流：一次拿到 [90 天热力起点, 今天] 的日汇总——热力图吃每日总量，
     // 窗口类指标吃其中最近几天的小时级明细。
-    const reqUnits = rollups.requests({ fromDay: heatFrom, toDay: today });
+    const reqUnits = source === "direct" ? [] : rollups.requests({ fromDay: heatFrom, toDay: today });
+    if (sessionUsage && source !== "relay") reqUnits.push(...sessionUsage.folds(heatFrom, today));
 
     const usageAxis1 = bucketAxis(nowTs, 1);
     const usageAxis7 = bucketAxis(nowTs, 7);
@@ -220,10 +222,14 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
 
     // ── Overview: today only, independent of the selected window ──
     const ovAcc = emptyCounters();
+    let rated = 0;
+    let cacheInput = 0;
     for (const fold of reqUnits) {
       const d = fold.dayTotals.get(today);
       if (!d) continue;
       ovAcc.requests += d.requests;
+      rated += d.requests - (d.unrated ?? 0);
+      cacheInput += d.prompt - (d.unknownCache ?? 0);
       ovAcc.prompt += d.prompt;
       ovAcc.completion += d.completion;
       ovAcc.cached += d.cached;
@@ -237,9 +243,9 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
       prompt: ovAcc.prompt,
       completion: ovAcc.completion,
       cached: ovAcc.cached,
-      cacheHitRate: ovAcc.prompt > 0 ? ovAcc.cached / ovAcc.prompt : null,
+      cacheHitRate: cacheInput > 0 ? ovAcc.cached / cacheInput : null,
       avgTtftMs: ovAcc.ttftCnt > 0 ? ovAcc.ttftSum / ovAcc.ttftCnt : null,
-      successRate: ovAcc.requests > 0 ? ovAcc.ok / ovAcc.requests : null,
+      successRate: rated > 0 ? ovAcc.ok / rated : null,
     };
 
     // ── Heatmap: fixed 90-day axis, zero-filled ──
@@ -289,7 +295,7 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
     const trends = {
       channel: buildTrend(collectKeySeries((h) => h.ch, axis), labelChannel),
       endpoint: buildTrend(collectKeySeries((h) => h.ep, axis), (key) => key),
-      model: buildTrend(collectKeySeries((h) => h.md, axis)),
+      model: buildTrend(collectKeySeries((h) => h.md, axis), key => key.replace(/^@direct\//, "直连/")),
     };
 
     // ── Usage: single-node token totals for the donut card ──
@@ -410,7 +416,7 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
         prompt: e.prompt,
         completion: e.completion,
         sessions: countSessionSegments(e.points),
-        workMs: unionMs(e.intervals),
+        workMs: e.intervals.length ? unionMs(e.intervals) : null,
       }))
       .sort((a, b) => b.requests - a.requests || (a.agentId < b.agentId ? -1 : 1));
 
@@ -418,6 +424,7 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
       ok: true,
       generatedAt: nowTs,
       days: windowDays,
+      ...(sessionUsage ? { syncStatus: sessionUsage.status } : {}),
       overview,
       heatmap,
       trends,

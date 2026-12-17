@@ -1300,6 +1300,7 @@ export function createPanelRouter({
   // Injectable for tests; `null` lazily builds the real one on first stats
   // request over a journal rooted at <Anyswitch data root>/usage.
   statsService = null,
+  sessionUsage = null,
   // Watchdog probe snapshot TTL (panel.mjs). Injectable so tests can force
   // revalidation; production default is WATCHDOG_SNAPSHOT_TTL_MS.
   // Journal used for claude session-end rows (and shared with the lazily
@@ -4113,11 +4114,14 @@ export function createPanelRouter({
       if (!statsService) {
         statsService = createUsageStats({
           journal: usageJournalLazy(),
+          sessionUsage,
           channelLabel: (id) => statsChannelLabels.map.get(id) ?? null,
         });
       }
       await refreshStatsChannelLabels();
       const svc = statsService;
+      const source = url.searchParams.get("source");
+      const selection = source === "direct" || source === "relay" ? { source } : {};
 
       // 请求日志（统计页「请求日志」子 tab）：journal 行级透传查询，不聚合。
       // range=today|7d|30d|all 映射到本地自然日闭区间（all=90 天 retention 窗，
@@ -4176,6 +4180,8 @@ export function createPanelRouter({
             return v === null || v === "" ? undefined : v;
           };
           const result = usageJournalLazy().readRequestsLog({
+            ...selection,
+            directRows: sessionUsage && source !== "relay" ? sessionUsage.rows(dayKey(fromTs), dayKey(toTs - 1)) : [],
             fromDay: dayKey(fromTs),
             toDay: dayKey(toTs - 1),
             fromTs,
@@ -4193,7 +4199,7 @@ export function createPanelRouter({
           // 渠道显示名读取时解析（同 stats 契约：id→displayName，失败回落裸 id）；
           // modelDisplay 剥 wire 前缀（stripWirePrefix 与聚合层同一实现）。
           // journal 行是共享缓存对象，禁止原地改——映射出新对象。
-          const labelChannel = (id) => statsChannelLabels.map.get(id) ?? id;
+          const labelChannel = (id) => id === "@direct" ? "直连" : statsChannelLabels.map.get(id) ?? id;
           const rows = result.rows.map((r) => ({
             ...r,
             providerLabel: labelChannel(r.providerId ?? ""),
@@ -4213,6 +4219,7 @@ export function createPanelRouter({
           return sendJson(res, 200, {
             ok: true,
             generatedAt: nowTs,
+            ...(sessionUsage ? { syncStatus: sessionUsage.status } : {}),
             range,
             rows,
             total: result.total,
@@ -4231,7 +4238,7 @@ export function createPanelRouter({
           // Missing ?days= keeps the 7-day default; everything else clamps
           // onto the supported {1, 7} windows (shared clampStatDays).
           const days = clampStatDays(raw === null ? NaN : raw);
-          return sendJson(res, 200, await svc.getState({ days }));
+          return sendJson(res, 200, await svc.getState({ days, ...selection }));
         } catch (err) {
           return sendJson(res, 500, { ok: false, error: err.message });
         }

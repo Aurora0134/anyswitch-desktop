@@ -12741,7 +12741,7 @@ async function api(method, path, body, signal) {
         heading.after(badge);
         const note = document.createElement("div");
         note.className = "takeover-direct-note";
-        note.textContent = "使用客户端原生配置，直连请求不计入统计。下方数据仅反映接管期间的请求。";
+        note.textContent = "使用客户端原生配置。直连用量可在「使用统计」查看，下方仅显示中继请求。";
         card.querySelector(".agent-top-bar").after(note);
       } else if (!direct && badge) {
         badge.remove();
@@ -23453,6 +23453,14 @@ async function api(method, path, body, signal) {
     }
   }
 
+  let statsSource = "all";
+  function showStatsSync(status) {
+    const hint = $("statsSyncStatus");
+    const message = { loading: "正在补录直连用量…", partial: "部分直连记录待读取", error: "直连同步等待重试" }[status];
+    hint.hidden = statsSource === "relay" || !message;
+    hint.textContent = message || "";
+  }
+
   function initStatsTab() {
     loadStatsPrefs();
     // 切口径：清屏重绘 + 左至右线生长（重置 reveal 标记走首绘机制），不走 morph 插值；
@@ -23465,6 +23473,20 @@ async function api(method, path, body, signal) {
     // 手动刷新键：立即重拉一次（非静默——失败弹 toast；30s 自动轮询不受影响），
     // 反馈与重播由 runStatsRefreshWithFeedback 承担
     $("statsRefreshBtn").onclick = () => runStatsRefreshWithFeedback();
+    $("statsSource").onchange = (event) => {
+      statsSource = event.target.value;
+      statsReqSeq++;
+      statsData = null;
+      statsTrendPrev = null;
+      statsUsageRevealed = false;
+      logsLastSig = null;
+      Object.assign(logsState, { page: 1, provider: "", status: "all", seq: logsState.seq + 1 });
+      $("logStatusFilter").value = "all";
+      $("logStatusFilter").disabled = statsSource === "direct";
+      showStatsSync();
+      if (statsSubTab === "logs") loadLogs();
+      else refreshStatsState({ replay: true });
+    };
     // 子 tab：总览 / 请求日志
     $("statsTabOverview").onclick = () => activateStatsSubTab("overview");
     $("statsTabLogs").onclick = () => activateStatsSubTab("logs");
@@ -23616,13 +23638,14 @@ async function api(method, path, body, signal) {
       else if (!silent) armStatsLoadingHint(seq);
     }
     try {
-      const res = await api("GET", "/api/stats/state?days=" + reqDays);
+      const res = await api("GET", "/api/stats/state?days=" + reqDays + "&source=" + statsSource);
       // 竞态守卫：非最新请求，或响应窗口已不是当前选择 → 丢弃（慢的旧响应
       // 后到会覆盖新选择的窗口数据）。days 由后端回显（clampStatDays）。
       if (seq !== statsReqSeq || res.days !== statsPrefs.days) return;
       clearStatsLoadingTimer();
       statsPhase = "ready";
       statsData = res;
+      showStatsSync(res.syncStatus);
       // 重播标记必须在 renderStatsAll 之前重置：趋势图据此走 reveal 清屏生长
       // （否则沿用上一帧走 morph 形变），用量环据此重播一笔画揭示
       if (replay) { statsTrendPrev = null; statsUsageRevealed = false; }
@@ -25116,6 +25139,7 @@ async function api(method, path, body, signal) {
     const requestRange = logsState.range;
     const sp = new URLSearchParams({
       range: requestRange,
+      source: statsSource,
       sort: logsState.sort,
       dir: logsState.dir,
       page: String(logsState.page),
@@ -25146,6 +25170,7 @@ async function api(method, path, body, signal) {
       }
       // 不可见不渲染：切走统计页或切回总览子页后迟落地的响应到此丢弃
       if ($("statsView").hidden || statsSubTab !== "logs") return;
+      showStatsSync(res.syncStatus);
       // 同签名跳过：journal 行只增不改，total+页状态+首尾行键+facets 全同
       // 即画面无变化——5s 轮询空转时 DOM 一概不动（分页条也在签名覆盖内）
       const rows = Array.isArray(res.rows) ? res.rows : [];
@@ -25153,6 +25178,7 @@ async function api(method, path, body, signal) {
         res.total || 0, res.page, res.pageSize, logsState.sort, logsState.dir, requestRange,
         requestRange === "custom" ? logsState.startTs : "",
         requestRange === "custom" ? (logsState.liveEnd ? "live" : logsState.endTs) : "",
+        rows.filter(r => r.source === "direct").map(r => [r.rid, r.prompt, r.completion, r.cached, r.model].join(":")).join(","),
         rows.length ? logsRowKey(rows[0]) : "",
         rows.length ? logsRowKey(rows[rows.length - 1]) : "",
         (res.facets?.agents || []).map((f) => f.id).join(","),
@@ -25359,28 +25385,36 @@ async function api(method, path, body, signal) {
   }
 
   function logsRowHtml(r) {
+    const direct = r.source === "direct";
     const ok = r.ok === true;
     const durMs = Number(r.durationMs) || 0;
-    const durCls = durMs < 15000 ? "logs-dur-fast" : durMs < 60000 ? "logs-dur-mid" : "logs-dur-slow";
+    const durCls = direct ? "" : durMs < 15000 ? "logs-dur-fast" : durMs < 60000 ? "logs-dur-mid" : "logs-dur-slow";
     const sub = [];
     if (r.ttftMs !== null && r.ttftMs !== undefined) sub.push(`首字 ${statsFmtTtft(Number(r.ttftMs))}`);
     if (ok && Number(r.completion) > 0 && durMs > 0) sub.push(`${(Number(r.completion) / (durMs / 1000)).toFixed(1)} t/s`);
-    const statusBadge = ok
+    const statusBadge = direct
+      ? '<span class="badge" title="客户端会话未提供完整请求状态">已记录</span>'
+      : ok
       ? '<span class="badge badge-ok">成功</span>'
       : `<span class="badge badge-danger">失败${r.status !== null && r.status !== undefined && r.status !== "" ? " " + esc(r.status) : ""}</span>`;
-    return `<tr class="logs-row${ok ? "" : " logs-row-fail"}" data-logs-key="${esc(logsRowKey(r))}">`
+    return `<tr class="logs-row${ok || direct ? "" : " logs-row-fail"}" data-logs-key="${esc(logsRowKey(r))}">`
       + `<td class="logs-cell-main">${esc(logsFmtTime(r.ts))}</td>`
       + `<td><span class="logs-agent">${logsAgentBrandHtml(r.agentId)}${esc(logsAgentLabel(r.agentId))}</span></td>`
       + `<td title="${esc(r.providerId ?? "")}">${esc(r.providerLabel || r.providerId || "—")}</td>`
       + `<td title="${esc(r.model ?? "")}">${esc(r.modelDisplay ?? r.model ?? "—")}${r.stream === true ? '<span class="logs-stream-tag">流</span>' : ""}</td>`
       + `<td>输入 ${esc(formatTokensCn(r.prompt))} / 输出 ${esc(formatTokensCn(r.completion))}${Number(r.cached) > 0 ? `<span class="logs-sub">缓存 ${esc(formatTokensCn(r.cached))}</span>` : ""}</td>`
-      + `<td><span class="${durCls}">${esc(logsFmtDur(durMs))}</span>${sub.length ? `<span class="logs-sub">${esc(sub.join(" · "))}</span>` : ""}</td>`
+      + `<td><span class="${durCls}">${direct ? "—" : esc(logsFmtDur(durMs))}</span>${sub.length ? `<span class="logs-sub">${esc(sub.join(" · "))}</span>` : ""}</td>`
       + `<td>${statusBadge}</td>`
       + `</tr>`;
   }
 
   function logsDetailHtml(r) {
     const items = [];
+    if (r.source === "direct") {
+      items.push(["数据来源", "客户端本地会话"], ["统计单位", r.group ? "每轮每个模型汇总" : "用量记录"],
+        ["记录时间", logsFmtTimeFull(r.ts)], ["模型", r.model ?? "—"], ["请求状态", "无中继记录"]);
+      return `<dl class="logs-detail-grid">${items.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
+    }
     if (r.ok !== true) items.push(["错误信息", typeof r.errMsg === "string" && r.errMsg ? r.errMsg : "—"]);
     items.push(["接口格式", r.path === "openai" ? "OpenAI" : r.path === "anthropic" ? "Anthropic" : "—"]);
     items.push(["流式", r.stream === true ? "流式" : "非流式"]);

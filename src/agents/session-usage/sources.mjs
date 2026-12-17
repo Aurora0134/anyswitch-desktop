@@ -1,0 +1,241 @@
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { zstdDecompressSync } from "node:zlib";
+import { defaultRoots, dshSessionFile, scanZstdFrames } from "../session-scan.mjs";
+import { digest, parseUsage } from "./events.mjs";
+
+export function usageRoots(home, env = process.env) {
+  const roots = defaultRoots(home);
+  const override = (...paths) => paths.find(path => typeof path === "string" && isAbsolute(path));
+  const codex = override(env.CODEX_HOME) ?? dirname(roots.codex[0]);
+  const grok = override(env.GROK_HOME) ?? dirname(roots.grok[0]);
+  const mini = override(env.MINIMAX_DATA_DIR, env.MAVIS_DATA_DIR) ?? dirname(dirname(roots.mcode[0]));
+  const buddy = override(env.WORKBUDDY_CONFIG_DIR, env.CODEBUDDY_CONFIG_DIR);
+  roots.codex = [join(codex, "sessions"), join(codex, "archived_sessions")];
+  roots.grok = [join(grok, "sessions"), join(grok, "archived_sessions")];
+  if (buddy) roots.workbuddy = [join(buddy, "projects")];
+  roots.kimi = [join(roots.kimi[0], "sessions")];
+  if (override(env.CLAUDE_CONFIG_DIR)) roots.claude = [join(env.CLAUDE_CONFIG_DIR, "projects")];
+  if (override(env.DSH_HOME)) roots.dsh = [join(env.DSH_HOME, "sessions")];
+  if (override(env.PI_CODING_AGENT_DIR)) roots.pi = [join(env.PI_CODING_AGENT_DIR, "sessions")];
+  if (override(env.XDG_DATA_HOME)) roots.opencode = [join(env.XDG_DATA_HOME, "opencode")];
+  roots.opencode = [join(roots.opencode[0], "opencode.db")];
+  roots.zcode = [join(roots.zcode[0], "cli", "db", "db.sqlite")];
+  roots.mcode = [join(mini, "v2", "sqlite", "runtime-state.sqlite")];
+  return roots;
+}
+
+const databases = new Set(["opencode", "zcode", "mcode"]);
+const patterns = {
+  codex: /^rollout-.*\.jsonl(?:\.zst)?$/,
+  grok: /^updates\.jsonl$/,
+  kimi: /^wire\.jsonl$/,
+};
+
+function* walk(agent, dir, depth, onError) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    if (err.code !== "ENOENT") onError(agent, err);
+    return;
+  }
+  if (agent === "dsh" && depth === 2) {
+    const path = dshSessionFile(dir);
+    if (path) yield path;
+    return;
+  }
+  const pattern = patterns[agent] ?? /\.jsonl$/;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory() && depth < 6 && entry.name !== "tool-results") {
+      yield* walk(agent, path, depth + 1, onError);
+    } else if (entry.isFile() && pattern.test(entry.name)) yield path;
+  }
+}
+
+export function* sources(roots, cutoff, onError) {
+  for (const [agent, paths] of Object.entries(roots)) {
+    const database = databases.has(agent);
+    for (const root of paths) {
+      for (const path of database ? [root] : walk(agent, root, 0, onError)) {
+        try {
+          const st = statSync(path, { throwIfNoEntry: false });
+          if (!st?.isFile() || (!database && st.mtimeMs < cutoff)) continue;
+          const wal = database && statSync(path + "-wal", { throwIfNoEntry: false });
+          const revision = [st.ino, st.size, st.mtimeMs, st.ctimeMs, wal?.size, wal?.mtimeMs].join(":");
+          yield { agent, path, database, key: digest(agent, path), revision, inode: st.ino, size: st.size };
+        } catch (err) {
+          onError(agent, err);
+        }
+      }
+    }
+  }
+}
+
+const hints = {
+  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied)"/,
+  dsh: /"(?:assistant\/message|compaction\/summary)"/,
+  kimi: /"(?:usage\.record|agent\.turn\.started|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
+  grok: /"turn_completed"/,
+  workbuddy: /"rawUsage"/,
+};
+
+const MAX_LINE = 16 * 1024 * 1024;
+const MAX_FRAME = 256 * 1024 * 1024;
+const CHUNK = 512 * 1024;
+
+function readBytes(fd, start, length) {
+  const buffer = Buffer.allocUnsafe(length);
+  let pos = 0;
+  while (pos < length) {
+    const n = readSync(fd, buffer, pos, length - pos, start + pos);
+    if (!n) throw new Error("file changed during scan");
+    pos += n;
+  }
+  return buffer;
+}
+
+function anchor(fd, offset) {
+  const n = Math.min(offset, 256);
+  return digest(readBytes(fd, offset - n, n).toString("base64"));
+}
+
+// Cursor advances only through a newline or a complete compressed frame.
+// Large tool output is skipped without retaining it in the cursor or database.
+function scanFile(source, previous, emit) {
+  const { path, agent, size } = source;
+  const fd = openSync(path, "r");
+  try {
+    const resume = previous && previous.inode === source.inode && size > previous.size
+      && previous.anchor === anchor(fd, previous.offset);
+    const name = basename(path).replace(/\.jsonl(?:\.zst)?$/, "");
+    const thread = ["dsh", "grok"].includes(agent) ? basename(dirname(path)) : name;
+    const state = resume ? previous.state : { thread: digest(thread) };
+    let offset = resume ? previous.offset : 0;
+    let pieces = [];
+    let length = 0;
+    function consume(bytes) {
+      let start = 0;
+      while (start < bytes.length) {
+        const end = bytes.indexOf(10, start);
+        const part = bytes.subarray(start, end < 0 ? bytes.length : end);
+        length += part.length;
+        if (length <= MAX_LINE) pieces.push(part);
+        if (end < 0) break;
+        if (length && length <= MAX_LINE) {
+          const line = pieces.length === 1 ? part : Buffer.concat(pieces);
+          const text = line.toString("utf8");
+          if (!hints[agent] || hints[agent].test(text)) {
+            let record;
+            try { record = JSON.parse(text); } catch { /* malformed line */ }
+            if (record) parseUsage(agent, record, state, emit);
+          }
+        }
+        pieces = [];
+        length = 0;
+        start = end + 1;
+      }
+      return start;
+    }
+    if (/\.zst(d)?$/.test(path)) {
+      // DSH appends many short frames. Codex archives may be a single large
+      // frame. Grow the read only when the first frame does not fit.
+      let budget = CHUNK;
+      for (let pos = offset; pos < size;) {
+        const bytes = readBytes(fd, pos, Math.min(budget, size - pos));
+        const frames = scanZstdFrames(bytes);
+        if (!frames.length) {
+          if (pos + bytes.length === size) break;
+          if (budget >= MAX_FRAME) throw new Error("compressed frame exceeds reader limit");
+          budget *= 2;
+          continue;
+        }
+        for (const frame of frames) {
+          consume(zstdDecompressSync(bytes.subarray(frame.start, frame.end), { maxOutputLength: MAX_FRAME }));
+          if (length === 0) offset = pos + frame.end;
+        }
+        pos += frames.at(-1).end;
+        budget = CHUNK;
+      }
+    } else {
+      for (let pos = offset; pos < size; pos += CHUNK) {
+        const consumed = consume(readBytes(fd, pos, Math.min(CHUNK, size - pos)));
+        if (consumed) offset = pos + consumed;
+      }
+    }
+    if (fstatSync(fd).size < size) throw new Error("file truncated during scan");
+    return { state, offset, anchor: anchor(fd, offset) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function scanDatabase(source, previous, emit, cutoff) {
+  const { agent, path } = source;
+  const db = new DatabaseSync(path, { readOnly: true, allowExtension: false });
+  const marks = {};
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
+    const consume = row => parseUsage(agent, row, {}, emit);
+    if (agent === "opencode") {
+      const latest = new Map();
+      for (const table of ["message", "session_message"]) {
+        if (!tables.includes(table)) continue;
+        const type = table === "message" ? "NULL" : "type";
+        const columns = db.prepare("PRAGMA table_info(" + table + ")").all();
+        const updated = columns.some(c => c.name === "time_updated") ? "time_updated" : "time_created";
+        const from = updated === "time_updated" ? Math.max(previous?.marks[table] ?? cutoff, cutoff) : cutoff;
+        const sql = "SELECT id, session_id, data, time_created, " + type + " AS type, " + updated
+          + " AS changed FROM " + table + " WHERE " + updated + " >= ?";
+        marks[table] = from;
+        for (const row of db.prepare(sql).iterate(from)) {
+          marks[table] = Math.max(marks[table], row.changed);
+          if (latest.get(row.id)?.changed > row.changed) continue;
+          let data;
+          try { data = JSON.parse(row.data); } catch { continue; }
+          // A migrated message keeps its ID. Prefer V2 on equal timestamps.
+          if (!data || typeof data !== "object") continue;
+          const { role, time, status, modelID, model, providerID, tokens } = data;
+          latest.set(row.id, { ...row, data: { role, time, status, modelID, model, providerID, tokens } });
+        }
+      }
+      for (const row of latest.values()) consume(row);
+    } else if (agent === "zcode" && tables.includes("model_usage")) {
+      const from = Math.max(previous?.marks.start ?? cutoff, cutoff);
+      let running = Infinity;
+      let last = from;
+      const available = new Set(db.prepare("PRAGMA table_info(model_usage)").all().map(c => c.name));
+      const columns = ["id", "session_id", "model_id", "provider_id", "status", "started_at", "completed_at",
+        "duration_ms", "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        "cancelled_by_user"].filter(c => available.has(c));
+      const sql = "SELECT " + columns.join(",") + " FROM model_usage WHERE started_at >= ?";
+      for (const row of db.prepare(sql).iterate(from)) {
+        if (row.status === "running") running = Math.min(running, row.started_at);
+        last = Math.max(last, row.started_at);
+        consume(row);
+      }
+      marks.start = Math.min(last, running);
+    } else if (agent === "mcode" && tables.includes("local_runtime_token_usage")) {
+      marks.id = previous?.marks.id ?? 0;
+      const sql = "SELECT id, session_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,"
+        + " cache_write_tokens FROM local_runtime_token_usage WHERE id > ? ORDER BY id";
+      for (const row of db.prepare(sql).iterate(marks.id)) {
+        consume(row);
+        marks.id = row.id;
+      }
+    }
+    return { marks };
+  } finally {
+    db.close();
+  }
+}
+
+export function readSource(source, previous, emit, cutoff) {
+  if (previous?.inode !== source.inode || previous?.size > source.size) previous = null;
+  const result = source.database ? scanDatabase(source, previous, emit, cutoff) : scanFile(source, previous, emit);
+  return { ...result, revision: source.revision, inode: source.inode, size: source.size };
+}

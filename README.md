@@ -23,7 +23,7 @@ Anyswitch Desktop 通过 Electron 桌面主壳与托盘托管控制面板、中�
 - **安装目录**：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
 - **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（与浏览器版 `%LOCALAPPDATA%\Anyswitch` 分开保存；可在 Desktop 中导入 Web 导出的 `anyswitch-export-*.zip` 配置包，但这不是双向或完整迁移。导入后，渠道的逐模型自定义设置会按 `discovered` 中符合 `modelFilter` 的模型重置；`clientPolicies` 会保留为配置数据，但 Desktop 不会应用；导出包中列在 `skippedCredentials` 的渠道及缺少 API Key 的渠道需在导入后重新填写密钥。）
 - **本地服务端口**：Panel `47920` / Relay `47921` / Terminal `47923`（仅监听 `127.0.0.1`）
-- **模型接管**由 **看板 → 服务状态 → 模型接管** 里的各个 Agent 开关控制。打开后同步托管模型，关闭后撤下该 Agent 的托管模型并恢复原生选择。直连沿用客户端自己的地址和凭据，请求不计入 Anyswitch 统计。已打开的客户端可能需要重启。Skills、预设和 MCP 独立管理。
+- **模型接管**由 **看板 → 服务状态 → 模型接管** 里的各个 Agent 开关控制。打开后同步托管模型，关闭后撤下该 Agent 的托管模型并恢复原生选择。直连沿用客户端自己的地址和凭据，使用统计从本地会话补录用量。已打开的客户端可能需要重启。Skills、预设和 MCP 独立管理。
 - **Relay** 随桌面应用启动和退出。收起到托盘或把所有 Agent 切为直连后，Relay 和内置终端仍可用。首次安装默认直连，升级时沿用旧版最后记录的 Relay 开关作为各 Agent 的初始选择。
 - **客户端配置与 shim**：直接管理真实用户目录下的受支持客户端配置与 `%USERPROFILE%\.config\anyswitch-bin` shim（并同步维护当前用户的 `HKCU` `Path`）。若同一台机器同时运行浏览器版与桌面版，两边会读写同一批真实客户端配置，后同步的一方会覆盖先同步的一方，请避免两边同时接管同一客户端。
 - **开机自启与入口**：安装后可通过桌面或开始菜单快捷方式 **Anyswitch Desktop.lnk** 启动应用，也可在 **设置 → 通用 → 启动** 打开 **开机自启**，由登录任务 **Anyswitch Desktop Panel** 启动到托盘；安装根目录提供 `anyswitch.cmd` 调度入口，例如 `anyswitch.cmd src/launchers/codex-launcher.mjs`。
@@ -60,7 +60,9 @@ Anyswitch Desktop 面向下列本地 AI 客户端提供配置同步、状态检�
 
 - **多地址退避与协议透传**：支持配置 `fallbackURLs` 顺序退避与重试，支持 Anthropic Messages API 与 OpenAI Chat Completions / Responses 双向转换。
 - **号池与[模型路由映射](docs/architecture.md#模型路由映射)**　把多个渠道或号池中的模型合并为一个可选名称。按顺序回退，或根据在途请求和响应质量分流。
-- **使用统计与本地会话**：记录请求量、Token 消耗、首字响应时间（TTFT）、生成速率（TPS）与 90 天热力图，并支持只读浏览各客户端本地会话历史。
+- **使用统计与本地会话**支持按全部请求、仅直连或仅中继查看总览和请求日志。桌面应用启动后自动补录最近 90 天的本地会话用量，包括应用关闭期间留下的记录，随后约每 30 秒增量同步。无需开启模型接管。
+  - 直连用量取决于客户端保留的记录。已删除、未落盘或缺少用量的请求无法从会话补录。每条有效用量计一次，Grok Build 按每轮每个模型汇总。直连统一归入「直连」渠道。成功率、首字响应时间（TTFT）、生成速率（TPS）和活跃工时只统计中继请求。
+  - 会话用量索引位于用户数据目录的 `usage/session-usage.sqlite`。索引保存用量、时间、模型、端点、去重摘要与读取进度，不保存对话正文和凭据。详细口径见[用量统计规格](docs/stats-spec.md)。
 - **内置终端、Skills 与预设**：在虚拟终端中运行 PowerShell 或已安装客户端，集中管理共享提示词预设，并通过本地仓库与 NTFS junction 部署 Skills。
 
 ## MCP 服务器

@@ -321,7 +321,7 @@ export function createUsageJournal({ dir, retentionDays = 90, now = () => Date.n
   // 供筛选下拉回填——筛选项自身不会把自己从下拉里筛没。
   function readRequestsLog({
     fromDay, toDay, fromTs, toTs,
-    agentId, providerId, model, ok, errKind,
+    agentId, providerId, model, ok, errKind, source = "all", directRows = [],
     sortBy = "ts", sortDir = "desc",
     page = 1, pageSize = 20,
   } = {}) {
@@ -340,7 +340,7 @@ export function createUsageJournal({ dir, retentionDays = 90, now = () => Date.n
       names = null; // missing dir == empty journal
     }
     const days = [];
-    if (names) {
+    if (names && source !== "direct") {
       for (const name of names) {
         const match = FILE_RE.exec(name);
         if (!match || match[1] !== "requests") continue;
@@ -356,9 +356,11 @@ export function createUsageJournal({ dir, retentionDays = 90, now = () => Date.n
     const hasTimeBounds = fromTs !== undefined || toTs !== undefined;
     const rangeRows = []; // 仅时间范围过滤（facets 的行集）
     const matched = [];   // 再叠加筛选条件后的全量匹配集
-    for (const day of days) {
-      const lines = readLinesCached(fileFor("requests", day));
-      if (lines === null) continue; // file vanished between readdir and read
+    function* batches() {
+      for (const day of days) yield readLinesCached(fileFor("requests", day)) ?? [];
+      if (source !== "relay") yield* directRows;
+    }
+    for (const lines of batches()) {
       for (const r of lines) {
         if (hasTimeBounds && (!Number.isFinite(r?.ts)
           || (fromTs !== undefined && r.ts < fromTs)
