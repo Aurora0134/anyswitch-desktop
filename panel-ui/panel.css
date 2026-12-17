@@ -1949,9 +1949,11 @@
     position: fixed; inset: var(--desktop-titlebar-height, 0px) 0 0; background: rgba(0, 0, 0, 0.45); backdrop-filter: blur(2px);
     display: flex; align-items: safe center; justify-content: center; z-index: 300;
     overflow-y: auto; padding-block: 16px;
-    opacity: 0; pointer-events: none; transition: opacity 160ms var(--ease-out);
+    /* 淡出结束再隐藏，避免已关闭的全屏遮罩持续参与背景模糊合成。 */
+    opacity: 0; visibility: hidden; pointer-events: none;
+    transition: opacity 160ms var(--ease-out), visibility 0s linear 160ms;
   }
-  .modal-overlay.show { opacity: 1; pointer-events: auto; }
+  .modal-overlay.show { opacity: 1; visibility: visible; pointer-events: auto; transition-delay: 0s; }
   /* 确认弹窗单例会从其他弹窗内部弹出（如映射改名确认）：同一
      z-index 时按 DOM 顺序叠放，靠后的编辑器会反盖确认框，故确认框须压过整个弹窗
      层；仍低于 toast(400) 与右键菜单(1200)。 */
