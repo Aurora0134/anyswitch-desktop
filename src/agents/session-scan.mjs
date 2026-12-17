@@ -26,7 +26,7 @@
 // `originator` is the client-surface tag the codex CLI writes into its
 // session_meta (`codex-tui` for CLI / VS Code surfaces, `codex_work_desktop`
 // for the desktop GUI). The zcode adapter derives the same tag from its
-// message store (see zcodeDesktopSessionIds); every other adapter passes null,
+// message store (see zcodeMessageFacts); every other adapter passes null,
 // because no other CLI records an equivalent. The terminal
 // attribution join (terminal-attribution.mjs, terminal-conversation-bindings.mjs)
 // reads it to stop a desktop session from winning a cwd match that belongs to a
@@ -373,12 +373,16 @@ function readHeadTailLines(path, headN, tailN) {
       const n = readSync(fd, buf, 0, Math.min(CHUNK, size - pos), pos);
       if (n <= 0) break;
       pos += n;
-      carry += headDecoder.write(buf.subarray(0, n));
+      // 已检查的前缀不再参与找换行，超长 JSON 行也只扫描一次。
+      const chunk = headDecoder.write(buf.subarray(0, n));
+      let start = 0;
       let nl;
-      while (head.length < headN && (nl = carry.indexOf("\n")) !== -1) {
-        head.push(carry.slice(0, nl));
-        carry = carry.slice(nl + 1);
+      while (head.length < headN && (nl = chunk.indexOf("\n", start)) !== -1) {
+        head.push(carry + chunk.slice(start, nl));
+        carry = "";
+        start = nl + 1;
       }
+      carry += chunk.slice(start);
     }
     if (tailN <= 0) return { head, tail: [] };
     // Tail: 从 size-16KB 处按块读到文件尾（同样逐块 write、末尾 end），再丢掉
@@ -480,6 +484,7 @@ function scanLastUserPromptBackward(fd, size, userLineTime, hints) {
   const buf = Buffer.alloc(LAST_PROMPT_CHUNK_BYTES);
   // pending：窗口最老边界上那行不完整行的已读半截（较新侧），等更老的块补头。
   let pending = Buffer.alloc(0);
+  const fragments = [];
   let pos = size;
   let scanned = 0;
   while (pos > 0 && scanned < budget) {
@@ -488,7 +493,15 @@ function scanLastUserPromptBackward(fd, size, userLineTime, hints) {
     scanned += want;
     const n = readSync(fd, buf, 0, want, pos);
     if (n < want) break; // 常规文件不会部分读；真出现＝IO 异常，停扫沿用旧值
-    const combined = Buffer.concat([buf.subarray(0, n), pending]);
+    // 反向读到超长行时，整块都在行内就先留作片段。直到遇到换行或文件头才
+    // 拼回一次，跨块的 UTF-8 字符和预筛关键字一并还原。
+    const chunk = buf.subarray(0, n);
+    if (pos > 0 && !chunk.includes(0x0a)) {
+      fragments.push(Buffer.from(chunk));
+      continue;
+    }
+    const combined = Buffer.concat([chunk, ...fragments.reverse(), pending]);
+    fragments.length = 0;
     // 块级预筛：整块（含 pending）没有任何 needle 字节 → 块内不存在谓词能
     // 命中的行，连行都不切。左边界首个换行前的半行照旧滚进 pending——那
     // 截的头在更老的块里，拼完整了自然会过筛。
@@ -1288,11 +1301,80 @@ function dshRecordMessage(record) {
   return { role, content, ts };
 }
 
+// 只复用未改变的文件。文件替换、截短、同长度重写也需要使缓存失效。
+function fileRevision(path) {
+  const st = statSync(path, { bigint: true });
+  return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
+}
+
+// 每个适配器只保留上一轮成功读取的元数据。删除、损坏和扫描期间发生变化的文件
+// 不进入下一轮。Codex 的标题还取决于独立索引，索引改名时单独使该行失效。
+function createSessionFileCache() {
+  let entries = new Map();
+  return function beginScan(threadNames) {
+    const previous = entries;
+    entries = new Map();
+    return (file, parse) => {
+      const revision = fileRevision(file);
+      const cached = previous.get(file);
+      if (cached && cached.revision === revision && cached.name === threadNames?.get(cached.meta.id)) {
+        entries.set(file, cached);
+        return { ...cached.meta };
+      }
+      const meta = parse();
+      if (meta && fileRevision(file) === revision) {
+        entries.set(file, { revision, name: threadNames?.get(meta.id), meta: { ...meta } });
+      }
+      return meta;
+    };
+  };
+}
+
+function parseDshSession(sessionFile, sessionName) {
+  const container = readDshContainer(sessionFile);
+  const head = [];
+  const headFrames = Math.min(container.frames.length, DSH_HEAD_MAX_FRAMES);
+  for (let i = 0; i < headFrames; i++) {
+    const records = container.decode(i);
+    head.push(...records);
+    if (records.some((r) => r.type === "user/message")) break;
+  }
+  // 空壳会话（只有 header、没有任何会话记录）不进列表——没有消息可
+  // 展示，标题也只能兜底目录名。
+  if (!head.some((r) => DSH_CONVERSATION_TYPES.has(r.type))) return null;
+  const header = head.find((v) => v.type === "session") ?? {};
+  const id =
+    typeof header.id === "string" && header.id !== "" ? header.id : sessionName;
+  const project = typeof header.cwd === "string" ? header.cwd : null;
+  const createdAt = parseTimestampMs(header.createdAt);
+  const firstUser = head.find((v) => v.type === "user/message");
+  const firstUserMessage = firstUser ? dshRecordMessage(firstUser) : null;
+  // Last activity: the final frame is the newest write batch, so one
+  // frame decode answers it without walking the whole transcript.
+  const tail = container.decode(container.frames.length - 1);
+  const last = tail.length > 0 ? tail[tail.length - 1] : null;
+  return makeMeta({
+    endpoint: "dsh",
+    id,
+    title:
+      (firstUserMessage !== null &&
+        truncateText(firstUserMessage.content, TITLE_MAX_CHARS)) ||
+      (project !== null ? pathBasename(project) : null),
+    project,
+    file: sessionFile,
+    createdAt,
+    lastActive: parseTimestampMs(last?.time) ?? statSync(sessionFile).mtimeMs,
+    lastPromptAt: dshLastPromptAt(sessionFile, container),
+  });
+}
+
 function createDshAdapter(roots) {
+  const beginScan = createSessionFileCache();
   return {
     id: "dsh",
     roots: () => roots,
     async scan() {
+      const readMeta = beginScan();
       const sessions = [];
       for (const root of roots) {
         let projectDirs;
@@ -1315,43 +1397,8 @@ function createDshAdapter(roots) {
             const sessionFile = dshSessionFile(join(projectPath, sessionDir.name));
             if (sessionFile === null) continue;
             try {
-              const container = readDshContainer(sessionFile);
-              const head = [];
-              const headFrames = Math.min(container.frames.length, DSH_HEAD_MAX_FRAMES);
-              for (let i = 0; i < headFrames; i++) {
-                const records = container.decode(i);
-                head.push(...records);
-                if (records.some((r) => r.type === "user/message")) break;
-              }
-              // 空壳会话（只有 header、没有任何会话记录）不进列表——没有消息可
-              // 展示，标题也只能兜底目录名。
-              if (!head.some((r) => DSH_CONVERSATION_TYPES.has(r.type))) continue;
-              const header = head.find((v) => v.type === "session") ?? {};
-              const id =
-                typeof header.id === "string" && header.id !== "" ? header.id : sessionDir.name;
-              const project = typeof header.cwd === "string" ? header.cwd : null;
-              const createdAt = parseTimestampMs(header.createdAt);
-              const firstUser = head.find((v) => v.type === "user/message");
-              const firstUserMessage = firstUser ? dshRecordMessage(firstUser) : null;
-              // Last activity: the final frame is the newest write batch, so one
-              // frame decode answers it without walking the whole transcript.
-              const tail = container.decode(container.frames.length - 1);
-              const last = tail.length > 0 ? tail[tail.length - 1] : null;
-              sessions.push(
-                makeMeta({
-                  endpoint: "dsh",
-                  id,
-                  title:
-                    (firstUserMessage !== null &&
-                      truncateText(firstUserMessage.content, TITLE_MAX_CHARS)) ||
-                    (project !== null ? pathBasename(project) : null),
-                  project,
-                  file: sessionFile,
-                  createdAt,
-                  lastActive: parseTimestampMs(last?.time) ?? statSync(sessionFile).mtimeMs,
-                  lastPromptAt: dshLastPromptAt(sessionFile, container),
-                }),
-              );
+              const meta = readMeta(sessionFile, () => parseDshSession(sessionFile, sessionDir.name));
+              if (meta) sessions.push(meta);
             } catch {
               // corrupt container/json — skip this session
             }
@@ -1734,6 +1781,7 @@ function codexUserLineTime(value) {
 }
 
 function createCodexAdapter(roots) {
+  const beginScan = createSessionFileCache();
   // The index sits next to the sessions root (~/.codex/session_index.jsonl);
   // a missing or corrupt index just means no thread names.
   function loadThreadNames() {
@@ -1843,11 +1891,12 @@ function createCodexAdapter(roots) {
     roots: () => roots,
     async scan() {
       const threadNames = loadThreadNames();
+      const readMeta = beginScan(threadNames);
       const sessions = [];
       for (const root of roots) {
         for (const file of collectJsonlFiles(root)) {
           try {
-            const meta = parseSession(file, threadNames);
+            const meta = readMeta(file, () => parseSession(file, threadNames));
             if (meta) sessions.push(meta);
           } catch {
             // unreadable file — skip
@@ -2555,18 +2604,34 @@ function sqliteTableExists(db, name) {
 // 防止它抢走同目录终端会话的绑定。判不出（无 message 表）按 CLI 处置——不排除。
 // json_valid 前置是防个别损坏行的 JSON 让 json_extract 抛错、拖垮整个扫描；
 // LIKE 预筛把 json_extract 的调用面收窄到真正带 inputIntent 的行。
-function zcodeDesktopSessionIds(db) {
-  if (!sqliteTableExists(db, "message")) return new Set();
-  const rows = db
-    .prepare(
-      `SELECT DISTINCT session_id FROM message
-       WHERE data LIKE '%"inputIntent"%' AND json_valid(data) AND (
-         json_extract(data, '$.metadata.inputIntent.clientId') LIKE 'client-%'
-         OR json_extract(data, '$.metadata.inputIntent.clientId') LIKE 'host-services-%'
-       )`,
-    )
-    .all();
-  return new Set(rows.map((row) => String(row.session_id)));
+// 来源与最近真人提问在同一轮 GROUP BY 里求出。两者可以来自不同的消息。
+// CASE 的短路保证损坏的 JSON 不进入 json_extract。
+function zcodeMessageFacts(db) {
+  const rows = db.prepare(`
+    SELECT session_id,
+      MAX(CASE WHEN data LIKE '%"inputIntent"%' AND json_valid(data) THEN
+        json_extract(data, '$.metadata.inputIntent.clientId') LIKE 'client-%'
+        OR json_extract(data, '$.metadata.inputIntent.clientId') LIKE 'host-services-%'
+      END) AS desktop,
+      MAX(CASE WHEN data LIKE '%"real_user"%' AND json_valid(data) THEN
+        CASE WHEN json_extract(data, '$.semantics.origin') = 'real_user' THEN time_created END
+      END) AS at
+    FROM message GROUP BY session_id
+  `).all();
+  return new Map(rows.map(row => [String(row.session_id), row]));
+}
+
+// 写入中的 WAL 可能复用页，不能由主文件的时间戳推断其内容。只有主库稳定且
+// 没有待合并的日志才复用聚合结果，不保留数据库连接或消息正文。
+function sqliteRevision(path) {
+  try {
+    for (const suffix of ["-wal", "-journal"]) {
+      if (statSync(path + suffix, { throwIfNoEntry: false })?.size) return null;
+    }
+    return fileRevision(path);
+  } catch {
+    return null;
+  }
 }
 
 // Shared row shape for zcode/opencode `session` tables: id / title / directory /
@@ -2574,7 +2639,7 @@ function zcodeDesktopSessionIds(db) {
 // parent_id when its session table carries the column (probed below — a
 // missing column means "no parent link", never a failed scan); opencode
 // never selects it, so its rows keep the base five columns.
-function scanSessionTable({ endpoint, dbPath }) {
+function scanSessionTable({ endpoint, dbPath, messageCache }) {
   if (!sqliteStorePresent(dbPath)) return [];
   const db = openSqliteReadOnly(dbPath);
   try {
@@ -2597,47 +2662,42 @@ function scanSessionTable({ endpoint, dbPath }) {
           : "SELECT id, title, directory, time_created, time_updated FROM session ORDER BY time_updated DESC",
       )
       .all();
-    const desktopIds = endpoint === "zcode" ? zcodeDesktopSessionIds(db) : null;
-    // 最近用户提问：zcode 在 message.data.semantics.origin 上写明了行来源——
-    // real_user 是真人提问；agent_runtime / system 是客户端自己注入的余量提醒、
-    // 环境快照、工具回执（本机 24k user 行里 21k 是注入，全靠文本前缀根本筛不
-    // 干净）。判据是记录自带的，比文本猜稳；老库没有 semantics 字段时查不出提
-    // 问行，回落 createdAt——宁可低估不误报。LIKE 预筛纪律同
-    // zcodeDesktopSessionIds。
-    const lastPromptMap = endpoint === "zcode" && sqliteTableExists(db, "message")
-      ? new Map(
-          db
-            .prepare(
-              `SELECT session_id, MAX(time_created) AS at FROM message
-               WHERE data LIKE '%"real_user"%' AND json_valid(data)
-                 AND json_extract(data, '$.semantics.origin') = 'real_user'
-               GROUP BY session_id`,
-            )
-            .all()
-            .map((row) => [String(row.session_id), typeof row.at === "number" ? row.at : null]),
-        )
-      : null;
+    let facts;
+    if (surfaceKnown) {
+      const revision = sqliteRevision(dbPath);
+      if (revision !== null && messageCache.revision === revision) {
+        facts = messageCache.facts;
+      } else {
+        messageCache.revision = null;
+        facts = zcodeMessageFacts(db);
+        if (revision !== null && revision === sqliteRevision(dbPath)) {
+          messageCache.facts = facts;
+          messageCache.revision = revision;
+        }
+      }
+    }
     return rows.map((row) => {
       const parentId = hasParentColumn && typeof row.parent_id === "string" && row.parent_id.trim() !== ""
         ? row.parent_id
         : null;
       // 三值：桌面确证 desktop、普通命令行确证 cli、子会话与判不出的留空。
       // 子会话属于后台执行单元，没有自己的界面，不能按「不在桌面集合」反推 CLI。
+      const fact = facts?.get(String(row.id));
       const surface = parentId !== null || !surfaceKnown
         ? null
-        : (desktopIds.has(String(row.id)) ? "desktop" : "cli");
+        : (fact?.desktop ? "desktop" : "cli");
       return makeMeta({
         endpoint,
         id: String(row.id),
         title: typeof row.title === "string" && row.title.trim() !== "" ? truncateText(row.title, TITLE_MAX_CHARS) : null,
         project: typeof row.directory === "string" ? row.directory : null,
-        originator: desktopIds !== null && desktopIds.has(String(row.id)) ? "desktop" : null,
+        originator: fact?.desktop ? "desktop" : null,
         parentId,
         surface,
         file: `sqlite:${dbPath}#${row.id}`,
         createdAt: typeof row.time_created === "number" ? row.time_created : null,
         lastActive: typeof row.time_updated === "number" ? row.time_updated : null,
-        lastPromptAt: lastPromptMap !== null ? (lastPromptMap.get(String(row.id)) ?? null) : null,
+        lastPromptAt: typeof fact?.at === "number" ? fact.at : null,
       });
     });
   } finally {
@@ -2786,12 +2846,13 @@ function parseSqliteLocator(file, dbPath) {
 }
 
 function createZcodeAdapter(roots) {
+  const messageCache = { revision: null, facts: null };
   const dbPath = () => join(roots[0], "cli", "db", "db.sqlite");
   return {
     id: "zcode",
     roots: () => roots,
     async scan() {
-      return scanSessionTable({ endpoint: "zcode", dbPath: dbPath() });
+      return scanSessionTable({ endpoint: "zcode", dbPath: dbPath(), messageCache });
     },
     async loadMessages(file) {
       return loadSqliteMessages(dbPath(), parseSqliteLocator(file, dbPath()));

@@ -808,11 +808,14 @@ export function createOpenAIRelayServer(deps) {
         if (typeof deps.metricsCollector.getZcodeSessionsForTerminalJoin === "function") {
           const liveRowIds = typeof deps.metricsCollector.getZcodeLiveRowIds === "function"
             ? deps.metricsCollector.getZcodeLiveRowIds() : null;
-          zcodeSessions = sessionJoinRows(
-            await deps.metricsCollector.getZcodeSessionsForTerminalJoin(),
-            zcodeSessionRowIdForJoin,
-            liveRowIds,
-          );
+          // 只有活跃行能参与归属。没有候选时直接返回空表，旧采集器缺少该集合时仍扫描。
+          if (!(liveRowIds instanceof Set) || liveRowIds.size > 0) {
+            zcodeSessions = sessionJoinRows(
+              await deps.metricsCollector.getZcodeSessionsForTerminalJoin(),
+              zcodeSessionRowIdForJoin,
+              liveRowIds,
+            );
+          }
         }
         sendJson(res, 200, { ok: true, processes, codexSessions, opencodeSessions, workbuddySessions, zcodeSessions });
       } catch (err) {
