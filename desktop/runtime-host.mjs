@@ -1,4 +1,4 @@
-import { desktopBuild, desktopServiceHostAllowed, desktopMode, desktopPorts, watchOwnedParent } from "../src/shared/desktop-runtime.mjs";
+import { desktopBuild, desktopServiceHostAllowed, desktopMode, desktopPorts, watchOwnedParent, finishOwnedShutdown } from "../src/shared/desktop-runtime.mjs";
 
 const kind = process.argv[2];
 if (!desktopMode || !desktopBuild.version || !desktopBuild.buildId || !process.connected
@@ -56,12 +56,7 @@ async function shutdown(id) {
   if (!host) return;
   try {
     await host.shutdown("desktop runtime");
-    if (kind === "panel") {
-      // Let pending IPC and socket close callbacks finish on Windows. Bound
-      // the wait if a background operation still keeps the event loop alive.
-      if (process.connected) process.disconnect();
-      setTimeout(() => process.exit(0), 1000).unref();
-    } else process.exit(0);
+    finishOwnedShutdown();
   } catch (error) {
     process.stderr.write(error.stack || String(error));
     shuttingDown = false;

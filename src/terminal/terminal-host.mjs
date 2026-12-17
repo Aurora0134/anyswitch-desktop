@@ -19,7 +19,7 @@ import { probePidLiveness, getProcessCommandLineAsync } from "../shared/process-
 import { createLogger, formatLogStamp, PANEL_LOG_INGEST_URL } from "../shared/logger.mjs";
 import {
   resolveAnyswitchDataRoot, desktopBuild, desktopMode, desktopServiceHostAllowed, desktopIsolated,
-  desktopPorts, serveDesktopIdentity, fetchOwnedDesktopService, watchOwnedParent,
+  desktopPorts, serveDesktopIdentity, fetchOwnedDesktopService, watchOwnedParent, finishOwnedShutdown,
 } from "../shared/desktop-runtime.mjs";
 
 export const TERMINAL_PARENT_PID_ENV = "ANYSWITCH_TERMINAL_PARENT_PID";
@@ -2493,7 +2493,7 @@ export function runTerminalHostEntry({
     if (id !== undefined) shutdownId = id;
     if (shuttingDown) return;
     shuttingDown = true;
-    if (ownedHost) void ownedHost.close({ clearSessions: clearOnShutdown }).then(() => proc.exit(0), (error) => {
+    if (ownedHost) void ownedHost.close({ clearSessions: clearOnShutdown }).then(() => finishOwnedShutdown(proc), (error) => {
       hostLogger.error(error.message);
       clearOnShutdown = false;
       shuttingDown = false;

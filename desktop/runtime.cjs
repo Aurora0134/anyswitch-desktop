@@ -458,7 +458,8 @@ function createDesktopRuntime({
       for (const completion of record.completions.values()) clearTimeout(completion.timer);
       record.completions.clear();
       const unsafeExit = record.ready && code !== 0 && !record.forcedPanelStop;
-      record.finishStop?.(unsafeExit ? new Error("desktop service did not shut down cleanly (PID " + child.pid + ")") : null);
+      record.finishStop?.(unsafeExit ? new Error(kind + " did not shut down cleanly (PID " + child.pid
+        + ", exit " + (code ?? signal ?? "unknown") + ")") : null);
       resolveExit({ code, signal });
     }
     child.once("exit", onExit);

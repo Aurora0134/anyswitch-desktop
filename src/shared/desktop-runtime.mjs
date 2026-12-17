@@ -119,3 +119,10 @@ export function watchOwnedParent(shutdown, proc = process) {
   proc.on("disconnect", () => shutdown());
   if (!proc.connected) shutdown();
 }
+
+// On Windows, exiting directly in an IPC callback can interrupt native handle
+// cleanup. Let close callbacks drain before the bounded fallback for background work.
+export function finishOwnedShutdown(proc = process) {
+  if (proc.connected) proc.disconnect();
+  setTimeout(() => proc.exit(0), 1000).unref();
+}
