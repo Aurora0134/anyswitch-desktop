@@ -3723,6 +3723,9 @@
     font-size: 11px; color: var(--text-4); margin-top: 2px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  /* 预览占位可收缩到零，舞台达到高度上限时不增加空白滚动区。 */
+  .route-preview-space { width: 100%; visibility: hidden; overflow: hidden; min-height: 0; }
+  .route-stage:has(> [data-ghost]) > .route-preview-space { display: none; }
   /* 幽灵节点（E5 添加预告）：hover 候选行时链尾出现虚线卡，含当前下拉模型值 */
   .route-node-card.ghost { border-style: dashed; background: transparent; cursor: default; opacity: 0.55; }
   /* 空链空槽：入口桩下垂虚线指向它 */
@@ -3823,7 +3826,7 @@
     position: absolute; content: ""; left: calc(-1 * var(--branch) - 1px); background: var(--border-strong);
   }
   .is-balance .route-node-card::before { top: -1px; height: calc(100% + 2px); width: 2px; }
-  .is-balance .route-node-card:last-child::before { height: calc(50% + 2px); }
+  .is-balance .route-node-card:nth-last-child(1 of .route-node-card)::before { height: calc(50% + 2px); }
   .is-balance .route-node-card::after { top: 50%; width: var(--branch); height: 2px; }
   .is-balance .route-node-card:hover::after { background: var(--accent); }
   .is-balance .route-node-card.ghost { opacity: .55; }

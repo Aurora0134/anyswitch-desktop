@@ -22951,6 +22951,16 @@ async function api(method, path, body, signal) {
       <div class="store-form-error" id="routeChainError" role="alert" hidden></div>`;
     const body = $("routeChainBody");
     const stage = $("routeChainStage");
+    // 用相同的连接段和两行卡片预留预览高度，避免居中弹窗随悬浮反复移位。
+    if (body.querySelector(".route-cand-col:not(.is-full) [data-route-add]:not(.is-added) select:enabled")) {
+      stage.insertAdjacentHTML("beforeend", `<div class="route-preview-space" aria-hidden="true">
+        <div class="route-seg ghost"></div>
+        <div class="route-node-card ghost" style="--k:0">
+          <div class="route-node-card-model">&nbsp;</div>
+          <div class="route-node-card-sub">&nbsp;</div>
+        </div>
+      </div>`);
+    }
     stage.scrollTop = opts?.enterAnim ? stage.scrollHeight : stageScroll;
     const input = $("mappingNameInput");
     input.oninput = () => {
