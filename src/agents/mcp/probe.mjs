@@ -1,6 +1,5 @@
 import spawn from "cross-spawn";
-import { execFile } from "node:child_process";
-import { join } from "node:path";
+import { runProbeJob } from "./probe-job.mjs";
 import { StringDecoder } from "node:string_decoder";
 
 const clientInfo = { name: "anyswitch", version: "1" };
@@ -131,7 +130,13 @@ async function stdio(spec, { signal, base, spawnFn }) {
     ...(spec.env_vars ?? []).map(k => k.toLowerCase())]);
   const env = Object.fromEntries(Object.entries(base).filter(([key]) => inherited.has(key.toLowerCase())));
   for (const [key, value] of Object.entries(spec.env ?? {})) env[key] = substitute(value, base);
-  const child = spawnFn(spec.command, spec.args ?? [], { env, cwd: spec.cwd || base.USERPROFILE,
+  const launch = { command: spec.command, args: spec.args ?? [], env, cwd: spec.cwd || base.USERPROFILE };
+  if (!spawnFn && process.platform === "win32") return runProbeJob(launch, signal);
+  return runStdio(launch, signal, spawnFn);
+}
+
+export async function runStdio({ command, args, env, cwd }, signal, spawnFn = spawn) {
+  const child = spawnFn(command, args, { env, cwd,
     windowsHide: true, shell: false, stdio: ["pipe", "pipe", "ignore"] });
   let timer;
   try {
@@ -173,26 +178,50 @@ async function stdio(spec, { signal, base, spawnFn }) {
     });
   } finally {
     clearTimeout(timer);
-    if (child.pid && child.exitCode === null && process.platform === "win32") {
-      const taskkill = join(process.env.SystemRoot, "System32", "taskkill.exe");
-      await new Promise(done => execFile(taskkill, ["/pid", String(child.pid), "/t", "/f"],
-        { windowsHide: true, timeout: 3000 }, () => done()));
-    }
     child.stdin?.destroy();
     child.stdout?.destroy();
     if (child.exitCode === null) child.kill();
   }
 }
 
-export async function probe(spec, { signal, base = process.env, fetchFn = fetch, spawnFn = spawn, timeout = 30000 } = {}) {
+let available = 3;
+const waiting = new Set();
+function acquire(signal) {
+  signal.throwIfAborted();
+  if (available) { available--; return; }
+  return new Promise((resolve, reject) => {
+    const grant = () => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    };
+    const abort = () => {
+      waiting.delete(grant);
+      reject(signal.reason);
+    };
+    waiting.add(grant);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+function release() {
+  const next = waiting.values().next().value;
+  if (!next) { available++; return; }
+  waiting.delete(next);
+  next();
+}
+
+export async function probe(spec, { signal, base = process.env, fetchFn = fetch, spawnFn, timeout = 30000 } = {}) {
   const cancel = new AbortController();
   const timeoutSignal = AbortSignal.timeout(timeout);
   const combined = AbortSignal.any([timeoutSignal, cancel.signal, ...(signal ? [signal] : [])]);
   try {
-    combined.throwIfAborted();
-    const test = spec.type === "stdio" ? stdio : http;
-    await test(spec, { base, signal: combined, fetchFn, spawnFn });
-    return "connected";
+    await acquire(combined);
+    try {
+      combined.throwIfAborted();
+      const test = spec.type === "stdio" ? stdio : http;
+      await test(spec, { base, signal: combined, fetchFn, spawnFn });
+      combined.throwIfAborted();
+      return "connected";
+    } finally { release(); }
   } catch (err) {
     return timeoutSignal.aborted ? "timeout" : signal?.aborted ? "cancelled" : err.reason ?? "failed";
   } finally { cancel.abort(); }

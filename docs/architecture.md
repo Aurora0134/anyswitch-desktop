@@ -204,7 +204,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 | Agent ID | 用户级配置范围 |
 | --- | --- |
-| `codex`、`grok` | 各自 config.toml 中的 mcp_servers 表。Codex 使用 http_headers。 |
+| `codex`、`grok` | 各自 config.toml 中的 mcp_servers 表，支持内联表。Codex 使用 http_headers，保留自管名称 node_repl 和 computer-use。 |
 | `claude` | .claude.json 顶层 mcpServers，保留 projects。 |
 | `opencode` | opencode.json 与 opencode.jsonc 中的 mcp。新建写入 JSON，已导入的 JSONC 条目沿用原文件。 |
 | `pi`、`kimi`、`mcode`、`workbuddy` | 各自数据目录的 mcp.json。WorkBuddy 连接器条目不接管。 |
@@ -214,7 +214,11 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 每个关联记录原生键名与最近一次确认的配置指纹。写入先校验归属，再与模型同步共用跨进程锁，按文件原始哈希提交。中途失败时按逆序回退本次已写的内容，遇到外部更新则拒绝覆盖。停用时单独封存原生扩展字段以便恢复。只有显式导入才建立既有配置的归属。跨机导出只迁移服务器定义，凭据随配置包内的 credentials.json 传递。
 
-`probe.mjs` 只执行协议发现或初始化，不调用工具。检测有超时，离开 MCP 页会取消当前请求。旧版 SSE 仅允许同源回传地址。
+导入时按 Agent 提取允许迁移的原生选项，随 `overrides` 一起封存。批量导入同名条目时，公共连接一致的新定义可以合并不同 Agent 的选项。与已有定义比较时只计入当前 Agent 的选项。启停、原生标识和未列入迁移范围的字段留在本机。Codex 自管名称即使暂时缺失也禁止写入，已有的关联可解除托管。
+
+全部部署与全部解除在预览和提交时都按 Agent 在内存中生成并回读所有目标文件。单个 profile 校验失败会跳过整个 Agent。确认凭据绑定目标集合、文件路径及文件内容，提交时再次校验。
+
+`probe.mjs` 只执行协议发现或初始化，不调用工具。最多同时检测三个连接，排队和执行共享 30 秒超时，离开 MCP 页会取消当前请求。旧版 SSE 仅允许同源回传地址。Windows stdio 检测由 PowerShell 宿主先加入独立的 Job Object，再启动 Node 工作进程。启动参数通过标准输入传递，宿主关闭时清理整个进程树。无法建立 Job Object 时检测返回启动失败。
 
 ## 5. 安全模型（概要）
 

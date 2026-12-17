@@ -74,6 +74,8 @@ Anyswitch Desktop 面向下列本地 AI 客户端提供配置同步、状态检�
 
 连接定义在本机服务器库中由 Windows DPAPI 封存。客户端原生文件可能含明文凭据。**导出 ZIP 未加密，包含 MCP 连接参数和凭据**。导入 ZIP 只合并服务器定义，不自动分配 Agent 或运行命令。同名不同配置会另存。
 
+导入本机条目时，Anyswitch 会按 Agent 保存可迁移的专用设置，如 Codex 的工具允许列表、禁用列表和超时时间。导出后在另一台设备部署时，这些设置只应用到对应的 Agent。Codex 自管的 `node_repl`、`computer-use` 始终留给客户端管理。
+
 客户端专用字段可在「高级选项」内按 Agent 填写，例如 `{"overrides":{"codex":{"tool_timeout_sec":60}}}`。支持的目标和配置范围见[架构说明](docs/architecture.md#mcp-服务器管理)。
 
 ## 从源码构建

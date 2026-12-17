@@ -1,7 +1,7 @@
 import { relayDataRoot } from "../../relay/relay-settings.mjs";
 import { parseConfig, check, object, safeKey } from "./formats.mjs";
-import { endpoints, nativeSpec, isActive, isClientManaged, project, normalize, summary, validateName } from "./adapters.mjs";
-import { loadLibrary, fingerprint, readText, open, seal, systemCodec, saveDefinition, commit } from "./library.mjs";
+import { endpoints, nativeSpec, isActive, isClientManaged, reservedNames, project, normalize, summary, validateName } from "./adapters.mjs";
+import { loadLibrary, fingerprint, definitionDigests, readText, open, seal, systemCodec, saveDefinition, commit } from "./library.mjs";
 import { probe } from "./probe.mjs";
 
 const own = (obj, k) => Object.hasOwn(obj, k) ? obj[k] : undefined;
@@ -32,6 +32,7 @@ function scan(base, visible) {
 }
 
 function entry(ep, key) {
+  if (reservedNames(ep.id).includes(key)) return { error: "Codex 自管条目不可接管或修改", hash: null };
   const copies = ep.docs.flatMap(f => {
     const raw = own(f.doc.entries, key);
     return raw === undefined ? [] : [{ path: f.path, raw }];
@@ -46,10 +47,16 @@ function entry(ep, key) {
     check(copies.every(row => fingerprint(nativeSpec(ep.id, row.raw)) === digest &&
       isActive(row.raw) === isActive(raw)), "多个配置中的同名服务器设置不同");
     check(ep.id !== "opencode" || copies.length === 1, "JSON 和 JSONC 中存在同名条目");
-    return { hash, spec, digest, info: summary(spec), active: isActive(raw), copies };
+    const { connectionDigest } = definitionDigests(spec);
+    return { hash, spec, digest, connectionDigest, info: summary(spec), active: isActive(raw), copies };
   } catch (error) {
     return { hash, error: error.mcp ? error.message : "不支持此条目", copies };
   }
+}
+
+function matches(server, id, live) {
+  // Older libraries only have a full digest. Keep ambiguous matches separate.
+  return (server.agentDigests?.[id] ?? server.connectionDigest ?? server.digest) === live.digest;
 }
 
 function state(source, agents) {
@@ -71,8 +78,9 @@ function state(source, agents) {
     if (!ep.ready) continue;
     if (ep.error) { failures.push({ agent: ep.id, error: ep.error }); continue; }
     const names = new Set(ep.docs.flatMap(f => Object.keys(f.doc.entries)));
-    ep.clientManaged = [];
+    ep.clientManaged = reservedNames(ep.id);
     for (const name of names) {
+      if (ep.clientManaged.includes(name)) continue;
       if (ep.docs.some(f => isClientManaged(ep.id, own(f.doc.entries, name)))) {
         ep.clientManaged.push(name);
         continue;
@@ -81,8 +89,8 @@ function state(source, agents) {
       const cur = entry(ep, name);
       if (cur.error) { failures.push({ agent: ep.id, name, error: cur.error }); continue; }
       const match = source.db.servers.find(s => s.name === name);
-      local.push({ agent: ep.id, name, info: cur.info, hash: cur.hash, active: cur.active, digest: cur.digest,
-        match: !match ? "new" : match.digest === cur.digest ? "same" : "different" });
+      local.push({ agent: ep.id, name, info: cur.info, hash: cur.hash, active: cur.active, digest: cur.connectionDigest,
+        match: !match ? "new" : matches(match, ep.id, cur) ? "same" : "different" });
     }
   }
   return {
@@ -94,7 +102,7 @@ function state(source, agents) {
 
 // Report changed field names only. Two URLs or tokens can differ even when
 // their redacted summaries are identical.
-function difference(previous, live, link, enabled) {
+function difference(previous, live, link, enabled, agent) {
   if (!live) return ["本机条目已移除"];
   if (link?.hash === null) return ["本机新增同名条目"];
   const names = {
@@ -105,7 +113,7 @@ function difference(previous, live, link, enabled) {
   const changed = Object.entries(names).filter(([key]) =>
     fingerprint(previous[key] ?? null) !== fingerprint(live.spec[key] ?? null)).map(([, label]) => label);
   if (link && live.active !== (enabled && link.enabled)) changed.push("启停状态");
-  if (!link && fingerprint(previous.overrides ?? {}) !== fingerprint(live.spec.overrides ?? {})) changed.push("客户端扩展项");
+  if (fingerprint(previous.overrides?.[agent] ?? {}) !== fingerprint(live.spec.overrides?.[agent] ?? {})) changed.push("客户端扩展项");
   return changed.length ? changed : ["客户端扩展项或配置位置"];
 }
 
@@ -117,16 +125,28 @@ function target(agents, id) {
 
 async function take(db, agents, selections, codec) {
   check(Array.isArray(selections) && selections.length);
+  const created = new Map();
   let last;
   for (const item of selections) {
     const ep = target(agents, item.agent);
     const key = validateName(item.name);
     const live = entry(ep, key);
-    check(live && live.hash === item.hash && !live.error, "本机条目已更改，请刷新");
+    check(!live?.error, live?.error);
+    check(live && live.hash === item.hash, "本机条目已更改，请刷新");
     check(!db.servers.some(s => s.links[ep.id]?.key === key), "此条目已被其他服务器托管");
     const name = validateName(item.alias || key);
-    const server = db.servers.find(s => s.name === name) ?? await saveDefinition(db, { name, spec: live.spec }, codec);
-    check(server.digest === live.digest && !server.links[ep.id] && server.enabled,
+    let server = db.servers.find(s => s.name === name);
+    if (!server) {
+      server = await saveDefinition(db, { name, spec: live.spec }, codec);
+      created.set(name, live.spec);
+    } else if (created.has(name) && server.connectionDigest === live.connectionDigest && live.spec.overrides && !server.links[ep.id]) {
+      // Only combine disjoint client options for a new definition in this batch.
+      const prior = created.get(name);
+      const spec = { ...prior, overrides: { ...prior.overrides, ...live.spec.overrides } };
+      await saveDefinition(db, { name, spec }, codec, server);
+      created.set(name, spec);
+    }
+    check(matches(server, ep.id, live) && !server.links[ep.id] && server.enabled,
       "同名服务器配置或启用状态不同，请指定其他库内名称");
     server.links[ep.id] = { key, enabled: live.active, hash: live.hash };
     last = server.id;
@@ -150,9 +170,9 @@ function checkUnique(ep, server, db, name) {
   }
 }
 
-// Bind the confirmation to the exact set of agents and configuration locations reviewed.
-// Planning never changes a document or adopts a local entry, even if its definition matches.
-function planAll(db, agents, server, spec, enabled) {
+// Each request has a fresh in-memory library. Stage the real writes for both
+// preview and execution, handing only complete targets to the final commit.
+async function stageAll(db, agents, server, spec, enabled, codec) {
   check(server.enabled && typeof enabled === "boolean", "请先恢复服务器");
   const targets = [], skipped = [];
   for (const ep of agents.values()) {
@@ -160,30 +180,33 @@ function planAll(db, agents, server, spec, enabled) {
     const name = keyFor(server, ep.id);
     try {
       check(!ep.error, ep.error);
-      checkUnique(ep, server, db, name);
       const live = entry(ep, name);
       check(!live?.error, live?.error);
       check(link || !live, "保留本地同名配置");
       check((live?.hash ?? null) === (link?.hash ?? null), "本地配置已变化");
       check(Boolean(link?.enabled) !== enabled, enabled ? "已部署" : "未部署");
-      if (enabled) project(ep.id, name, spec, live?.copies[0].raw);
+      // YAML edits mutate the parsed document. A failed profile must not
+      // leave any edits behind in the other profiles of the same agent.
+      const draft = { ...ep, docs: ep.docs.map(f => ({ ...f, doc: parseConfig(ep.id, f.text ?? "") })) };
+      await applyLink({ ep: draft, db, server, spec, previous: spec, enabled, codec });
+      ep.docs = draft.docs;
       targets.push(ep.id);
     } catch (error) {
-      if (!error.mcp) throw error;
-      skipped.push({ agent: ep.id, reason: error.message });
+      skipped.push({ agent: ep.id, reason: error.mcp ? error.message : "无法准备或校验配置，已跳过" });
     }
   }
   for (const id of Object.keys(server.links)) {
     if (!agents.has(id)) skipped.push({ agent: id, reason: "Agent 不可用" });
   }
-  const token = fingerprint([server.id, enabled, targets.map(id => [id, agents.get(id).files])]);
+  const token = fingerprint([server.id, enabled, targets.map(id =>
+    [id, agents.get(id).docs.map(f => [f.path, fingerprint(f.text)])])]);
   return { targets, skipped, token };
 }
 
 async function applyLink({ ep, db, server, spec, previous, enabled, codec, force }) {
   const id = ep.id;
   const name = keyFor(server, id);
-  const link = server.links[id] ?? { key: name, hash: null };
+  const link = { key: name, hash: null, ...server.links[id] };
   const live = entry(ep, name);
   checkUnique(ep, server, db, name);
   check(!live?.error, live?.error);
@@ -252,17 +275,14 @@ export function createMcpService({ base = process.env, root = relayDataRoot(base
       if (local) check(live && !db.servers.some(s => s.links[ep.id]?.key === key), "本机条目已变化，请刷新");
       check(!live?.error && (live?.hash ?? null) === body.hash, "本机配置已变化，请刷新");
       const spec = await open(server.sealed, server.id, codec);
-      return { changed: difference(spec, live, link, server.enabled) };
+      return { changed: difference(spec, live, link, server.enabled, ep.id) };
     }
     if (action === "planAll" || action === "toggleAll") {
       const server = lookup(db, body.id);
       const spec = await open(server.sealed, server.id, codec);
-      const plan = planAll(db, agents, server, spec, body.enabled);
+      const plan = await stageAll(db, agents, server, spec, body.enabled, codec);
       if (action === "planAll") return plan;
       check(plan.targets.length && body.token === plan.token, "目标 Agent 已变化，请刷新后重新确认");
-      for (const id of plan.targets) {
-        await applyLink({ ep: agents.get(id), db, server, spec, previous: spec, enabled: body.enabled, codec });
-      }
     } else if (action === "add") {
       check(Array.isArray(body.rows) && body.rows.length && body.rows.length <= 100, "请选择 1 至 100 条配置");
       for (const row of body.rows) {

@@ -12,6 +12,15 @@ export function fingerprint(data) {
     ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value));
 }
 
+// The synchronous, redacted discovery view cannot decrypt definitions.
+// Compare each native entry with only the options that apply on that client.
+export function definitionDigests({ overrides, ...connection }) {
+  const agents = Object.entries(overrides ?? {}).filter(([, ext]) => Object.keys(ext).length);
+  return { connectionDigest: fingerprint(connection),
+    agentDigests: Object.fromEntries(agents.map(([id, ext]) =>
+      [id, fingerprint({ ...connection, overrides: { [id]: ext } })])) };
+}
+
 export function readText(path) {
   try { return readFileSync(path, "utf8"); }
   catch (error) { if (error.code === "ENOENT") return null; throw error; }
@@ -64,7 +73,7 @@ export async function saveDefinition(db, body, codec, existing) {
   const description = body.description ?? "", tags = body.tags ?? "";
   check(typeof description === "string" && description.length <= 1000 && typeof tags === "string" && tags.length <= 200);
   Object.assign(server, { name, description, tags, info: summary(spec),
-    digest: fingerprint(spec), sealed: await seal(spec, server.id, codec) });
+    digest: fingerprint(spec), ...definitionDigests(spec), sealed: await seal(spec, server.id, codec) });
   if (!existing) db.servers.push(server);
   return server;
 }

@@ -131,15 +131,37 @@ export function summary(s) {
 }
 
 export const isClientManaged = (id, raw) => id === "workbuddy" && raw?.managedBy === "connector";
+// Codex can remove and recreate these entries when it updates its runtime.
+export const reservedNames = id => id === "codex" ? ["node_repl", "computer-use"] : [];
+
+// Only carry portable settings. Runtime IDs, paths, ownership and enablement
+// belong to the native entry and must never be cloned into another installation.
+const portableOptions = {
+  codex: ["enabled_tools", "disabled_tools", "startup_timeout_sec", "startup_timeout_ms", "tool_timeout_sec", "required", "tools", "default_tools_approval_mode"],
+  grok: ["enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec", "timeout"],
+  opencode: ["timeout", "oauth"],
+  pi: ["timeout", "exposure", "toolExposure"],
+  kimi: ["deferred", "toolTimeoutMs", "startupTimeoutMs"],
+  claude: ["timeout", "alwaysAllow", "disabledTools"],
+  mcode: ["timeout", "toolTimeoutMs", "deferred"],
+  workbuddy: ["timeout", "autoApprove", "disabledTools"],
+  qoder: ["timeout", "autoApprove", "disabledTools"],
+  zcode: ["timeout", "autoApprove", "disabledTools"],
+  dsh: ["timeout", "enabledTools", "disabledTools"],
+};
 
 export function nativeSpec(id, raw) {
   check(object(raw));
   check(!isClientManaged(id, raw), "WorkBuddy 连接器管理的条目不可接管");
-  return normalize(id === "dsh" ? raw.config : raw, { native: true });
+  const native = id === "dsh" ? raw.config : raw;
+  check(object(native));
+  const ext = Object.fromEntries(portableOptions[id].filter(k => Object.hasOwn(native, k)).map(k => [k, native[k]]));
+  return normalize({ ...native, overrides: Object.keys(ext).length ? { [id]: ext } : undefined }, { native: true });
 }
 export const isActive = raw => raw.enabled !== false && raw.disabled !== true;
 
 export function project(id, name, spec, old, previous = {}) {
+  check(!reservedNames(id).includes(name), "Codex 自管条目不可接管或修改");
   const { type, overrides, ...data } = spec;
   check(type !== "sse" || !["codex", "grok", "pi", "dsh", "opencode"].includes(id),
     "该 Agent 不支持旧版 SSE，请使用 Streamable HTTP");

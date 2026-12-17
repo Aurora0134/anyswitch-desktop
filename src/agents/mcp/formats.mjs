@@ -49,6 +49,34 @@ function literal(v) {
   return JSON.stringify(v).replaceAll("\x7f", "\\u007f");
 }
 
+// Inline tables are closed to later [mcp_servers.name] declarations. Edit the
+// direct members (including dotted keys) without serializing unrelated values.
+function writeInline(text, table, key, entry) {
+  const members = table.body.map(kv => ({
+    range: kv.range, selected: getStaticTOMLValue(kv.key)[0] === key,
+  }));
+  const replacement = entry && tomlKey(key) + " = " + literal(entry);
+  const first = members.find(m => m.selected);
+  if (replacement && !first) {
+    const at = members[0]?.range[0] ?? table.range[0] + 1;
+    return text.slice(0, at) + replacement + (members.length ? ", " : "") + text.slice(at);
+  }
+  let out = "", cursor = 0, kept = false;
+  for (const member of members) {
+    const [start, end] = member.range;
+    const keep = !member.selected || (member === first && replacement);
+    const gap = text.slice(cursor, start);
+    out += keep && kept ? gap : gap.replace(/^([ \t]*),/, "$1");
+    if (keep) {
+      out += member.selected ? replacement : text.slice(start, end);
+      kept = true;
+    }
+    cursor = end;
+  }
+  const tail = text.slice(cursor);
+  return out + (kept ? tail : tail.replace(/^([ \t]*),/, "$1"));
+}
+
 // Use AST ranges to leave other tables (including the model sync markers) byte-for-byte intact.
 function tomlFile(text) {
   const tree = parseTOML(text);
@@ -69,7 +97,8 @@ function tomlFile(text) {
         if (keys[0] !== "mcp_servers") continue;
         if (keys[1] === key) ranges.push(n.range);
         else if (keys.length === 1) {
-          check(n.type === "TOMLTable", "请将 mcp_servers 内联总表展开后再编辑");
+          if (n.value?.type === "TOMLInlineTable") return writeInline(text, n.value, key, entry);
+          check(n.type === "TOMLTable");
           for (const kv of n.body) if (getStaticTOMLValue(kv.key)[0] === key) ranges.push(kv.range);
         }
       }
