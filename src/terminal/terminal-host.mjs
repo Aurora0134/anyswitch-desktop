@@ -15,29 +15,22 @@ import { isDeepStrictEqual } from "node:util";
 import * as pty from "node-pty";
 import { loadOrGenerateToken, createRelayTokenValidator } from "../launchers/pi-relay-token.mjs";
 import { createScreenMirror } from "./terminal-screen.mjs";
-import { TERMINAL_PARENT_PID_ENV } from "./terminal-process-manager.mjs";
-import { probePidLiveness, getProcessCommandLineAsync } from "../relay/relay-process-manager.mjs";
+import { probePidLiveness, getProcessCommandLineAsync } from "../shared/process-probe.mjs";
 import { createLogger, formatLogStamp, PANEL_LOG_INGEST_URL } from "../shared/logger.mjs";
-import { resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
-import { desktopMode, desktopIsolated, desktopPorts, serveDesktopIdentity, fetchOwnedDesktopService, watchOwnedParent } from "../shared/desktop-runtime.mjs";
+import {
+  resolveAnyswitchDataRoot, desktopBuild, desktopMode, desktopServiceHostAllowed, desktopIsolated,
+  desktopPorts, serveDesktopIdentity, fetchOwnedDesktopService, watchOwnedParent,
+} from "../shared/desktop-runtime.mjs";
 
+export const TERMINAL_PARENT_PID_ENV = "ANYSWITCH_TERMINAL_PARENT_PID";
 export const TERMINAL_HOST_PORT = desktopPorts.terminal;
 export const PARENT_WATCHDOG_INTERVAL_MS = 5000;
-// The watchdog is the backstop for the relay's hard-exit paths only (a graceful
-// relay stop kills this child first), so firing late costs nothing while firing
-// wrongly kills a healthy host — and a wrongly killed host takes the whole
-// terminal service down with it, silently and without coming back. Death
-// therefore has to be a POSITIVE finding (see probePidLiveness): only "dead"
-// counts, and onDead additionally requires this many consecutive dead
-// verdicts, any live reading resetting the count.
+// Parent liveness is a fallback for IPC disconnect. Only confirmed deaths count.
 export const WATCHDOG_MISSES_REQUIRED = 5;
 export const TERMINAL_STATE_FILE = "terminal-sessions.json";
 // 每会话一份记录文件的目录（与索引文件同目录）。索引只放成员 id 与主题，会话
 // 正文——元数据与渲染快照（快照失败时为字节窗）——在 <root>/terminal-sessions/<id>.json。
 export const TERMINAL_SESSION_DIR = "terminal-sessions";
-// APP_DIR 指仓根（本文件在 src/terminal/）：与 relay-process-manager 同一口径，
-// 进程身份识别按命令行是否落在安装树内。
-const APP_DIR = fileURLToPath(new URL("../..", import.meta.url));
 // Raw output window, budgeted in bytes rather than chunk counts. Chunks are dropped
 // whole from the head so no escape sequence is ever cut in half.
 //
@@ -629,7 +622,6 @@ function getProcessStartTime(pid, execFileFn) {
 const fileTimeAt = (time) => BigInt(time) * 10000n + 116444736000000000n;
 const TASKKILL_NOT_FOUND = 128;
 const lifecycleConflict = () => Object.assign(new Error("terminal_session_conflict"), { statusCode: 409 });
-const STOP_CLEAR_GRACE_MS = 10000;
 
 async function renameWithRetry(temp, target) {
   let lastError;
@@ -749,10 +741,9 @@ export function createTerminalHost({
   const statePath = join(dataRoot, TERMINAL_STATE_FILE);
   const sessionStateDir = join(dataRoot, TERMINAL_SESSION_DIR);
   const sessions = new Map();
-  let clearInFlight = false;
+  let clearInFlight = null;
   let clearGeneration = 0;
-  let stopClearUntil = 0;
-  const startingBlocked = () => clearInFlight || Date.now() < stopClearUntil || shuttingDown;
+  const startingBlocked = () => clearInFlight || shuttingDown;
   const token = loadOrGenerateToken(dataRoot);
   // Rotation-aware incoming auth: callers read the token file at use time and
   // present the current generation, but after an in-flight rotation a strict
@@ -798,8 +789,7 @@ export function createTerminalHost({
   // 出现某个 id 就等于宣称那份文件已写过），删除先删文件再写索引，且处理删除的那
   // 一轮**无条件重写索引**——崩溃与并发下都只会留下「索引没点名」的孤儿文件，
   // restore 会清掉；反向的「索引点名、文件没了」在任何路径上都不会出现。索引是
-  // 成员表的唯一权威：relay 的 clearSessions 兜底只 unlink 索引（relay-host.mjs
-  // 里那份 TERMINAL_STATE_FILE 副本），正好落在「索引没了 = 会话全没」这条语义上。
+  // 成员表的唯一权威。宿主已退出时，主进程可以通过移除索引清空会话。
   //
   // 桌面版只支持分文件格式：索引的 sessions 是 id 字符串数组，正文各自保存在
   // terminal-sessions/<id>.json。不会读取旧版内嵌会话；降级到使用内嵌格式的旧宿主
@@ -910,8 +900,7 @@ export function createTerminalHost({
     };
   }
 
-  // 索引正文。成员表只放 id，正文在各自那份文件里；键名仍叫 sessions——老读者
-  // （面板、relay 的清场兜底）只关心「有没有这条」，version:2 是格式换代标记。
+  // 索引只保存会话 id 和主题，正文按会话单独保存。
   function indexRecord() {
     return {
       version: 2,
@@ -1203,15 +1192,7 @@ export function createTerminalHost({
     return pumpPromise;
   }
 
-  // 立即落盘（相对 250ms 防抖而言）。改异步后调用方分三类：删除级路由
-  // （close、clear-all）经 persistIndexNowOrThrow 拿结果、写失败上抛 500（旧同步写
-  // 失败就是路由 500，这条防线喂着 relay 的清场链路，见 persistIndexNowOrThrow 的
-  // 注释）；close() 与 create/restart/resize 路由只等完成（拿 200 后没有谁拿
-  // 它去杀宿主，软失败保脏位等下一拍重试更好）；onExit 这类回调路径发后不
-  // 管——写失败会被捕获、记日志并保持脏位，不会以未处理 rejection 的形式
-  // 炸掉宿主。
-  // 默认全量冲净：删除级路径要的就是「内存态整份在盘上」。只改了一条记录的路径
-  // 用 persistSession，别让它们替其它会话的尾部欠账付账。
+  // 关停等待全量落盘。单条会话的写入走 persistSession，删除走 persistIndexNowOrThrow。
   function persistNow() {
     return requestPersist({ full: true });
   }
@@ -1239,8 +1220,7 @@ export function createTerminalHost({
     return requestPersist({ only: [...only] });
   }
 
-  // 删除级路由的落盘等待：失败必须以 500 拒答，不能答一个「盘上其实没清」的
-  // 200。relay 仅在确认树已终结、索引写入失败时允许走停宿主后的索引清理兜底。
+  // 清场和关闭页签必须确认索引已落盘，失败时允许调用方重试。
   async function persistIndexNowOrThrow() {
     const persisted = await persistIndexNow();
     if (!persisted) throw Object.assign(new Error("state_persist_failed"), { statusCode: 500 });
@@ -1293,8 +1273,7 @@ export function createTerminalHost({
   }
 
   // 清理索引没点名的残留记录文件（崩溃窗口的孤儿、原子写留下的
-  // 临时文件）。索引是成员表的唯一权威，所以这里只删「不在索引里」的：relay 的
-  // clearSessions 兜底只 unlink 索引，留下的正是这一批。
+  // 临时文件）。仅删除索引之外的文件。
   function pruneSessionRecords(keepIds) {
     let entries;
     try {
@@ -1404,8 +1383,8 @@ export function createTerminalHost({
       // 首次启动、或状态文件半截写坏：从空表起。
       //
       // 但「索引不存在」与「索引读不出来」要分开对待：索引是成员表的唯一权威，
-      // **它不在盘上就等于「没有会话」**——relay 的 clearSessions 兜底就是
-      // unlinkSync(索引)，此时那些记录文件全是无人认领的终端内容，必须一起清掉，
+      // **它不在盘上就等于「没有会话」**——主进程的 clearSessions 兜底就是
+      // 移除索引，此时那些记录文件全是无人认领的终端内容，必须一起清掉，
       // 否则 N×128KB 的屏幕内容会一直留在盘上直到下一次「索引读成功」的启动。
       // 索引存在却读不出来（杀软锁、EACCES、半截 JSON）则什么都不删——那是瞬时
       // 故障，删了就把可恢复的数据变成不可恢复。
@@ -1899,6 +1878,27 @@ export function createTerminalHost({
     markIndexDirty();
   }
 
+  // Prevent new sessions before entering. Let pending restarts settle before
+  // enumerating their process trees. Keep the index intact on any failed kill.
+  async function terminateSessions(clear) {
+    const current = [...sessions.values()];
+    await Promise.allSettled(current.flatMap(s => [s.closeInFlight, s.restartInFlight?.promise]));
+    const remaining = [...sessions.values()];
+    const alreadyExited = remaining.filter(s => !s.pty);
+    const trees = await Promise.allSettled(remaining.map(terminateSessionTree));
+    const failed = trees.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
+    if (clear) {
+      for (const session of alreadyExited) {
+        for (const listener of session.listeners) listener(null);
+      }
+      for (const session of remaining) removeSession(session);
+      markIndexDirty();
+      await persistIndexNowOrThrow();
+    }
+    return remaining.length;
+  }
+
   function authorized(req) {
     const value = req.headers.authorization || "";
     const presented = value.startsWith("Bearer ") ? value.slice(7) : value;
@@ -2147,44 +2147,14 @@ export function createTerminalHost({
           background: effectiveBackground(terminalThemeDark, terminalThemeBackground),
         });
       }
-      // 清空全部会话（relay 关停宿主前的清场）：杀掉存活 PTY、通知流端退出、
-      // 内存表与落盘文件一起归零。必须在下面的按 id 匹配之前，否则 "clear-all"
-      // 会被当成会话 id 走到 404。
       if (url.pathname === "/terminal/sessions/clear-all" && req.method === "POST") {
-        if (clearInFlight) throw lifecycleConflict();
-        clearInFlight = true;
+        if (startingBlocked()) throw lifecycleConflict();
         clearGeneration += 1;
+        clearInFlight = terminateSessions(true);
         try {
-          const current = [...sessions.values()];
-          await Promise.allSettled(current.flatMap((session) => [session.closeInFlight, session.restartInFlight?.promise]));
-          const remaining = [...sessions.values()];
-          const alreadyExited = new Set(remaining.filter((session) => !session.pty));
-          let terminationError = null;
-          for (const session of remaining) {
-            try {
-              await terminateSessionTree(session);
-            } catch (error) {
-              terminationError ??= error;
-            }
-          }
-          if (terminationError) throw terminationError;
-          for (const session of remaining) {
-            if (alreadyExited.has(session)) {
-              for (const listener of session.listeners) listener(null);
-            }
-            removeSession(session);
-          }
-          markIndexDirty();
-          try {
-            await persistIndexNowOrThrow();
-            return json(res, 200, { ok: true, cleared: remaining.length });
-          } finally {
-            // Allow the relay to stop this host after receiving the clear receipt.
-            // Expire the guard if the caller disappears before stopping it.
-            if (req.headers["x-anyswitch-terminal-stop"] === "1") stopClearUntil = Date.now() + STOP_CLEAR_GRACE_MS;
-          }
+          return json(res, 200, { ok: true, cleared: await clearInFlight });
         } finally {
-          clearInFlight = false;
+          clearInFlight = null;
         }
       }
       const match = url.pathname.match(/^\/terminal\/sessions\/([^/]+)(?:\/(input|resize|stream|restart|close))?$/);
@@ -2333,7 +2303,7 @@ export function createTerminalHost({
     // 的），把这个等链入口暴露出来给测试做确定性等待：await 它即等完泵上全部
     // 在途写与欠账（没脏时是纯空跳）。
     persistNow,
-    close: async () => {
+    close: async ({ clearSessions = false } = {}) => {
       if (persistTimer) {
         clearTimeout(persistTimer);
         persistTimer = null;
@@ -2348,12 +2318,14 @@ export function createTerminalHost({
       // 冲净都会被新输出重新置脏，永远追不上（实测 6 会话每 5ms 一块时撞满 32 轮
       // 上限仍剩 6 条欠账，close() 被拖到 1.3–1.6s）。
       shuttingDown = true;
-      if (desktopMode) {
-        const trees = await Promise.allSettled([...sessions.values()].map(terminateRegisteredTree));
-        const failed = trees.find((result) => result.status === "rejected");
-        if (failed) {
+      if (desktopMode || clearSessions) {
+        try {
+          if (clearInFlight) await clearInFlight;
+          await terminateSessions(clearSessions);
+        } catch (error) {
           shuttingDown = false;
-          throw failed.reason;
+          schedulePersist();
+          throw error;
         }
       }
       const flush = persistNow();
@@ -2390,12 +2362,8 @@ export async function startTerminalHost(options = {}) {
   return host;
 }
 
-// Crash-evidence channel for the windowless host. The relay tees this
-// process's stdout/stderr into logs/terminal-host.log (see
-// createTerminalHostSupervisor's logPath), and these handlers append the two
-// fatal-ish JS events synchronously so they survive even a follow-on abort:
-// appendFileSync lands BEFORE anything else can go wrong, the stderr write is
-// best-effort on top.
+// Desktop redirects stdout and stderr to logs/terminal-host.log. Record
+// fatal JavaScript events synchronously so they survive a subsequent abort.
 //
 // Both handlers LOG AND CONTINUE — deliberately different from a generic
 // "crash on uncaught" service:
@@ -2441,21 +2409,7 @@ export function installTerminalHostFaultHandlers({ logPath, write = (line) => pr
   };
 }
 
-// Death pact with the owning relay: a non-detached Windows child does NOT die
-// with its parent, and the pre-update history of this host (detached and
-// ownerless, outliving every app update) is exactly the failure being closed
-// out. While TERMINAL_PARENT_PID_ENV names a live relay, the relay's graceful
-// shutdown kills this child first; this poller is the backstop for every path
-// that doesn't (hard kill of the relay alone, fatal exit).
-//
-// The probe answers in three states, and only one of them is death. An
-// inconclusive probe ("the probe failed") is transparent here: it neither
-// counts toward the pact nor resets it. That is the difference between "the
-// relay is gone" and "we could not tell this time", and reading the second as
-// the first is how healthy hosts used to be killed by their own watchdog.
-// onDead only fires after missesRequired consecutive CONFIRMED dead verdicts.
-// Returns null when no valid parent pid was supplied, leaving manual/test runs
-// untouched.
+// Only a confirmed dead desktop counts. Inconclusive probes leave the count unchanged.
 export function watchParentProcess({
   parentPid,
   probeLiveness = probePidLiveness,
@@ -2484,12 +2438,7 @@ export function watchParentProcess({
   return timer;
 }
 
-// 宿主进程自己的日志出口（2026-11-17，审计 A7/A9）。relay 把本进程的 stdout/stderr
-// tee 进 logs/terminal-host.log，原样落盘——落盘行的时间戳与级别封套只能在这里自己
-// 补：createLogger 的 `[ts] [level]` 与 relay-host.log 逐字同格式。warn/error 另发
-// 一份到面板 ingest（端点与鉴权头复刻 launcher.mjs 的 createForwardingLogger：面板
-// 把它落进自己的总线，SSE 扇出上屏）；面板没在听时静默丢弃——落盘是证据链，转发只
-// 是镜像，面板拿不到的下一次启动段另有 A3 的桥游标去管。
+// 主进程将标准错误输出写入 logs/terminal-host.log。警告和错误另发到面板的实时输出。
 export function createTerminalHostLogger({
   write = (line) => process.stderr.write(line),
   fetchFn = fetchOwnedDesktopService,
@@ -2538,12 +2487,15 @@ export function runTerminalHostEntry({
   let ownedHost;
   let shuttingDown = false;
   let shutdownId;
-  function shutdown(id) {
+  let clearOnShutdown = false;
+  function shutdown(id, clearSessions = false) {
+    clearOnShutdown ||= clearSessions;
     if (id !== undefined) shutdownId = id;
     if (shuttingDown) return;
     shuttingDown = true;
-    if (ownedHost) void ownedHost.close().then(() => proc.exit(0), (error) => {
+    if (ownedHost) void ownedHost.close({ clearSessions: clearOnShutdown }).then(() => proc.exit(0), (error) => {
       hostLogger.error(error.message);
+      clearOnShutdown = false;
       shuttingDown = false;
       if (proc.connected) proc.send({ type: "shutdown-error", id: shutdownId, error: error.message }, () => {});
       else setTimeout(shutdown, 1000);
@@ -2557,16 +2509,13 @@ export function runTerminalHostEntry({
       shutdown();
       return host;
     }
-    if (desktopMode && proc.connected) proc.send({ type: "terminal-ready", port: host.port, pid: proc.pid }, () => {});
+    if (desktopMode && proc.connected) proc.send({ type: "ready", kind: "terminal", ...desktopBuild, port: host.port, pid: proc.pid }, () => {});
     // Startup anchor for the tee'd log: every crash line after this one belongs
     // to this process incarnation.
     hostLogger.info(`terminal host listening on 127.0.0.1:${host.port} (pid ${proc.pid})`);
     const terminate = desktopMode ? () => shutdown() : () => host.close().then(() => proc.exit(0));
     proc.on("SIGINT", terminate);
     proc.on("SIGTERM", terminate);
-    // Relay-owned mode: the parent relay pid arrives via env; when the relay
-    // is gone this host must follow. Without the env var (tests, single
-    // runs) nothing changes.
     const parentPid = Number.parseInt(env[TERMINAL_PARENT_PID_ENV] ?? "", 10);
     watchParent({ parentPid, onDead: terminate });
     return host;
@@ -2580,6 +2529,6 @@ export function runTerminalHostEntry({
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url).toLowerCase() === process.argv[1].toLowerCase();
 if (isMain) {
-  if (desktopMode && !process.connected) process.exit(1);
+  if (desktopMode && (!process.connected || !desktopBuild.version || !desktopBuild.buildId || !desktopServiceHostAllowed("terminal"))) process.exit(1);
   runTerminalHostEntry();
 }

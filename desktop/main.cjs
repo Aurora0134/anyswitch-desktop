@@ -360,6 +360,27 @@ async function launchDesktop({
     showFallback(current);
   }
 
+  function onPanelUnavailable() {
+    if (shutdownTask) return;
+    healthInterrupted = true;
+    panel = null;
+    panelUnavailable = true;
+    refreshTray();
+    if (record) {
+      record.panelLoading = null;
+      showFallback(record);
+    }
+  }
+
+  async function onPanelRecovered(ready) {
+    if (shutdownTask) return;
+    panel = getPanelTarget(runtime, ready, build);
+    panelUnavailable = false;
+    refreshTray();
+    const current = record ?? (wantVisible ? ensureWindow() : null);
+    if (current) await loadPanel(current, true).catch(error => handlePanelLoadFailure(current, error));
+  }
+
   async function restoreRelay() {
     if ((await runtime.startRelay())?.ok !== true) throw new Error("Desktop Relay did not become ready");
   }
@@ -394,6 +415,7 @@ async function launchDesktop({
     panel = null;
     panelUnavailable = false;
     refreshTray();
+    const restored = restoreRelay().catch(report);
     function showSplash(current) {
       if (!current || current.window.isDestroyed()) return;
       current.panelLoading = null;
@@ -414,7 +436,7 @@ async function launchDesktop({
     if (current) current.panelLoading = null;
     await Promise.all([
       current && loadPanel(current, true).catch(error => { report(error); showSplash(current); }),
-      restoreRelay().catch(report),
+      restored,
     ]);
   }
 
@@ -538,6 +560,7 @@ async function launchDesktop({
       verifyInstalled: options.verifyInstalled,
       clientSyncAuthorized: !options.health && !options.verifyInstalled,
       onUpdateRequest: request => updater.handleRequest(request),
+      onPanelUnavailable, onPanelRecovered,
     });
     updater = createUpdater({
       app, build, runtime, argv, verifyInstalled: options.verifyInstalled,
@@ -549,6 +572,11 @@ async function launchDesktop({
       },
     });
     if (options.health) listenForCandidateStop(options.health);
+    // The Relay belongs to the desktop, including tray and update launches.
+    const restored = restoreRelay().then(() => true, error => {
+      if (!shutdownTask) report(error);
+      return false;
+    });
     const ready = await runtime.start();
     if (shutdownTask) return;
     panel = getPanelTarget(runtime, ready, build);
@@ -556,11 +584,6 @@ async function launchDesktop({
     const current = wantVisible || record || options.health ? ensureWindow() : null;
     const loaded = current && loadPanel(current).then(() => true, error => {
       handlePanelLoadFailure(current, error);
-      return false;
-    });
-    // The Relay belongs to the desktop, including tray and update launches.
-    const restored = restoreRelay().then(() => true, error => {
-      if (!shutdownTask) report(error);
       return false;
     });
     const [loadResult, relayReady] = await Promise.all([loaded, restored]);

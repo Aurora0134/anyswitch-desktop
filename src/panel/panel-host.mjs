@@ -1,24 +1,9 @@
-// Standalone resident control panel host (127.0.0.1:47920).
-//
-// This is the "control plane" half of the decoupled architecture. It is a
-// SEPARATE long-lived Node process from the relay (relay-host.mjs, 47921), so
-// that the web control panel, provider management, telemetry stream, and the
-// relay start/stop/restart controls remain 100% available regardless of
-// whether the relay is running, paused, or stopped. Stopping the relay from
-// here cannot kill this panel — that is the whole point of the split.
-//
-// Live relay metrics are PULLED cross-process: handleAgents in panel.mjs fetches
-// http://127.0.0.1:47921/api/internal/agents (Bearer relay-token); if the
-// relay is down it falls back to this process's own (mostly empty) collector,
-// so the UI never errors and recovers the moment the relay is back.
-//
-// Relay lifecycle (start/stop/restart) is delegated to relay-process-manager,
-// which spawns/kills relay-host.mjs by a single recorded PID.
-
+// Desktop control panel. The desktop runtime owns service lifecycle.
+import { rotateLogIfNeeded, teeStderrToFile } from "../shared/host-log.mjs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { realpathSync, appendFileSync, mkdirSync, statSync, renameSync, existsSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { realpathSync, appendFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { createPanelRouter, startRelayLogBridge } from "./panel.mjs";
 import { createLogger, formatLogStamp } from "../shared/logger.mjs";
 import { createAgentMetricsCollector } from "../agents/agent-metrics.mjs";
@@ -26,7 +11,6 @@ import { createSessionUsage } from "../agents/session-usage/service.mjs";
 import { storePaths } from "../store/store-io.mjs";
 import { defaultSettingsPath, createLoggingEnabledGate, relayDataRoot } from "../relay/relay-settings.mjs";
 import { reconcileShims } from "../agents/shim-reconcile.mjs";
-import { ensureTerminalHost } from "../terminal/terminal-process-manager.mjs";
 import { desktopMode, desktopRestricted, desktopPorts, desktopClientSyncAllowed, serveDesktopIdentity } from "../shared/desktop-runtime.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -57,18 +41,7 @@ export function createPanelServer(options = {}) {
     startTime,
     requestFromDesktop: options.requestFromDesktop,
     desktopPid: options.desktopPid,
-    // 同步完成后对齐垫片门牌（真实现由 startPanelHost 注入；直接建路由器的测
-    // 试与 relay-host 副本不传即不触发——注入语义见 panel.mjs）。
     reconcileShimsFn: options.reconcileShimsFn,
-    // 自动检测并下载更新的真实拍节（首开一拍 + 周期拍），只在常驻 panel-host
-    // 进程里布——panel.mjs 侧的默认值刻意是「不布」。
-    selfUpdateAutoDownloadScheduleFn: desktopMode ? null : (options.selfUpdateAutoDownloadScheduleFn ?? ((fn) => {
-      const first = setTimeout(fn, 60_000);
-      const interval = setInterval(fn, 6 * 3600_000);
-      first.unref?.();
-      interval.unref?.();
-      return { first, interval };
-    })),
     // 预设注入回填 / 技能补齐预热与冷扫预热同一接线纪律：直接建 server 的测试
     // 注入 mock 兜住（environmentService / promptsService / skillsService 透传，
     // 见 panel.mjs 注入语义），生产不传即走真懒加载。
@@ -134,76 +107,7 @@ export function listenLoopbackPanel(server, port = PANEL_PORT) {
   });
 }
 
-// Discovery only: the terminal host is spawned and stopped by the relay (see
-// createTerminalHostSupervisor in relay-host.mjs). A missing backend just
-// means the relay is down — the panel frontend renders that as the terminal
-// empty state — so this never throws and never repairs.
-export async function discoverTerminalBackend(root, { ensureFn = ensureTerminalHost, logger } = {}) {
-  try {
-    const result = await ensureFn(root, { logger });
-    if (!result?.ok) {
-      logger?.warn?.("terminal host not reachable; the terminal view stays empty until the relay is running");
-    }
-    return result;
-  } catch (error) {
-    logger?.warn?.(`terminal host unavailable (non-fatal): ${error.message}`);
-    return { ok: false };
-  }
-}
-
-// ── 落盘（logs/panel-host.log）────────────────────────────────────────────
-// 与 relay-host.mjs 同款三件套，就地实现而不跨域 import：把 ../relay/relay-host.mjs
-// 引进面板进程会连带拉起整条 relay 依赖图（openai-server、agent-metrics……）。
-// 格式来源是 shared/logger 的 format()（[ts] [level] msg），两份文件逐行同构。
-
-// Startup-only rotation, same deal as relay-host.log: once the file crosses the
-// threshold, rename it to .old (overwriting the previous one). Never rotate
-// while running — this process appends through the tee below, and a Windows
-// rename of an in-use file would fail.
-const LOG_ROTATE_THRESHOLD_BYTES = 5 * 1024 * 1024;
-
-export function rotateLogIfNeeded(logPath, thresholdBytes = LOG_ROTATE_THRESHOLD_BYTES) {
-  let size;
-  try {
-    size = statSync(logPath).size;
-  } catch {
-    return false; // no log yet — nothing to rotate
-  }
-  if (size <= thresholdBytes) return false;
-  const oldPath = `${logPath}.old`;
-  try {
-    if (existsSync(oldPath)) unlinkSync(oldPath);
-  } catch {
-    /* previous .old locked; the rename below surfaces that */
-  }
-  try {
-    renameSync(logPath, oldPath);
-    return true;
-  } catch {
-    return false; // a log that cannot rotate must never block panel startup
-  }
-}
-
-// Tee stderr into the log file so control-plane operations and failures leave a
-// trace even though the process is windowless (its stderr goes nowhere else).
-// logger's sink already writes to process.stderr; this layers a file capture
-// underneath without changing that path. Returns a restore function — only
-// tests use it; the resident host keeps the tee for its whole lifetime.
-export function teeStderrToFile(logPath) {
-  mkdirSync(dirname(logPath), { recursive: true });
-  const origWrite = process.stderr.write.bind(process.stderr);
-  process.stderr.write = (chunk, encoding, callback) => {
-    try {
-      appendFileSync(logPath, chunk, typeof encoding === "string" ? encoding : "utf8");
-    } catch {
-      /* the log file must never block stderr */
-    }
-    return origWrite(chunk, encoding, callback);
-  };
-  return () => {
-    process.stderr.write = origWrite;
-  };
-}
+export { rotateLogIfNeeded, teeStderrToFile };
 
 // Crash trail, same shape as relay-host's appendCrashLog: a windowless process
 // that dies of an uncaught fault otherwise vanishes without a line. Stamped
@@ -269,8 +173,6 @@ export async function startPanelHost(options = {}) {
     ? createSessionUsage({ dir: join(paths.root, "usage") }) : null;
   const { server, logger, metricsCollector, router } = createServerFn({ ...options, reconcileShimsFn, sessionUsage });
   const preferredPort = options.port ?? PANEL_PORT;
-  // Never fatal to the panel — see discoverTerminalBackend.
-  if (!desktopMode) await discoverTerminalBackend(paths.root, { logger, ensureFn: options.ensureTerminalHostFn });
   const { port, reused, close } = await listenLoopbackPanel(server, preferredPort);
   if (reused) {
     logger.warn(`panel port ${port} already in use; reusing existing panel`);
@@ -283,10 +185,7 @@ export async function startPanelHost(options = {}) {
     sessionUsage.start(logger);
   }
 
-  // Relay log bridge: re-publish the relay process's log entries (keep-alive
-  // retries, stream faults) into this logger so the panel's 实时输出 window
-  // shows them again. Panel-host only — see startRelayLogBridge's comment
-  // for why the relay-host must never start one.
+  // Relay logs join the panel’s live output stream.
   const stopLogBridge = startRelayLogBridge(logger, paths.root);
 
   // 垫片对账：门牌跟随接线状态（shim-reconcile.mjs 头注释——「垫片随产品安
@@ -297,6 +196,7 @@ export async function startPanelHost(options = {}) {
   const shutdown = async (signal) => {
     logger.info(`${signal} received, closing panel host`);
     stopLogBridge();
+    router.stopActivityBridge?.();
     // 导入预览可能正攥着解到 %TEMP% 的包与明文密钥内存副本；退出前丢掉。
     try {
       router.dropDataBundleTickets?.();
@@ -317,7 +217,6 @@ export async function startPanelHost(options = {}) {
   }
 
   if (desktopMode) {
-    void discoverTerminalBackend(paths.root, { logger, ensureFn: options.ensureTerminalHostFn });
     if (!desktopRestricted) setImmediate(() => router.prewarmColdScans());
     if (!desktopRestricted && !desktopClientSyncAllowed()) {
       process.on("message", message => {

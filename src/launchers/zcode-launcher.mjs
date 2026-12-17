@@ -9,7 +9,6 @@ import { LOOPBACK_NO_PROXY } from "./launcher.mjs";
 import { loadStore, storePaths } from "../store/store-io.mjs";
 import { loadOrGenerateToken } from "./pi-relay-token.mjs";
 import { createLogger, createPanelForwardingLogger } from "../shared/logger.mjs";
-import { createPanelRouter } from "../panel/panel.mjs";
 import { createAgentMetricsCollector } from "../agents/agent-metrics.mjs";
 import { createUsageJournal } from "../shared/usage-journal.mjs";
 import {
@@ -66,7 +65,6 @@ function createOpenAIProductionDeps(options = {}) {
     recordGeneration: claudeDeps.recordGeneration,
     readGeneration: claudeDeps.readGeneration,
     effortInjector: claudeDeps.effortInjector,
-    panelRouter: createPanelRouter({ storePaths: paths, logger, metricsCollector }),
     metricsCollector,
     logger,
   };

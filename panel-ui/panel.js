@@ -11362,18 +11362,15 @@ async function api(method, path, body, signal) {
     setTerminalSessionChromeVisible(false);
   }
 
-  // 「未运行」空态动作钮分派：先现取宿主状态（host/status 路由在 relay 不可达时回
-  // state:"unknown" 而非报错）——running 说明 host 活着只是面板没连上，重连即可；
-  // stopped / exited 走启动通路；unknown 是 relay 没起，启动 relay 归侧栏按钮，
-  // 本钮只给可执行提示。
+  // 重连前向桌面主进程确认宿主状态，只有明确停止或退出时才请求启动。
   function dispatchTerminalUnavailableAction() {
     return api("GET", "/api/terminal/host/status").then((d) => {
       const state = normalizeTerminalHostState(d && typeof d.state === "string" ? d.state : "");
       if (state === "running") connectTerminalBackend();
       else if (state === "stopped" || state === "exited") startTerminalHost();
-      else toast("Relay 尚未就绪，请稍后重试", true);
+      else toast("终端服务尚未就绪，请稍后重试", true);
     }).catch(() => {
-      toast("Relay 尚未就绪，请稍后重试", true);
+      toast("终端服务尚未就绪，请稍后重试", true);
     });
   }
 
@@ -11395,10 +11392,10 @@ async function api(method, path, body, signal) {
   }
 
   // ── 终端宿主（terminal-host）生命周期 ──
-  // 状态真值在 relay，随 /api/status 每秒下发（refreshStatus → applyTerminalHostState）；
-  // 起停走 /api/terminal/host/start|stop，relay 不可达时这两个端点回 503（api() 抛出）。
+  // 桌面主进程管理终端状态，随 /api/status 每秒下发（refreshStatus → applyTerminalHostState）；
+  // 起停走 /api/terminal/host/start|stop，主进程不可达时回 503。
   // 状态词表即定稿四态：running / stopped（手动关停）/ exited（异常退出）/ unknown。
-  // 面板路由透传 relay 的细分词（stopped-manual / crashed），入前端前一律先归一，
+  // 面板路由透传主进程的细分词（stopped-manual / crashed），入前端前一律先归一，
   // 分支与徽标只认归一后的词。
   let terminalHostState = "unknown";
   // 起停在飞标志：一轮起停未落地前按住页头起停钮（轮询每拍重算可用态，不压住会重复
@@ -12599,7 +12596,7 @@ async function api(method, path, body, signal) {
       // 异常退出或非手动原因的未运行：进页自动拉起一次（无开关），拉起期间盖「启动中」
       autoStartTerminalHost();
     } else if (hostState !== "running") {
-      // unknown：宿主状态不可知（relay 不可达或面板初载）——不是停服也不是零会话。
+      // unknown：宿主状态不可知（面板初载或主进程未应答）——不是停服也不是零会话。
       // 本地已就绪时上一屏（终端画面或已确认的零会话）仍是可信结论，保留并只挂
       // 恢复提示；首连在飞保 pending；已定性失败落可重试的失败态；两者都不是
       // （无请求在飞、无定性）才维持既有「未运行」页——它的「启动服务」钮按宿主

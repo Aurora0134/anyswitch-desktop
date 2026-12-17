@@ -17,6 +17,7 @@ import { unpackChannelModelSlug, CHANNEL_MODEL_SEPARATOR } from "../channels/cha
 import { readFileSync } from "node:fs";
 import { getTokenPath, relayTokenAccepted } from "../launchers/pi-relay-token.mjs";
 import { relayDataRoot } from "./relay-settings.mjs";
+import { isTrustedPanelHostHeader, isTrustedPanelMutation } from "../shared/panel-http.mjs";
 import { desktopMode, desktopPorts, readDesktopServiceIdentity, serveDesktopIdentity } from "../shared/desktop-runtime.mjs";
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -953,12 +954,18 @@ export function createOpenAIRelayServer(deps) {
       return;
     }
 
-    // In-process control panel. Same server, same loopback binding, same token
-    // realm as the relay — mounted on a /panel prefix that cannot collide with
-    // the /openai/... and /api/hello routes. Only wired when a panelRouter is
-    // injected (resident host); the classic per-launch path leaves it unset.
-    if (path.startsWith("/panel") && deps.panelRouter) {
-      return deps.panelRouter.handle(req, res);
+    // Keep launcher reports and old bookmarks, without loading the control panel.
+    if (path === "/panel" || path.startsWith("/panel/")) {
+      if (!isTrustedPanelHostHeader(req.headers.host)) return sendJson(res, 403, { ok: false, error: "host" });
+      if ((path === "/panel" || path.startsWith("/panel/assets/")) && ["GET", "HEAD"].includes(req.method)) {
+        res.writeHead(302, { location: "http://127.0.0.1:" + desktopPorts.panel + "/panel" });
+        return res.end();
+      }
+      if (path === "/panel/api/session/report" && req.method === "POST" && deps.handleSessionReport) {
+        if (!isTrustedPanelMutation(req)) return sendJson(res, 403, { ok: false, error: "csrf" });
+        return deps.handleSessionReport(req, res);
+      }
+      return sendJson(res, 404, { ok: false, error: "not found" });
     }
 
     // A client already running at switch time may still hold a loopback URL.
@@ -1624,7 +1631,7 @@ export const PORT_OWNER_PROBE_ATTEMPTS = 4;
 export const PORT_OWNER_PROBE_DELAY_MS = 750;
 
 export function listenLoopback(server, preferredPort = DEFAULT_RELAY_PORT, deps = {}) {
-  if (desktopMode && deps.strict !== true) return Promise.reject(new Error("Desktop Relay must be started from the control panel"));
+  if (desktopMode && deps.strict !== true) return Promise.reject(new Error("Desktop Relay must be started by the desktop runtime"));
   const probe = deps.probe ?? probeRelay;
   const attempts = deps.attempts ?? PORT_OWNER_PROBE_ATTEMPTS;
   const delayMs = deps.delayMs ?? PORT_OWNER_PROBE_DELAY_MS;

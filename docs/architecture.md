@@ -7,7 +7,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - **凭据不出本机**：上游 API Key 用 Windows DPAPI（CurrentUser 作用域，单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`）按提供方封存，relay 仅在请求时即时解密，**从不落盘明文**。解密结果是否在本进程内保留由设置项「缓存上游密钥」决定（`credentialCacheEnabled`，默认开）：关闭时用后即焚、每个请求重新解密；开启时按**凭据密文哈希**复用已解出的值，密文一变（轮换密钥／改 `credentialFile`／换 store）立即失效，开关关掉的当下即清空内存中的明文。
 - **store 即唯一真相源**：一份 `store.json` 描述全部 provider、模型目录、模型映射与号池元数据，relay 路由纯靠它，管理面（panel）写、relay 与各端点配置写手读。
 - **无感多地址退避 + 协议透传**：主地址失败自动按序重试备用地址（180s 生成预算、5xx 透传）；Anthropic 客户端经 relay 无缝对接 OpenAI 兼容上游。
-- **桌面独立运行与受控生命周期**：由 Electron 主壳（`desktop/main.cjs` / `desktop/runtime.cjs`）托管 `panel`（`47920`）、`relay`（`47921`）与 `terminal`（`47923`）三个环回服务进程，Relay 随主进程启停，意外退出后由主进程退避重试。设置页通用面板支持免管理员权限开机自启（登录任务 **Anyswitch Desktop Panel**）。
+- **桌面独立运行与受控生命周期**：由 Electron 主壳（`desktop/main.cjs` / `desktop/runtime.cjs`）托管 `panel`（`47920`）、`relay`（`47921`）与 `terminal`（`47923`）三个环回服务进程，各进程独立启动和恢复。设置页通用面板支持免管理员权限开机自启（登录任务 **Anyswitch Desktop Panel**）。
 
 ## 2. 架构分层
 
@@ -38,12 +38,14 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 ┌───────────────────────┴──────────────────────────────────────────────┐
 │  Desktop Shell（desktop/main.cjs + desktop/runtime.cjs）             │
 │  Electron 托盘/窗口 + 内置更新器（desktop/updater.cjs）              │
-│  控制面面板（panel-host 127.0.0.1:47920）+ 终端宿主（127.0.0.1:47923）│
+│  直接管理 Panel、Relay 和 Terminal 三个子进程                        │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
 - **Desktop Shell**：`desktop/main.cjs` 与 `desktop/runtime.cjs` 负责单实例锁、托盘控制、内嵌面板窗口与受控子进程管理，并通过 `desktop/updater.cjs` 承接以官方 GitHub Releases 为来源、按 GitHub 资产摘要校验的桌面应用更新。
-- **relay**：启动后读 `store.json`，把客户端请求路由到对应上游；不持有任何持久秘密，会话 token 随进程生灭。
+- **Panel** 在 `47920` 提供桌面窗口和浏览器共用的管理界面。每次请求 `GET /panel/api/status` 时，面板通过一次 IPC 取得中继、终端和更新状态。Panel 意外退出后，主进程重试并在原窗口重新加载。
+- **Relay** 在 `47921` 根据 `store.json` 转发请求。该端口保留 `/panel` 跳转和启动器使用的 `POST /panel/api/session/report`。管理接口只在 Panel 提供。Relay 不可用时，依赖中继的请求可能中断，普通命令行和直连 Agent 仍可运行。
+- **Terminal** 在 `47923` 托管 PTY。Panel 通过 IPC 请求主进程启停终端，输入和输出流仍由面板转发给终端。Panel 或 Relay 重启不会结束已有 PTY。终端意外退出后，主进程在 10 分钟内最多自动重启 5 次。手动停用后保持停用，直到用户再次启动。退出应用会结束托管的进程树。
 - **端点配置写手**：store 变更即把托管渠道（号池归并后）整体重建进各家真实用户配置文件（如 `~/.codex/config.toml`、`~/.config/opencode/opencode.json` 等），行为与 Web 版生产直管一致；`src/shared/desktop-client-guardrail.mjs` 中的隔离镜像开关默认关闭。
 - 解耦点就是 store：管理面（panel）写、relay 与配置写手读，路由完全由 store 决定（不内置任何 provider 列表）。
 
@@ -121,7 +123,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/relay/openai-server.mjs` — OpenAI 前端 loopback HTTP 服务（服务身份标记 `anyswitch-relay`）。
 - `src/launchers/launch.mjs` — 生产装配线：组装 loadStore + DPAPI loadCredential + `createRetryingFetch`（180s 超时/指数退避/5xx 透传/502 兜底）。密钥加载独立成 `createCredentialLoader`：复用判据是**凭据密文的哈希**而非 mtime 或时间窗，因此轮换密钥、改 `credentialFile`、换 store 全部自动失效；失败按 `src/ops/dpapi.mjs` 的固定错误码归类成可落日志的原因，绝不回显底层文本。
 - `src/shared/service-health.mjs` — relay 自检：只统计「中继自身原因」的失败（取不到凭据、store 读不了或校验不过），连续 5 次即 `degraded`；清零信号是「真的把请求送到了上游」（它同时证明凭据读得出、网络出得去），客户端 4xx 与上游 429/5xx 都不计。结论随根路由下发，面板据此判断 relay 是否可正常服务。
-- 端口归属判定（`src/relay/openai-server.mjs` 的 `listenLoopback` + 根路由自检字段）— 启动时端口被占**重试 4 次、间隔 750ms**再判归属，确认当前监听端口的 `service` 标记是否为自家 `anyswitch-relay`，未命中时归因记录 `RELAY_PORT_FOREIGN`。
+- 桌面运行时严格绑定三个指定端口，端口占用时按服务独立重试。主进程校验子进程的 PID、端口和构建身份，服务间的环回请求还会核对实例归属。
 - `src/launchers/launcher.mjs` — Claude 启动器：注入端点与 token、设置 NO_PROXY、剥离继承 API Key；设置页「以 bypassPermissions 启动」开关注入的 `--dangerously-skip-permissions` 也在这里现读现用（用户已手带则不重复）。
 
 ### 桌面壳与控制面层
@@ -129,7 +131,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `desktop/desktop-dispatch.mjs` — `anyswitch.cmd` 入口的桌面调度器：注入 `ANYSWITCH_INSTALL_ROOT`、`ANYSWITCH_APP_ROOT`、桌面端口与版本构建身份，拉起 `src/.../*.mjs` 启动器。
 - `desktop/updater.cjs` / `desktop/update-provider.cjs` / `desktop/update-manifest.cjs` / `desktop/update-recovery.mjs` — Anyswitch Desktop 自更新面：固定从官方 GitHub Releases 发现版本与安装器，复用 `resources/service` 中的 release-service 查询与 net-proxy 出口，按 GitHub 资产的 SHA-256 与大小流式校验下载；用户确认「应用更新」后生成带本地 SHA-512 的离线恢复事务并执行安装。
 - `src/shared/desktop-runtime.mjs` / `src/shared/desktop-client-guardrail.mjs` — 桌面常量与运行环境契约（数据根 `Anyswitch Desktop`、安装根 `Programs\Anyswitch Desktop`、端口 `47920/47921/47923`、测试隔离沙箱契约与默认关闭的历史护栏开关）。
-- `src/relay/relay-host.mjs` — 常驻 relay 宿主（`127.0.0.1:47921`）。同时是唯一把运行日志落盘的进程（`logs/relay-host.log`），运行日志开关的活闸门装在这里；崩溃记录（`uncaughtException` / `unhandledRejection` 经 `appendCrashLog`）走直写路径，不受开关管。
+- `src/relay/relay-host.mjs` 负责中继服务、模型配置同步和请求统计。各进程分别写入 `logs/relay-host.log`、`logs/panel-host.log` 和 `logs/terminal-host.log`。
 - `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 尚未就绪时仍可查看状态。
 - `src/panel/panel.mjs` — 面板路由（`/panel` 与 `/panel/api/*`），与 `desktop/runtime.cjs` 协同处理应用信息、托盘/IPC 更新路由（`/panel/api/updates*`、`/panel/api/self-update*`）、开机自启（`/panel/api/autostart*`）、桌面快捷方式（`/panel/api/desktop-shortcut/create`）、客户端环境检测与升级（`/panel/api/environment*`）及 store/stats/skills/presets/terminal 接口。
 - `panel-ui/panel.html` / `panel-ui/panel.css` / `panel-ui/panel.js` — 桌面控制面板前端资源（含桌面标题栏控件、实时监测、渠道管理、Skills、提示词预设、使用统计、终端与设置视图）。
@@ -139,7 +141,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/agents/client-lifecycle.mjs` 按选定组件调用更新方式。`src/agents/npm-runtime.mjs` 检查 Node 与 npm 组合及生效的全局目录。`src/agents/npm-install.mjs` 负责核对包、试装和安装后验证。
 - `src/ops/version-check.mjs` 与 `src/ops/release-service.mjs` 负责客户端版本比较、官方版本查询与桌面版的 GitHub Releases 发现。本地结果缓存一分钟，成功的远端结果缓存十分钟。手动检测可强制刷新。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
-- `src/relay/relay-process-manager.mjs` — relay 生命周期管理（探针探测、状态查询）。
+- `src/agents/session-report.mjs` 处理启动器的会话统计上报。Panel 和 Relay 共用这段逻辑。
 - `src/agents/agent-sync.mjs` 按接管选择同步客户端模型。看板通过 `POST /panel/api/model-takeover` 请求切换单个 Agent，面板用 `GET /panel/api/status` 返回接管选择与服务状态。
 - `src/relay/relay-settings.mjs` — 持久设置（`%LOCALAPPDATA%\Anyswitch Desktop\settings.json`，原子写）：keep-alive（`mode: "off" | "on"`、`maxRetries`、`backoffMs`、`endpoints`）、`updateChannel`、Claude 四档接管开关（`claudeTierMappingsEnabled`）、bypassPermissions 启动开关（`claudeBypassPermissions`）、运行日志总开关（`loggingEnabled`）、最低显示级别（`logLevel`）与上游密钥缓存开关（`credentialCacheEnabled`）等，由现读闸门即时生效、不按 mtime 缓存。
 - `src/agents/instance-socket-owner.mjs` — relay 侧 socket→PID 兜底数据源：解析 netstat 输出维护「连接对端端口 → 客户端进程 PID」缓存，openai 服务器在请求无 `x-agent-instance` 头时用它合成 `<agentId>-<PID>` 实例 id。
@@ -189,7 +191,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 ### 会话与终端管理层
 - `src/agents/session-scan.mjs` / `src/agents/session-scan-worker.mjs` — 各端点本地会话历史只读扫描。
-- `src/terminal/terminal-host.mjs` / `src/terminal/terminal-rail-store.mjs` / `src/terminal/terminal-process-manager.mjs` / `src/terminal/terminal-attribution.mjs` — 内置虚拟终端宿主（`127.0.0.1:47923`）、会话分文件存储、左侧栏分组持久化（`version: 1` schema）与终端进程归属。
+- `src/terminal/terminal-host.mjs` / `src/terminal/terminal-rail-store.mjs` / `src/terminal/terminal-attribution.mjs` — 内置虚拟终端宿主（`127.0.0.1:47923`）、会话分文件存储、左侧栏分组持久化（`version: 1` schema）与终端进程归属。
 
 ### 凭据、鉴权与安装/打包运维
 - `src/ops/dpapi.mjs` / `dpapi.ps1` — DPAPI 桥：`protect(plaintext, providerId)` / `unprotect(ciphertext, providerId)`，不缓存不记录、自分配缓冲区退出清零；使用单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`。失败仅返固定错误码，绝不回显底层文本。

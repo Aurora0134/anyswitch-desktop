@@ -313,8 +313,7 @@ export function createProductionDeps({
   let generation = null;
 
   // Per-launch session reporter: pushes cumulative per-session metrics to the
-  // panel's /panel/api/session/report endpoint. The report URL targets the
-  // resident panel relay. Failure to reach the panel is silent —
+  // resident relay's /panel/api/session/report endpoint. Failure is silent —
   // metrics are best-effort and must never break the relay's primary job.
   //
   // The snapshots also carry this process's model-stability records

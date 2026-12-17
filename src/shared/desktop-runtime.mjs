@@ -36,7 +36,7 @@ export function desktopClientSyncAllowed(port = desktopPorts.relay) {
 }
 
 export function desktopServiceHostAllowed(kind) {
-  if (!["panel", "relay"].includes(kind)) return false;
+  if (!["panel", "relay", "terminal"].includes(kind)) return false;
   if (desktopIsolated) {
     const excludedPorts = [...Object.values(DESKTOP_WEB_PORTS), ...Object.values(DESKTOP_STANDALONE_PORTS)];
     return new Set(Object.values(desktopPorts)).size === 3
@@ -114,7 +114,7 @@ export async function fetchOwnedDesktopService(url, init = {}) {
 export function watchOwnedParent(shutdown, proc = process) {
   if (!desktopMode || typeof proc.send !== "function") return;
   proc.on("message", (message) => {
-    if (message?.type === "shutdown") shutdown(message.id);
+    if (message?.type === "shutdown") shutdown(message.id, message.clearSessions === true);
   });
   proc.on("disconnect", () => shutdown());
   if (!proc.connected) shutdown();

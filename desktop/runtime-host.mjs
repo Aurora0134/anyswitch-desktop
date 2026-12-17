@@ -2,7 +2,7 @@ import { desktopBuild, desktopServiceHostAllowed, desktopMode, desktopPorts, wat
 
 const kind = process.argv[2];
 if (!desktopMode || !desktopBuild.version || !desktopBuild.buildId || !process.connected
-    || !desktopServiceHostAllowed(kind)) {
+    || !["panel", "relay"].includes(kind) || !desktopServiceHostAllowed(kind)) {
   process.exit(1);
 }
 
@@ -31,9 +31,9 @@ function requestFromDesktop(request) {
 }
 
 process.on("message", (message) => {
-  if (message?.type === "client-sync-authorized" && !shuttingDown) {
+  if (message?.type === "client-sync-authorized" && kind === "relay" && !shuttingDown) {
     process.env.ANYSWITCH_DESKTOP_CLIENT_SYNC = "1";
-    if (kind === "relay") host?.authorizeClientSync?.();
+    host?.authorizeClientSync?.();
   }
   if (message?.type !== "response") return;
   const waiter = pending.get(message.id);
@@ -56,7 +56,12 @@ async function shutdown(id) {
   if (!host) return;
   try {
     await host.shutdown("desktop runtime");
-    process.exit(0);
+    if (kind === "panel") {
+      // Let pending IPC and socket close callbacks finish on Windows. Bound
+      // the wait if a background operation still keeps the event loop alive.
+      if (process.connected) process.disconnect();
+      setTimeout(() => process.exit(0), 1000).unref();
+    } else process.exit(0);
   } catch (error) {
     process.stderr.write(error.stack || String(error));
     shuttingDown = false;

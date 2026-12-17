@@ -1,23 +1,7 @@
-// Control-panel HTTP routes. Mounted on both:
-//   - panel-host.mjs (127.0.0.1:47920) — the desktop control plane; stays up
-//     when the relay is stopped. This is the ONLY place the panel page is
-//     served, and the only place that owns panel-host lifecycle.
-//   - relay-host.mjs — data plane. It mounts the same router
-//     for its API surface (per-launch relays POST session/report here), but its
-//     `/panel` document 302s to 47920: two live copies of the page on two ports
-//     would mean lifecycle buttons acting on whichever process happens to serve
-//     them, and a relay-restart request handled BY the relay is self-kill.
-//
-// Authentication: NONE. Loopback binding is the network boundary (non-127
-// peers already 403), and every request — read or write — must carry a
-// loopback Host header, so a browser DNS-rebinding page that reaches this
-// socket by its rebound name cannot read or write the surface. Writes
-// (start/stop/restart, settings, autostart, session report) additionally
-// require Origin/Referer on the panel or relay port plus header
-// X-AnySwitch-Panel: 1, so a random page on this machine cannot POST those
-// routes. Credentials are never echoed. The relay Bearer token still guards
-// /v1/* and /openai/* and is not pasted into the browser.
-
+// Desktop UI and management API. Model requests go directly to the resident Relay.
+import { isTrustedPanelHostHeader, isTrustedPanelMutation, readJsonBody, sendJson } from "../shared/panel-http.mjs";
+export { isTrustedPanelHostHeader, isTrustedPanelOrigin, isTrustedPanelMutation, BodyTooLargeError } from "../shared/panel-http.mjs";
+import { createSessionReportHandler } from "../agents/session-report.mjs";
 import { mkdirSync, readFileSync, statSync, lstatSync, readdirSync, existsSync, chmodSync, unlinkSync, createWriteStream } from "node:fs";
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -29,8 +13,7 @@ import { loadSettings, saveSettings, defaultSettingsPath, createLogLevelGate } f
 import { logLevelAllows } from "../shared/logger.mjs";
 import { desktopBuild, desktopClientSyncAllowed, desktopMode, desktopPorts, fetchOwnedDesktopService, probeDesktopService } from "../shared/desktop-runtime.mjs";
 import { loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
-import { getRelayStatus, RELAY_PORT } from "../relay/relay-process-manager.mjs";
-import { AGENT_ENDPOINTS, readModelTakeover } from "../agents/model-takeover.mjs";
+import { AGENT_ENDPOINTS, readModelTakeover, isModelManaged } from "../agents/model-takeover.mjs";
 import { spawnAgentSync } from "../agents/agent-sync-spawn.mjs";
 import { readSyncStatus, writeSyncStatus, syncStatusFromResult } from "../shared/sync-status.mjs";
 import { createSkillsService, pickFile, pickFolder } from "../agents/agent-skills.mjs";
@@ -44,7 +27,6 @@ import { createUsageJournal, dayKey } from "../shared/usage-journal.mjs";
 import { attributeTerminalSessions, filterTerminalRequestRows } from "../terminal/terminal-attribution.mjs";
 import { AGENT_TERMINAL_TARGETS, AGENT_RELAY_PORT, buildAgentSessionLaunch, terminalProfileAvailable } from "../agents/agent-session-env.mjs";
 import { createUsageStats, clampStatDays, stripWirePrefix } from "../shared/usage-stats.mjs";
-import { spawnPanelHostRestartHelper } from "./panel-host-restart-helper.mjs";
 import {
   clientUpdateJournalDir,
   clientUpdateStatus,
@@ -57,7 +39,6 @@ import {
 } from "../agents/client-update-journal.mjs";
 import { loadMessages as sessionLoadMessages, deleteSessions as sessionDeleteSessions, buildTurns as sessionBuildTurns, defaultScanner as sessionScanner, readOpencodeBusy, uniqueSessionRows } from "../agents/session-scan.mjs";
 import { createSessionScanOffload } from "../agents/session-scan-worker.mjs";
-import { TERMINAL_HOST_PORT } from "../terminal/terminal-process-manager.mjs";
 import { probeTerminalCommandTree as defaultProbeTerminalCommandTree, SWITCH_GUARD_PROBE_TIMEOUT_MS } from "../terminal/terminal-switch-guard.mjs";
 import { createTerminalSwitchLog } from "../terminal/terminal-switch-log.mjs";
 import {
@@ -96,14 +77,8 @@ const REPO_XTERM_CSS = join(APP_DIR, "node_modules", "@xterm", "xterm", "css", "
 const REPO_XTERM_FIT_JS = join(APP_DIR, "node_modules", "@xterm", "addon-fit", "lib", "addon-fit.js");
 const REPO_XTERM_UNICODE11_JS = join(APP_DIR, "node_modules", "@xterm", "addon-unicode11", "lib", "addon-unicode11.js");
 const REPO_XTERM_WEBGL_JS = join(APP_DIR, "node_modules", "@xterm", "addon-webgl", "lib", "addon-webgl.js");
-// The one place the panel page lives. relay-host's copy of this router sends
-// document requests here instead of serving a second, indistinguishable copy.
-const CONTROL_PLANE_PANEL_URL = `http://127.0.0.1:${desktopPorts.panel}/panel`;
-// Panel self-restart timing: how long after the response has flushed we let the
-// socket settle before exiting, and the ceiling for the case where the flush
-// never completes because the client already hung up.
-const PANEL_HOST_EXIT_GRACE_MS = 150;
-const PANEL_HOST_EXIT_BACKSTOP_MS = 1_200;
+const RELAY_PORT = desktopPorts.relay;
+const TERMINAL_HOST_PORT = desktopPorts.terminal;
 
 // 会话列表快照的 TTL（见 createSessionsListSnapshot）。同样是 stale-while-
 // revalidate：TTL 内复用上一次全盘扫描结果，过期后先交旧值再后台补一拍。
@@ -120,12 +95,6 @@ const LOG_DAY_MS = 24 * 60 * 60 * 1000;
 const LOG_STATUSES = ["all", "ok", "http_429", "http_5xx", "http_4xx", "network", "timeout"];
 const LOG_PAGE_SIZES = [20, 50, 100];
 
-// All legitimate panel bodies are KB-scale JSON (settings, aliases, store
-// writes). Anything past 1MB is a malfunctioning or hostile client, so the
-// body reader cuts it off instead of buffering it. Same class shape as the
-// BodyTooLargeError in server.mjs / openai-server.mjs,
-// defined locally so the panel does not drag in the relay's dep chain.
-const MAX_BODY_BYTES = 1024 * 1024;
 const IMPORT_UPLOAD_MAX_BYTES = 256 * 1024 * 1024;
 const IMPORT_UPLOAD_DIR = join(tmpdir(), "anyswitch-import-uploads");
 const IMPORT_UPLOAD_TTL_MS = 60 * 60 * 1000;
@@ -328,14 +297,6 @@ function readMultipartUpload(req, target) {
 }
 
 
-export class BodyTooLargeError extends Error {
-  constructor() {
-    super("request body too large");
-    this.name = "BodyTooLargeError";
-    this.statusCode = 413;
-  }
-}
-
 // 「Agent 装在本机」的判定规则（环境检测 clients → 可见 id 集）：
 // 任一安装形态（CLI/桌面）status 非 not_found（found 或 error）即算在——检测
 // 出错按在（fail-open，宁可多显示也不藏掉真实存在的 Agent）；全部形态都
@@ -407,17 +368,6 @@ export function createPromptsPanelService({ base = process.env, homeDir, isEndpo
         (isEndpointVisible(endpointId) ? data.resolveForEndpoint(endpointId) : []));
     },
   };
-}
-
-// extraHeaders：需要与直通代理保持同一响应头时用（终端读路由的 cache-control）。
-function sendJson(res, status, body, extraHeaders = null) {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "content-type": "application/json",
-    "content-length": Buffer.byteLength(text),
-    ...(extraHeaders ?? {}),
-  });
-  res.end(text);
 }
 
 // sendJson 的已序列化版：正文在服务侧（扫描 worker 线程）就是现成 JSON 文本，
@@ -548,62 +498,6 @@ function createSessionsListSnapshot(load, ttlMs) {
       if (inFlight.p) inFlight.p.then(apply, () => {});
     },
   };
-}
-
-function loopbackHttpOrigin(origin) {
-  if (!origin || typeof origin !== "string") return null;
-  try {
-    const url = new URL(origin);
-    if (url.protocol !== "http:") return null;
-    if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return null;
-    return url;
-  } catch {
-    return null;
-  }
-}
-
-// AUTH-1 · DNS rebinding 读面门：重绑定页以自己的域名打到同一环回套接字，
-// Host 头是请求里唯一「浏览器自报它以为在跟谁说话」的输入。只认环回主机名；
-// 端口不校验——浏览器 Host 由 URL 生成，重绑定页必须以真实端口寻址，伪造端口
-// 对浏览器攻击者不可得，而同一 router 同时挂在 panel 端口、relay 端口与
-// 测试/DI 的临时端口上，钉死端口反而要穿线传参。畸形或缺头一律 fail closed。
-// （Node 的 URL 对 IPv6 字面量的 .hostname 保留方括号，故集合里的 [::1] 带框。）
-export function isTrustedPanelHostHeader(hostHeader) {
-  if (typeof hostHeader !== "string" || hostHeader === "") return false;
-  let url;
-  try {
-    url = new URL(`http://${hostHeader.toLowerCase()}`);
-  } catch {
-    return false;
-  }
-  return url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
-}
-
-export function isTrustedPanelOrigin(origin, hostHeader) {
-  const url = loopbackHttpOrigin(origin);
-  if (!url) return false;
-  const host = typeof hostHeader === "string" ? hostHeader.toLowerCase() : "";
-  if (host) {
-    const hostUrl = loopbackHttpOrigin(`http://${host}`);
-    if (hostUrl && hostUrl.host === url.host) return true;
-  }
-  return url.port === String(desktopPorts.panel) || url.port === String(RELAY_PORT);
-}
-
-export function isTrustedPanelMutation(req) {
-  const header = req?.headers?.["x-anyswitch-panel"];
-  if (header !== "1") return false;
-  const host = req.headers.host;
-  const origin = req.headers.origin;
-  if (origin) return isTrustedPanelOrigin(origin, host);
-  const referer = req.headers.referer;
-  if (!referer) return false;
-  try {
-    const url = new URL(referer);
-    return isTrustedPanelOrigin(`${url.protocol}//${url.host}`, host);
-  } catch {
-    return false;
-  }
 }
 
 // Pull-mode telemetry: fetch the relay's authoritative live agent metrics from
@@ -822,52 +716,6 @@ async function defaultRestartTerminalSession(id, body, { token } = {}) {
   }
 }
 
-// Terminal-host lifecycle pull: the relay owns the host child and
-// reports its state at /terminal-host/status (same relay-token guard as
-// /api/internal/*). Returns the parsed payload, or null when the relay is
-// unreachable so callers degrade instead of erroring.
-async function defaultFetchTerminalHostStatus(root, token) {
-  if (!token) return null;
-  try {
-    const response = await fetchOwnedDesktopService(`http://127.0.0.1:${RELAY_PORT}/terminal-host/status`, {
-      headers: { authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(1500),
-    });
-    if (!response.ok) return null;
-    const data = await response.json();
-    if (data && typeof data === "object") return data;
-    return null;
-  } catch {
-    // Relay may be stopped, starting, or not yet listening.
-    return null;
-  }
-}
-
-// start/stop against the same relay routes. The stop route waits for the child
-// to actually exit (plus the optional session sweep), so the action budget sits
-// well above the status pull's. Returns { status, body }, or null when the
-// relay is unreachable (the caller answers 503 relay_unavailable).
-async function defaultCallTerminalHostAction(action, body, { token } = {}) {
-  if (!token) return null;
-  try {
-    const response = await fetchOwnedDesktopService(`http://127.0.0.1:${RELAY_PORT}/terminal-host/${action}`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify(body ?? {}),
-      signal: AbortSignal.timeout(15000),
-    });
-    const payload = await response.json().catch(() => null);
-    return { status: response.status, body: payload };
-  } catch {
-    return null;
-  }
-}
-
-// The relay answers with the state nested under `host`; the panel-facing
-// payload is flat. The state vocabulary itself (running / stopped /
-// stopped-manual / crashed) passes through verbatim — the panel page renders
-// it directly — and manualStop is derived when the relay only encodes it in
-// the state name.
 function normalizeTerminalHostStatus(data) {
   const raw = data?.host && typeof data.host === "object" ? data.host : data;
   const state = typeof raw?.state === "string" ? raw.state : "unknown";
@@ -888,19 +736,13 @@ function normalizeTerminalHostStatus(data) {
 // subscriber fan-out. The relay being down is not an error: the bridge
 // retries on a timer and the panel keeps showing its own entries.
 //
-// MUST only be started by the standalone panel-host (47920). The relay-host
-// mounts the same router and streams its own logger natively — starting the
-// bridge there would subscribe the relay to its own log endpoint and
-// amplify every entry into an infinite loop.
-//
 // 首连与重连不对称（审计 A3）：首连用 ?live=1 不拿历史——面板进程刚起时把中继侧
 // 500 条存量倒灌进本进程总线，只会与各自落盘文件里的旧账重复。首连之后的重连
 // 改要全量历史，重放行过两道闸。第一道是出世水位线（首连成功那一刻的
 // Date.now()）：早于它的行是本面板进程出生前就躺在中继环里的存量，判重簿只认
 // 本进程桥接过的行，分不清它们与断线窗口的新行，不滤的话面板「清空」只清自己
 // 的环，下一次重连时这批旧账会整批涌回。第二道按 (ts, level, message) 查判重簿
-// 滤掉已桥过的行；断窗新行与中继重启窗口的启动段（listening、初始同步、
-// terminal host 结果）晚于水位线、不在簿里，照常补回。桥接透传帧内 ts：补回段与
+// 滤掉已桥过的行；断窗新行与中继重启窗口的启动段（listening、初始同步）晚于水位线、不在簿里，照常补回。桥接透传帧内 ts：补回段与
 // 断窗行带真实发生时刻进环、SSE 帧与落盘行，跨面板宿主重启后同一条中继行时间
 // 戳不漂移，浏览器端 (ts, level, message) 去重键保持稳定。
 export function startRelayLogBridge(logger, relayRoot) {
@@ -1020,11 +862,7 @@ export function startRelayLogBridge(logger, relayRoot) {
 // browser SSE alive too. The relay being down is not an error: the bridge
 // retries with exponential backoff and the cache keeps the last known truth.
 //
-// Unlike the log bridge, subscribing the relay to its own stream would only be
-// wasteful, not self-amplifying (nothing re-enters the source bus) — still,
-// the bridge is created lazily on the first browser subscription, and the
-// panel page lives on panel-host only, so relay-host never starts one in
-// practice.
+// Start lazily when the first browser subscribes.
 export function startRelayActivityBridge(relayRoot) {
   let stopped = false;
   let controller = null;
@@ -1168,22 +1006,11 @@ export function createPanelRouter({
   // Isolate client configuration writes in a short-lived sync worker.
   spawnAgentSyncFn = spawnAgentSync,
   // 垫片对账（shim-reconcile.mjs）：手动同步完成后对齐终端命令门牌与接线状
-  // 态。默认 null——只有真正的面板宿主（startPanelHost）注入真实现；路由器单
-  // 测试与 relay-host 副本不注入即不触发，绝不碰真实注册表。
+  // 态。只有面板宿主（startPanelHost）注入真实现。
   reconcileShimsFn = null,
   getRelayStatusFn = requestFromDesktop
     ? async () => (await requestFromDesktop({ method: "GET", path: "/panel/api/relay/status", query: {} })).body.relay
-    : (root) => getRelayStatus(root),
-  // Which process owns this router copy: "panel-host" = the control plane on
-  // 47920 (serves the page, owns panel lifecycle), "relay-host" = the data
-  // plane (API surface only; its /panel document redirects).
-  hostKind = "panel-host",
-  // Panel-host restart: fire the detached one-shot that waits for 47920 to be
-  // released and brings the replacement up. Both this and the self-exit are
-  // injectable so the router is unit-testable without spawning processes or
-  // the test runner killing itself.
-  spawnPanelHostRestartFn = spawnPanelHostRestartHelper,
-  exitPanelHostFn = (code) => process.exit(code),
+    : async () => ({ status: "unknown", pid: null, port: RELAY_PORT }),
   // Pull-mode telemetry: where handleAgents fetches live metrics from. Kept
    // injectable so tests don't need a real relay bound.
    fetchRelayAgents = defaultFetchRelayAgents,
@@ -1254,12 +1081,12 @@ export function createPanelRouter({
      timer.unref?.();
      return timer;
    },
-   // Terminal-host lifecycle against the relay (/terminal-host/*): the
-   // relay owns the host child, so status/start/stop all live there behind the
-   // same relay-token guard as /api/internal/*. Injectable so tests never
-   // touch a live relay.
-   fetchTerminalHostStatus = defaultFetchTerminalHostStatus,
-   callTerminalHostAction = defaultCallTerminalHostAction,
+  fetchTerminalHostStatus = async () => (await requestFromDesktop?.({
+    method: "GET", path: "/panel/api/terminal/host/status",
+  }))?.body,
+  callTerminalHostAction = (action, body) => requestFromDesktop?.({
+    method: "POST", path: "/panel/api/terminal/host/" + action, body,
+  }),
   // Agent-activity push bridge (startRelayActivityBridge): this process's
   // subscription to the relay's agents-activity SSE plus its latest-state
   // cache. Injectable so tests never touch a live relay; `null` lazily builds the
@@ -1574,9 +1401,6 @@ export function createPanelRouter({
     if (list === null) return sendJson(res, 503, { ok: false, error: "terminal_host_unavailable" });
     // Output buffers belong to the SSE stream, not the polling list.
     const sessions = list.map(({ buffer, ...rest }) => rest);
-    // 绑定捕获只在控制面进程跑：relay 侧也挂着同一套路由器，绑定库只认
-    // panel-host 一个写入方（页面本来就只由 47920 服务，relay 实际收不到
-    // 这个轮询，这里把「实际」钉成「制度」）。
     // 捕获是旁路：先让列表响应落地，扫描调度排在当前 turn 之后（见
     // scheduleBindingCapture）。修前这里是同步调用，扫描把这一拍整段按住。
     // 绑定身份随列表下发（boundConversation）：页签＝视口之后，★全新会话★的终端
@@ -1585,18 +1409,16 @@ export function createPanelRouter({
     // 的进程——同一个对话被两个进程同时写。与 resume 分开命名：resume 是「创建时
     // 要求续接的身份」（去重/换绑读它），boundConversation 是「这条终端现在实际在
     // 跑的对话」（live 匹配读它）。同样只认控制面，同样要求 agentId＋cwd 对得上。
-    if (hostKind === "panel-host") {
-      const store = terminalBindings();
-      for (const session of sessions) {
-        if (!session || typeof session.id !== "string") continue;
-        const binding = store.get(session.id);
-        if (!binding || typeof binding.conversationId !== "string" || !binding.conversationId) continue;
-        if (typeof binding.agentId === "string" && binding.agentId !== session.agentId) continue;
-        if (typeof binding.cwd === "string" && typeof session.cwd === "string" && !sameCwd(binding.cwd, session.cwd)) continue;
-        session.boundConversation = { endpoint: binding.agentId, id: binding.conversationId };
-      }
+    const store = terminalBindings();
+    for (const session of sessions) {
+      if (!session || typeof session.id !== "string") continue;
+      const binding = store.get(session.id);
+      if (!binding || typeof binding.conversationId !== "string" || !binding.conversationId) continue;
+      if (typeof binding.agentId === "string" && binding.agentId !== session.agentId) continue;
+      if (typeof binding.cwd === "string" && typeof session.cwd === "string" && !sameCwd(binding.cwd, session.cwd)) continue;
+      session.boundConversation = { endpoint: binding.agentId, id: binding.conversationId };
     }
-    if (hostKind === "panel-host") scheduleBindingCapture(sessions);
+    scheduleBindingCapture(sessions);
     // 空列表仍要清理失效绑定，但无需唤醒各客户端的会话扫描和保温定时器。
     const feed = sessions.length ? await pulledDetectedProcesses(terminalPullToken()) : null;
     const detected = feed ? feed.processes : null;
@@ -2067,6 +1889,9 @@ export function createPanelRouter({
     } catch {
       /* 读取失败不挡切换本身：权限开关按默认（关）组装 */
     }
+    if (await needsUnavailableRelay(endpoint)) {
+      return sendJson(res, 503, { ok: false, error: "中继尚未就绪，请稍后重试" });
+    }
     let launch;
     try {
       launch = buildAgentSessionLaunch({
@@ -2271,6 +2096,11 @@ export function createPanelRouter({
     return sendJson(res, restarted.status || 200, restarted.body ?? {});
   }
 
+  // Shell and direct Agent sessions remain usable during a Relay outage.
+  async function needsUnavailableRelay(agentId) {
+    return desktopMode && isModelManaged(agentId, base) && !await probeDesktopService("relay");
+  }
+
   // 一键启动 CLI Agent：本路由只做组装与转发。launch（cmd /c 包装——归属链
   // 的硬前提，见 agent-session-env.mjs）与 env（Anyswitch 凭证，只走环境变
   // 量）在服务端拼好后交给 terminal-host 起 PTY；env 不落盘，也不经响应回
@@ -2285,6 +2115,9 @@ export function createPanelRouter({
     const agentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
     if (!Object.prototype.hasOwnProperty.call(AGENT_TERMINAL_TARGETS, agentId)) {
       return sendJson(res, 400, { ok: false, error: "请选择一个要启动的 CLI Agent" });
+    }
+    if (await needsUnavailableRelay(agentId)) {
+      return sendJson(res, 503, { ok: false, error: "中继尚未就绪，请稍后重试" });
     }
     const token = terminalPullToken();
     if (!token) return sendJson(res, 503, { ok: false, error: "终端服务不在运行，请稍后重试" });
@@ -2365,6 +2198,9 @@ export function createPanelRouter({
       } catch {
         claudeBypassPermissions = false;
       }
+      if (await needsUnavailableRelay(session.agentId)) {
+        return sendJson(res, 503, { ok: false, error: "中继尚未就绪，请稍后重试" });
+      }
       let launch;
       try {
         launch = buildAgentSessionLaunch({
@@ -2383,7 +2219,7 @@ export function createPanelRouter({
       // resume 接线：绑定/兜底扫描判得出原对话就追加续会参数，判不出维持
       // 空白复活——接线失败绝不挡复活本身（catch 回落 null）。只在控制面
       // 进程接（绑定库单写入方，同列表捕获的门）。
-      bindingPlan = hostKind === "panel-host" ? await resolveBindingForRevive(session).catch(() => null) : null;
+      bindingPlan = await resolveBindingForRevive(session).catch(() => null);
       // 已确认要续接的对话同时写回宿主身份：进程生日随复活前移后，
       // 兜底行若只看无 resume 会把旧对话误显示成「新会话」。
       const binding = bindingPlan?.binding;
@@ -2458,29 +2294,10 @@ export function createPanelRouter({
     sendJson(res, 200, { ok: true, requests: filterTerminalRequestRows(rows, { agentId, instanceId, instanceIds }) });
   }
 
-  // ---- Terminal host lifecycle (relay-owned child, panel drives it) ----
-  // /api/status 每秒一拍，host 状态随帧下发；若每拍都直取 relay 等于给它多开
-  // 一条轮询，所以轮询侧走短 TTL 缓存。终端页进页要拿现值判态（等不起上一帧），
-  // 专用端点永远直取并顺手刷新缓存；start/stop 落地后作废缓存，下一拍立即重取。
-  const TERMINAL_HOST_STATUS_TTL_MS = 1500;
-  let terminalHostStatusCache = null; // { at, value: object|null }
-
+  // Terminal lifecycle is managed over the desktop IPC channel.
   async function pullTerminalHostStatus() {
-    let value = null;
-    try {
-      value = await fetchTerminalHostStatus(relayRoot, relayPullToken());
-    } catch {
-      value = null; // 注入实现抛错与 relay 不可达同等待遇：轮询链不炸
-    }
-    terminalHostStatusCache = { at: Date.now(), value };
-    return value;
-  }
-
-  async function getTerminalHostStatusCached() {
-    if (terminalHostStatusCache && Date.now() - terminalHostStatusCache.at < TERMINAL_HOST_STATUS_TTL_MS) {
-      return terminalHostStatusCache.value;
-    }
-    return pullTerminalHostStatus();
+    try { return await fetchTerminalHostStatus(); }
+    catch { return null; }
   }
 
   async function handleTerminalHostStatus(res) {
@@ -2491,9 +2308,8 @@ export function createPanelRouter({
 
   async function handleTerminalHostStart(res) {
     logger?.info("Terminal host start requested from panel control");
-    const result = await callTerminalHostAction("start", {}, { token: relayPullToken() });
-    if (!result) return sendJson(res, 503, { ok: false, error: "relay_unavailable" });
-    terminalHostStatusCache = null;
+    const result = await callTerminalHostAction("start", {});
+    if (!result) return sendJson(res, 503, { ok: false, error: "terminal_host_unavailable" });
     const payload = result.body;
     if (payload?.ok === true) return sendJson(res, 200, { ok: true, state: normalizeTerminalHostStatus(payload).state });
     return sendJson(res, result.status || 500, payload ?? { ok: false, error: "terminal_host_start_failed" });
@@ -2507,9 +2323,8 @@ export function createPanelRouter({
       return sendJson(res, error.statusCode ?? 400, { ok: false, error: error.message });
     }
     logger?.info("Terminal host stop requested from panel control");
-    const result = await callTerminalHostAction("stop", body, { token: relayPullToken() });
-    if (!result) return sendJson(res, 503, { ok: false, error: "relay_unavailable" });
-    terminalHostStatusCache = null;
+    const result = await callTerminalHostAction("stop", body);
+    if (!result) return sendJson(res, 503, { ok: false, error: "terminal_host_unavailable" });
     const payload = result.body;
     if (payload?.ok === true) return sendJson(res, 200, { ok: true });
     return sendJson(res, result.status || 500, payload ?? { ok: false, error: "terminal_host_stop_failed" });
@@ -2599,26 +2414,22 @@ export function createPanelRouter({
       // store-io is part of the same app dir; a failure here is "store unreadable",
       // surfaced as storeOk:false rather than a crash.
     }
-    // Desktop owns the Relay child and reports its observed health over IPC.
+    // One IPC round trip for service and update status.
     let relay = { status: "unknown", pid: null, port: RELAY_PORT };
-    try {
-      relay = (await getRelayStatusFn(relayRoot)) ?? relay;
-    } catch (err) {
-      logger?.error(`relay status probe failed: ${err.message}`);
-    }
-    // 终端宿主状态随状态帧下发：真值在 relay（宿主是它的子进程），面板进程本地
-    // 没有等价物。走短 TTL 缓存避免秒级轮询翻倍 relay 压力；relay 不可达时报
-    // unknown，不拖垮状态帧本身。
     let terminalHost = { state: "unknown", manualStop: false };
-    const hostStatus = await getTerminalHostStatusCached();
-    if (hostStatus) {
-      const normalized = normalizeTerminalHostStatus(hostStatus);
-      terminalHost = { state: normalized.state, manualStop: normalized.manualStop };
-    }
     let selfUpdate = null;
-    if (requestFromDesktop) {
-      const frame = await requestFromDesktop({ method: "GET", path: "/panel/api/self-update/frame", query: {} });
-      if (frame.status === 200) selfUpdate = frame.body;
+    try {
+      const frame = requestFromDesktop
+        ? (await requestFromDesktop({ method: "GET", path: "/panel/api/status" })).body
+        : { relay: await getRelayStatusFn(relayRoot), terminalHost: await pullTerminalHostStatus() };
+      relay = frame?.relay ?? relay;
+      if (frame?.terminalHost) {
+        const { state, manualStop } = normalizeTerminalHostStatus(frame.terminalHost);
+        terminalHost = { state, manualStop };
+      }
+      selfUpdate = frame?.selfUpdate ?? null;
+    } catch (err) {
+      logger?.error("desktop status unavailable: " + err.message);
     }
     sendJson(res, 200, {
       ...desktopBuild,
@@ -2643,63 +2454,6 @@ export function createPanelRouter({
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err.message });
     }
-  }
-
-  // Restart THIS process so the next page load runs the code on disk. Cannot
-  // be done in place: the replacement can only bind 47920 after we release it
-  // (listenLoopbackPanel returns {reused:true} without serving when the port is
-  // taken), and nothing else supervises panel-host — hence the detached helper
-  // that waits for the release and spawns the new host. Order matters: answer
-  // first, exit after the response has flushed, or the browser sees a dead
-  // connection with no way to tell "restarting" from "failed".
-  // 自杀换新共用的编排：拉起一次性 helper（等 47920 释放再拉起新 panel-host），
-  // 并武装兜底退出。退出时机交给调用方——HTTP 重启钩在响应 flush 上，自更新
-  // 监听器没有响应可等，进宽限即退。spawn 失败返回 null：调用方如实应答，不退出。
-  // helperOptions 只由自更新换装传入（目标版本的 helper 副本与 runtime node）；
-  // 手动重启不传，helper 维持自目录默认语义。
-  function startPanelHostReplacement({ onSpawnError, helperOptions } = {}) {
-    let scheduled = false;
-    let backstopTimer = null;
-    const scheduleExit = () => {
-      if (scheduled) return;
-      scheduled = true;
-      if (backstopTimer) clearTimeout(backstopTimer); // the flush landed; no need for the ceiling
-      setTimeout(() => exitPanelHostFn(0), PANEL_HOST_EXIT_GRACE_MS);
-    };
-    try {
-      if (helperOptions) spawnPanelHostRestartFn(helperOptions);
-      else spawnPanelHostRestartFn();
-    } catch (err) {
-      onSpawnError?.(err);
-      return null;
-    }
-    backstopTimer = setTimeout(scheduleExit, PANEL_HOST_EXIT_BACKSTOP_MS);
-    return scheduleExit;
-  }
-
-  async function handlePanelHostRestart(res) {
-    if (hostKind !== "panel-host") {
-      // The relay is not the control plane, and a lifecycle request it handled
-      // would be one process reaching across to kill another. relay-host's
-      // /panel redirects to 47920, so this is unreachable from the UI.
-      return sendJson(res, 409, {
-        ok: false,
-        error: "panel host restart must be requested from the control panel on 47920",
-      });
-    }
-    logger?.info("Panel host restart requested from panel control");
-    let spawnError = null;
-    const scheduleExit = startPanelHostReplacement({ onSpawnError: (err) => { spawnError = err; } });
-    if (!scheduleExit) {
-      return sendJson(res, 500, { ok: false, error: spawnError?.message ?? "restart helper failed" });
-    }
-    res.once("finish", scheduleExit);
-    sendJson(res, 200, { ok: true, pid: process.pid });
-    // Backstop is armed inside startPanelHostReplacement: if the client is gone
-    // before the flush completes, "finish" never fires — and the frontend
-    // deliberately reads a dropped response as "restart started" (the exit can
-    // beat the flush), so it is sitting in its recovery poll waiting for a port
-    // we still owe it.
   }
 
   // The launch menu and the visibility timer must not probe update tools.
@@ -3203,8 +2957,7 @@ export function createPanelRouter({
   // report: board status card + channel-row availability blanked together).
   // The 8h rolling window tolerates far wider staleness than the agents' 5s:
   // one 10-minute bucket keeps a blip invisible without masking a real outage.
-  // Beyond the window the local collector path stays (relay-host / per-launch
-  // forms DO have real data there); a stale frame carries stale: true.
+  // Cached frames carry stale: true. After expiry, fall back to the local collector.
   const PULLED_STABILITY_STALE_MAX_MS = 10 * 60 * 1000;
   let lastPulledStability = null;
 
@@ -3319,38 +3072,6 @@ export function createPanelRouter({
     }
   }
 
-  function readJsonBody(req) {
-    return new Promise((resolve, reject) => {
-      let size = 0;
-      const chunks = [];
-      let tooLarge = false;
-      req.on("data", (c) => {
-        size += c.length;
-        if (size > MAX_BODY_BYTES) {
-          if (!tooLarge) {
-            tooLarge = true;
-            reject(new BodyTooLargeError());
-          }
-          // Keep draining (and zero) further chunks so the socket does not
-          // hang on unread request data; panel bodies can carry API keys.
-          if (Buffer.isBuffer(c)) c.fill(0);
-          return;
-        }
-        chunks.push(c);
-      });
-      req.on("end", () => {
-        if (tooLarge) return;
-        try {
-          const str = Buffer.concat(chunks).toString("utf8");
-          resolve(str ? JSON.parse(str) : {});
-        } catch (e) {
-          reject(e);
-        }
-      });
-      req.on("error", reject);
-    });
-  }
-
   // Shared usage journal: appends claude session-end rows here and doubles as
   // the read source for the lazily built statsService. Same-dir appendFileSync
   // 'a' appends are safe within this single process.
@@ -3390,57 +3111,9 @@ export function createPanelRouter({
     return byokImportService;
   }
 
-  // Session-end journaling. The per-launch reporter POSTs cumulative
-  // snapshots and a final { ended:true }; that final report is the session's
-  // durable end record for the usage stats (the requests journal only covers
-  // the resident relay paths, so there is no double counting). Dedupe key is
-  // PID + relay token: the token distinguishes a recycled PID's new session,
-  // and repeat ended reports for the same session journal exactly one row.
-  // 只接受显式非空 agentId，避免把其他端点归入 Claude 会话。
-  const journaledSessions = new Set();
-  const sessionFirstSeen = new Map();
-  function journalSessionEnd(token, body) {
-    const pid = Number(body?.pid);
-    if (!Number.isFinite(pid) || pid <= 0) return;
-    const key = `${pid}:${token}`;
-    if (body.ended !== true) {
-      if (!sessionFirstSeen.has(key)) sessionFirstSeen.set(key, sessionNowFn());
-      return;
-    }
-    if (journaledSessions.has(key)) return;
-    if (journaledSessions.size >= 4096) journaledSessions.clear(); // bound; ended fires once per session
-    journaledSessions.add(key);
-    const endTs = sessionNowFn();
-    const startTs = sessionFirstSeen.get(key) ?? endTs;
-    sessionFirstSeen.delete(key);
-    const agentId = typeof body?.agentId === "string" ? body.agentId.trim() : "";
-    if (!agentId) return;
-    usageJournalLazy().appendSession({
-      ts: endTs,
-      agentId,
-      event: "end",
-      startTs,
-      durationMs: Math.max(0, endTs - startTs),
-      prompt: Number(body.promptTokens) || 0,
-      completion: Number(body.completionTokens) || 0,
-      cached: Number(body.cachedTokens) || 0,
-    });
-  }
-
-  async function handleSessionReport(req, res) {
-    try {
-      const body = await readJsonBody(req);
-      const authHeader = req.headers["authorization"] || "";
-      const token = authHeader.replace(/^Bearer\s+/i, "");
-      if (token) {
-        journalSessionEnd(token, body);
-        metricsCollector?.reportSession(token, body);
-      }
-      sendJson(res, 200, { ok: true });
-    } catch (err) {
-      sendJson(res, err.statusCode ?? 400, { ok: false, error: err.message });
-    }
-  }
+  const handleSessionReport = createSessionReportHandler({
+    metricsCollector, usageJournalLazy, sessionNowFn,
+  });
 
   // panel.html/panel.css/panel.js 内存缓存 + ETag/304。每请求 statSync 校验
   // mtimeMs:size，不变即复用内存 body；ETag 由 size+mtimeMs 派生；
@@ -3494,7 +3167,7 @@ export function createPanelRouter({
     // AUTH-1 · Host 门（封 DNS rebinding，读面写面一起盖）：环回绑定仍是网络
     // 边界，但重绑定页以自己的域名寻址到同一套接字；Host 不信即整请求拒绝，
     // 且拦在 POST 写门之前（原「环回 Origin＋敌意 Host 的 POST 放行」的写门
-    // 兜底漏洞随之闭合）。一处改动同时盖住 panel 端口与 relay 端口的 /panel 前缀。
+    // 兜底漏洞随之闭合）。
     if (!isTrustedPanelHostHeader(req?.headers?.host)) {
       logger?.warn?.(`panel host gate: rejected ${method} ${path} (Host: ${req?.headers?.host})`);
       return sendJson(res, 403, { ok: false, error: "host" });
@@ -3524,19 +3197,7 @@ export function createPanelRouter({
       }
     }
 
-    // The panel page is served to any loopback peer. No login box. Reads and
-    // writes alike must carry a loopback Host (gate above) — loopback binding
-    // plus a loopback Host header together close the browser DNS-rebinding
-    // read face. Writes are gated above; GETs stay tokenless. Only the control
-    // plane serves it: two byte-identical pages on two ports would put every
-    // lifecycle button at the mercy of whichever process happens to answer,
-    // and on the relay port that process is the relay — which cannot restart
-    // itself without dying mid-request.
     if (path === "/panel" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       if (method === "HEAD") {
         res.writeHead(200, { "content-length": 0 });
         return res.end();
@@ -3545,64 +3206,32 @@ export function createPanelRouter({
     }
 
     if (path === "/panel/assets/panel.css" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_PANEL_CSS, "text/css; charset=utf-8");
     }
 
-    if (path === "/panel/assets/mcp.js" && hostKind === "panel-host" && (method === "GET" || method === "HEAD")) {
+    if (path === "/panel/assets/mcp.js" && (method === "GET" || method === "HEAD")) {
       return servePanelFile(res, req, join(APP_DIR, "panel-ui", "mcp.js"), "text/javascript; charset=utf-8");
     }
     if (path === "/panel/assets/panel.js" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_PANEL_JS, "text/javascript; charset=utf-8");
     }
 
     if (path === "/panel/assets/wallpaper-theme.js" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_PANEL_WALLPAPER_THEME_JS, "text/javascript; charset=utf-8");
     }
     if (path === "/panel/assets/xterm.js" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_XTERM_JS, "text/javascript; charset=utf-8");
     }
     if (path === "/panel/assets/xterm.css" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_XTERM_CSS, "text/css; charset=utf-8");
     }
     if (path === "/panel/assets/xterm-fit.js" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_XTERM_FIT_JS, "text/javascript; charset=utf-8");
     }
     if (path === "/panel/assets/xterm-unicode11.js" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_XTERM_UNICODE11_JS, "text/javascript; charset=utf-8");
     }
     if (path === "/panel/assets/xterm-webgl.js" && (method === "GET" || method === "HEAD")) {
-      if (hostKind !== "panel-host") {
-        res.writeHead(302, { location: CONTROL_PLANE_PANEL_URL });
-        return res.end();
-      }
       return servePanelFile(res, req, REPO_XTERM_WEBGL_JS, "text/javascript; charset=utf-8");
     }
 
@@ -3626,13 +3255,6 @@ export function createPanelRouter({
       if (path === "/panel/api/sync-agents" && !desktopClientSyncAllowed(RELAY_PORT)) {
         return sendJson(res, 403, { ok: false, error: "unavailable" });
       }
-      if (hostKind !== "panel-host" && path !== "/panel/api/session/report") {
-        return sendJson(res, 404, { ok: false, error: "not found" });
-      }
-      if (method === "POST" && /^\/panel\/api\/terminal\/(?:agent-sessions|sessions\/[^/]+\/(?:revive|switch))$/.test(path)
-          && !await probeDesktopService("relay")) {
-        return sendJson(res, 503, { ok: false, error: "终端服务不在运行，请稍后重试" });
-      }
       if (method === "POST" && path === "/panel/api/model-takeover") return handleModelTakeover(req, res);
       const isDesktopRoute = path === "/panel/api/updates" || path.startsWith("/panel/api/updates/") || path === "/panel/api/self-update"
         || path.startsWith("/panel/api/self-update/") || path === "/panel/api/autostart"
@@ -3653,7 +3275,6 @@ export function createPanelRouter({
     }
 
     if (path === "/panel/api/app-info" && method === "GET") {
-      if (desktopMode) return sendJson(res, 200, appInfo);
       return sendJson(res, 200, appInfo);
     }
     if (path.startsWith("/panel/api/environment/latest/") && method === "GET") {
@@ -3726,7 +3347,6 @@ export function createPanelRouter({
       return sendJson(res, 200, { ok: true, items: listBackups(relayRoot) });
     }
     if (path === "/panel/api/relay/status" && method === "GET") return handleRelayStatus(res);
-    if (path === "/panel/api/panel-host/restart" && method === "POST") return handlePanelHostRestart(res);
     if (path === "/panel/api/sync-agents" && method === "POST") return handleAgentSync(res);
     if (path === "/panel/api/sync-status" && method === "GET") return handleSyncStatus(res);
     if (path === "/panel/api/agents" && method === "GET") return handleAgents(res);
@@ -4335,7 +3955,6 @@ export function createPanelRouter({
 
     // MCP metadata is redacted. Only trusted POSTs can request a full definition.
     if (path.startsWith("/panel/api/mcp/")) {
-      if (hostKind !== "panel-host") return sendJson(res, 404, { ok: false });
       res.setHeader("Cache-Control", "no-store");
       const action = path.slice("/panel/api/mcp/".length);
       const cancel = new AbortController();
@@ -4842,6 +4461,7 @@ export function createPanelRouter({
         }
       })().catch(() => {});
     },
+    stopActivityBridge() { agentsActivityBridgeInstance?.stop?.(); },
     // 面板宿主退出时调用：把导入预览留在 %TEMP% 的暂存目录、以及票据内存里的
     // 明文密钥副本一并丢掉。没被调用过时，弃用票据靠新建票据时的过期清扫兜底。
     // BYOK 导入票据同样攥着明文 key 内存副本，随同一退出钩子丢掉（panel-host

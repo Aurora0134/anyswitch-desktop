@@ -1,7 +1,7 @@
 const { spawn } = require("node:child_process");
 const { createHmac, randomBytes } = require("node:crypto");
-const { existsSync, mkdirSync, mkdtempSync, realpathSync } = require("node:fs");
-const { rm } = require("node:fs/promises");
+const { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, realpathSync } = require("node:fs");
+const { rm, unlink } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { delimiter, dirname, isAbsolute, join, relative, resolve } = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -14,6 +14,9 @@ const START_TIMEOUT_MS = 15_000;
 const RELAY_START_TIMEOUT_MS = 40_000;
 const PANEL_STOP_TIMEOUT_MS = 5000;
 const RELAY_STOP_TIMEOUT_MS = 22_000;
+const TERMINAL_STOP_TIMEOUT_MS = 16_000;
+const TERMINAL_RESTART_WINDOW_MS = 10 * 60_000;
+const TERMINAL_RESTART_BUDGET = 5;
 
 function isWithin(root, target) {
   const rel = relative(root, target);
@@ -106,7 +109,7 @@ function childEnvironment(env, sandbox, nodePath) {
 function createDesktopRuntime({
   app, isPackaged = app?.isPackaged ?? false, resourcesPath = process.resourcesPath,
   appRoot = app?.getAppPath?.() ?? join(__dirname, ".."), argv = process.argv,
-  env = process.env, build = {}, onUpdateRequest, verifyInstalled = false,
+  env = process.env, build = {}, onUpdateRequest, onPanelUnavailable, onPanelRecovered, verifyInstalled = false,
   clientSyncAuthorized = false,
 } = {}) {
   // Windows input is case insensitive. Normalize before looking up flags or
@@ -206,24 +209,26 @@ function createDesktopRuntime({
     return children.relay === record ? relayState("unknown", record.child.pid) : relayState("stopped");
   }
 
-  // A stopped Relay cannot own cleanup: it may already have crashed. Run the
-  // same isolated sync child from the desktop supervisor and wait before a
-  // subsequent start. A clean shutdown cancels any pending recovery.
   let withdrawal = null;
-  let relayRetry = null;
-  let retryDelay = 1000;
-  let superviseRelay = false;
+  const retries = new Map();
+  const retryDelay = { relay: 1000, panel: 1000 };
+  const supervised = new Set();
 
-  function scheduleRelayRecovery() {
-    if (!superviseRelay || stopping || relayRetry || children.relay) return;
-    relayRetry = setTimeout(() => {
-      relayRetry = null;
-      void startRelay();
-    }, retryDelay);
-    relayRetry.unref();
-    retryDelay = Math.min(retryDelay * 2, 30_000);
+  function scheduleRecovery(kind) {
+    if (!supervised.has(kind) || stopping || retries.has(kind) || children[kind]) return;
+    const timer = setTimeout(() => {
+      retries.delete(kind);
+      if (kind === "relay") void startRelay();
+      else void startPanel().then(ready => {
+        if (!stopping && children.panel?.child.pid === ready.pid) return onPanelRecovered?.(ready);
+      }).catch(error => console.error("Panel recovery failed", error));
+    }, retryDelay[kind]);
+    timer.unref();
+    retries.set(kind, timer);
+    retryDelay[kind] = Math.min(retryDelay[kind] * 2, 30_000);
   }
 
+  // Relay may already have crashed. Wait for its independent sync worker before restarting.
   function withdrawModels() {
     if (isolated || !clientSyncAuthorized || children.relay) return Promise.resolve();
     withdrawal ??= (async () => {
@@ -249,9 +254,94 @@ function createDesktopRuntime({
     }
   }
 
+  // Boot, user actions and crash recovery share one queue. The IPC ready
+  // receipt comes from the terminal after its own listener is bound.
+  let terminalQueue = Promise.resolve();
+  let terminalManualStop = null;
+  let terminalRetry = null;
+  let terminalExit = null;
+  const terminalRestarts = [];
+  function terminalStatus() {
+    const record = children.terminal;
+    const state = record ? (record.ready && !record.shutdownId ? "running" : "unknown")
+      : terminalManualStop ? "stopped-manual" : terminalExit ? "crashed" : "stopped";
+    return { state, pid: record?.child.pid ?? null, lastExit: terminalExit };
+  }
+
+  function scheduleTerminalRecovery() {
+    if (terminalManualStop || stopping || terminalRetry || children.terminal) return;
+    const now = Date.now();
+    while (terminalRestarts[0] <= now - TERMINAL_RESTART_WINDOW_MS) terminalRestarts.shift();
+    if (terminalRestarts.length >= TERMINAL_RESTART_BUDGET) return;
+    terminalRestarts.push(now);
+    terminalRetry = setTimeout(() => {
+      terminalRetry = null;
+      void terminalAction("recover").catch(console.error);
+    }, 1000);
+    terminalRetry.unref();
+  }
+
+  function terminalAction(action, clearSessions = false) {
+    const generation = stopGeneration;
+    const task = terminalQueue.then(async () => {
+      const { loadSettings, saveSettings } = await importService("src/relay/relay-settings.mjs");
+      if (stopping || generation !== stopGeneration) throw new Error("desktop is stopping");
+      const file = join(dataRoot, "settings.json");
+      terminalManualStop ??= loadSettings(file, serviceEnv).settings.terminalHostManualStop === true;
+      if (action === "start" || action === "stop") {
+        clearTimeout(terminalRetry);
+        terminalRetry = null;
+        terminalRestarts.length = 0;
+      }
+      if (action === "stop") {
+        const host = children.terminal;
+        await stopChild(host, clearSessions);
+        if (clearSessions && !host) {
+          // An already exited host has no live PTYs. Drop only its session index.
+          await unlink(join(dataRoot, "terminal-sessions.json")).catch(error => {
+            if (error.code !== "ENOENT") throw error;
+          });
+        }
+        terminalManualStop = true;
+        saveSettings(file, { terminalHostManualStop: true }, serviceEnv);
+      } else if (!terminalManualStop || action === "start") {
+        try {
+          await startTerminal();
+        } catch (error) {
+          terminalExit ??= { code: error.code ?? null, signal: null, at: Date.now() };
+          scheduleTerminalRecovery();
+          throw error;
+        }
+        terminalExit = null;
+        terminalManualStop = false;
+        if (action === "start") saveSettings(file, { terminalHostManualStop: false }, serviceEnv);
+      }
+      return { status: 200, body: { ok: true, host: terminalStatus() } };
+    });
+    terminalQueue = task.catch(() => {});
+    return task;
+  }
+
   async function routePanelRequest(request) {
     if (stopping) return { status: 503, body: { ok: false } };
     const { method, path } = request;
+    if (path === "/panel/api/status" && method === "GET") {
+      const [relay, update] = await Promise.all([
+        getRelayStatus(),
+        Promise.resolve().then(() => onUpdateRequest?.({
+          method: "GET", path: "/panel/api/self-update/frame", query: {},
+        })).catch(() => null),
+      ]);
+      return { status: 200, body: { relay, terminalHost: terminalStatus(),
+        selfUpdate: update?.status === 200 ? update.body : null } };
+    }
+    if (path === "/panel/api/terminal/host/status" && method === "GET") {
+      return { status: 200, body: { ok: true, host: terminalStatus() } };
+    }
+    if (path === "/panel/api/terminal/host/start" && method === "POST") return terminalAction("start");
+    if (path === "/panel/api/terminal/host/stop" && method === "POST") {
+      return terminalAction("stop", request.body?.clearSessions === true);
+    }
     if (method === "GET" && path === "/panel/api/relay/status") {
       return { status: 200, body: { ok: true, relay: await getRelayStatus() } };
     }
@@ -311,7 +401,28 @@ function createDesktopRuntime({
     }
   }
 
-  function launch(kind) {
+  async function startTerminal() {
+    if (children.terminal) return launch("terminal");
+    const { rotateLogIfNeeded } = await importService("src/shared/host-log.mjs");
+    if (stopping) throw new Error("desktop is stopping");
+    // Native PTY failures can abort before JavaScript has a chance to log.
+    // Hand stdout and stderr to the child and close our own handle on spawn.
+    let fd;
+    try {
+      const dir = join(dataRoot, "logs");
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, "terminal-host.log");
+      rotateLogIfNeeded(path);
+      fd = openSync(path, "a");
+    } catch { /* Logging must not prevent terminal startup. */ }
+    try {
+      return launch("terminal", fd);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
+  function launch(kind, output = "ignore") {
     if (stopping) return Promise.reject(new Error("desktop runtime is stopping"));
     if (children[kind]?.stop || children[kind]?.shutdownId !== undefined) {
       return Promise.reject(new Error(kind + " is stopping"));
@@ -319,8 +430,11 @@ function createDesktopRuntime({
     if (children[kind]) return children[kind].started;
     if (isAutomaticSandbox && !existsSync(dataRoot)) createSandbox(suppliedRoot, base);
     const startedWithClientSync = serviceEnv.ANYSWITCH_DESKTOP_CLIENT_SYNC === "1";
-    const child = spawn(nodePath, [hostScript, kind], {
-      cwd: serviceRoot, env: serviceEnv, stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+    const terminal = kind === "terminal";
+    const args = terminal ? [join(serviceRoot, "src/terminal/terminal-host.mjs")] : [hostScript, kind];
+    const env = terminal ? { ...serviceEnv, ANYSWITCH_TERMINAL_PARENT_PID: String(process.pid) } : serviceEnv;
+    const child = spawn(nodePath, args, {
+      cwd: serviceRoot, env, stdio: ["ignore", output, output, "ipc"], windowsHide: true,
     });
     const record = { kind, child, startTime: Date.now(), ready: false, exited: false, completions: new Map() };
     children[kind] = record;
@@ -332,7 +446,13 @@ function createDesktopRuntime({
         delete children[kind];
         if (kind === "relay") {
           record.withdrawal = withdrawModels();
-          scheduleRelayRecovery();
+          scheduleRecovery("relay");
+        } else if (kind === "panel" && (record.shutdownId === undefined || record.forcedPanelStop)) {
+          if (record.ready && !stopping) onPanelUnavailable?.();
+          scheduleRecovery("panel");
+        } else if (kind === "terminal" && record.shutdownId === undefined) {
+          terminalExit = { code: code ?? null, signal: signal ?? null, at: Date.now() };
+          scheduleTerminalRecovery();
         }
       }
       for (const completion of record.completions.values()) clearTimeout(completion.timer);
@@ -387,13 +507,14 @@ function createDesktopRuntime({
     return record.started;
   }
 
-  function stopChild(record) {
+  function stopChild(record, clearSessions = false) {
     if (!record || record.exited) return Promise.resolve();
     record.stop ??= new Promise((resolve, reject) => {
       // A stop timeout bounds the caller's wait. Only the exact child's exit
       // or an explicit failure from that child resolves its shutdown state.
       record.shutdownId = ++nextShutdownId;
-      const timeoutMs = record.kind === "relay" ? RELAY_STOP_TIMEOUT_MS : PANEL_STOP_TIMEOUT_MS;
+      const timeoutMs = record.kind === "relay" ? RELAY_STOP_TIMEOUT_MS
+        : record.kind === "terminal" ? TERMINAL_STOP_TIMEOUT_MS : PANEL_STOP_TIMEOUT_MS;
       const timer = setTimeout(() => {
         if (record.kind === "panel") {
           try { record.forcedPanelStop = record.child.kill(); } catch { /* wait for the exit event */ }
@@ -407,18 +528,33 @@ function createDesktopRuntime({
         else resolve();
       }
       record.finishStop = finish;
-      send(record.child, { type: "shutdown", id: record.shutdownId });
+      send(record.child, { type: "shutdown", id: record.shutdownId, clearSessions });
     }).finally(() => { record.stop = null; });
     return record.stop;
   }
 
-  async function start() {
-    return { ...await launch("panel"), panelUrl };
+  async function startPanel() {
+    if (stopping) throw new Error("desktop runtime is stopping");
+    supervised.add("panel");
+    try {
+      const ready = await launch("panel");
+      retryDelay.panel = 1000;
+      return { ...ready, panelUrl };
+    } catch (error) {
+      scheduleRecovery("panel");
+      throw error;
+    }
+  }
+
+  function start() {
+    if (stopping) return Promise.reject(new Error("desktop runtime is stopping"));
+    void terminalAction("boot").catch(error => console.error("Terminal startup failed", error));
+    return startPanel();
   }
 
   async function startRelay() {
     if (stopping) return { ok: false, reason: "desktop runtime is stopping" };
-    superviseRelay = true;
+    supervised.add("relay");
     const generation = stopGeneration;
     if (withdrawal) await withdrawal;
     if (generation !== stopGeneration) return { ok: false, reason: "desktop runtime stopped" };
@@ -427,10 +563,10 @@ function createDesktopRuntime({
       await launch("relay");
       const relay = await getRelayStatus();
       if (relay.status !== "running") return { ok: false, relay, reused: false, reason: "desktop Relay readiness was not confirmed" };
-      retryDelay = 1000;
+      retryDelay.relay = 1000;
       return { ok: true, relay, reused };
     } catch (error) {
-      scheduleRelayRecovery();
+      scheduleRecovery("relay");
       return { ok: false, relay: await getRelayStatus(), reused: false, reason: error.message };
     }
   }
@@ -439,9 +575,15 @@ function createDesktopRuntime({
     if (stopping) throw new Error("desktop runtime is stopping");
     const generation = stopGeneration;
     restarting ??= (async () => {
-      await stopChild(children.panel);
+      const previous = children.panel;
+      try {
+        await stopChild(previous);
+      } catch (error) {
+        if (!previous?.exited) throw error;
+        console.error("Panel exited during restart", error);
+      }
       if (generation !== stopGeneration) throw new Error("desktop panel restart interrupted");
-      return start();
+      return startPanel();
     })().finally(() => { restarting = null; });
     return restarting;
   }
@@ -449,12 +591,14 @@ function createDesktopRuntime({
   async function stop() {
     if (stopping) return stopping;
     stopGeneration += 1;
-    superviseRelay = false;
-    clearTimeout(relayRetry);
-    relayRetry = null;
+    supervised.clear();
+    for (const timer of retries.values()) clearTimeout(timer);
+    retries.clear();
+    clearTimeout(terminalRetry);
+    terminalRetry = null;
     stopping = (async () => {
       const relay = children.relay;
-      const results = await Promise.allSettled([stopChild(children.panel), stopChild(relay)]);
+      const results = await Promise.allSettled([stopChild(children.panel), stopChild(relay), stopChild(children.terminal), terminalQueue]);
       await (relay?.withdrawal ?? withdrawal);
       const failed = results.find((result) => result.status === "rejected");
       if (failed) throw failed.reason;
