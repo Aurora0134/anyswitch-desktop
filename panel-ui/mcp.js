@@ -81,7 +81,9 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
           <span class="skills-ep-dots">${problem ? badge(problem, "warn") : ""}${info}</span></span>
         <span class="skills-list-desc">${esc([s.info.type, s.tags, s.description || s.info.address].filter(Boolean).join(" · "))}</span>
       </button>`;
-    }).join("") || hint(ui("Filter").value ? "没有符合条件的服务器" : agentMode ? "可从服务器库添加已有配置" : "新增服务器或从本机导入已有配置");
+    }).join("") || hint(ui("Filter").value ? "没有符合条件的服务器" : agentMode
+      ? "可从服务器库添加已有配置，或在「Agent 条目与异常」中导入本地配置。"
+      : "暂无服务器，可新增服务器或在「Agent 条目与异常」中导入已有配置。");
     renderDetail();
     renderIssues();
   }
@@ -323,12 +325,11 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
       return change("toggle", { ids, agent, enabled: true });
     });
   }
-  function importLocal(selection) {
-    const rows = selection ?? localRows();
+  function importLocal(rows) {
     if (!rows.length) return toast("未发现可导入的本机配置");
     const digests = new Map();
     const reserved = new Set([...data.servers, ...rows].map(r => r.name));
-    const title = selection && rows.every(r => r.match === "same") ? "转为托管" : "从本机导入";
+    const title = rows.every(r => r.match === "same") ? "转为托管" : "从本机导入";
     dialog(title, `<div>只将所选配置纳入管理，保留各端启停状态。同名同配置会合并。</div>` +
       rows.map((r, i) => {
         const server = data.servers.find(s => s.name === r.name);
@@ -340,7 +341,7 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
           for (let n = 2; reserved.has(alias); n++) alias = stem + "-" + n;
           reserved.add(alias);
         } else digests.set(r.name, r.digest);
-        return `<div class="mcp-pick"><label class="mcp-check"><input type="checkbox" data-index="${i}" ${selection ? "checked" : ""}>
+        return `<div class="mcp-pick"><label class="mcp-check"><input type="checkbox" data-index="${i}" checked>
           ${esc(label(r.agent))} · ${esc(r.name)} ${badge(clash ? "同名不同配置" : alias !== r.name ? "另名导入" : r.active ? "已启用" : "已停用")}</label>
           ${note(r.info.type + " · " + summary(r.info))}
           <input class="skills-path-input" aria-label="库内名称" id="mcpAlias${i}" value="${esc(alias)}"></div>`;
@@ -494,7 +495,6 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
   ui("Filter").oninput = render;
   ui("Add").onclick = () => agentMode ? choose() : editor();
   ui("Refresh").onclick = refresh;
-  ui("Import").onclick = () => importLocal();
   ui("View").addEventListener("change", e => {
     const target = e.target.dataset.target;
     if (target) toggle([focus], target, e.target.checked);
