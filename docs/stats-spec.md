@@ -20,15 +20,15 @@
 | 模型用量卡 | **独立时间 seg（近 24h/近 7 日）**，不随全局 days seg；后端单次响应同时下发 `usage["1"]`/`usage["7"]` 双窗口，切换只本地重渲。窗口内单节点总量；**model 口径=裸模型名跨渠道合并**（与趋势的复合键不同，usage-stats.mjs buildUsage 注释）。**版式：卡体左右两栏**——左=环形图+图例排行榜，右=竖直柱状图（同源同排序同色，复用 `statsUsageColorOf(key, allNodes)`，「其他」灰同出场；柱从地面线生长，与环同一 `USAGE_REVEAL_MS`/easeOutCubic/同一 rAF，触发时机同一 `revealNow` 判定）。 |
 | TTFT | 仅 `ok===true && ttftMs>0` 的行；按桶 avg/p95（nearest-rank）+ 按模型 Top5（**按 avg 升序，越快越前**，并列按 key 字母序，见 R-27）。**非流式请求的 ttftMs 是全时长代理**（采集侧约定）。**样本 <10 的模型整行不显示**（与 TPS 同一机制，见 R-21）。 |
 | TPS | 每模型 `Σcompletion / Σ((durationMs-ttftMs)/1000)`（总量加权，非单请求平均）；排除 completion<=0 或生成段 <0.2s。**卡内榜单 Top10**（avgTps 降序，并列按 key 字母序，见 R-27）。**非流式流量因 ttft 代理恒被排除**（见 R-14）。**样本 <10 的模型整行不显示**（小样本均值被单请求噪声主导，见 R-17）。 |
-| 端点工时表 | 按 agentId 只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`（busy 区间并集），不再合并 `session-end` 行。 |
+| 端点工时表 | 按 agentId 只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`（busy 区间并集），不合并 `session-end` 行。 |
 
-布局：页头为「使用统计」标题 + 双子 tab（总览 | 请求日志，localStorage `panel-stats-subtab` 存档，默认总览）；总览即原有全部卡片。总览内：TTFT 与 TPS 两卡在 `.skills-grid.stats-quad` 网格并排一行（左列=TTFT，右列=TPS，窄屏折行）。**双卡等高**（以 TTFT 卡为准，网格 stretch + 卡片纵向撑满，见 R-28）；卡内榜单不足固定行数（TTFT 5 / TPS 10）时尾部补虚线占位行；**就绪空态（数据已落地且该卡为空，见 R-29）为例外**，不等高、不补占位。**不可见不取数不渲染**（R-25）。
+布局：页头为「使用统计」标题 + 双子 tab（总览 | 请求日志，localStorage `panel-stats-subtab` 存档，默认总览）；总览包含全部统计卡片。TTFT 与 TPS 两卡在 `.skills-grid.stats-quad` 网格并排一行（左列=TTFT，右列=TPS，窄屏折行）。**双卡等高**（以 TTFT 卡为准，网格 stretch + 卡片纵向撑满，见 R-28）；卡内榜单不足固定行数（TTFT 5 / TPS 10）时尾部补虚线占位行；**就绪空态（数据已落地且该卡为空，见 R-29）为例外**，不等高、不补占位。**不可见不取数不渲染**（R-25）。
 
 子 tab：统计页分「总览 | 请求日志」（页头标题右侧，localStorage `panel-stats-subtab` 记忆，默认总览）。总览=本节上述全部卡片，原样保留。请求日志=journal 行级透传列表：`GET /panel/api/stats/logs` → usage-journal `readRequestsLog`，范围 today/1d/7d/14d/30d/all/custom（1d 滚动 24 小时；自然日范围分别回推 0/6/13/29/89 天，日历运算防 DST；custom 传起止分钟或实时结束标记），筛选=来源/渠道/模型/状态，排序=时间/用时双向（表头点击），服务端分页 20/50/100，子 tab 激活且页面可见时 5s 轮询。时间按钮打开日期范围弹层，含六种预设、分钟级起止时间、日历选择、范围校验与结束时间实时跟随。渠道名读取时解析（R-16 同一解析器），模型显示名剥 wire 前缀（`stripWirePrefix`，与聚合层同一实现）。失败行整行淡红底，点击就地展开详情（错误信息/接口格式/流式/实例/请求模型/渠道 ID/精确时间）。
 
 ## 2. 红线约束
 
-R-03、R-10 与 R-15 已作废，编号不再复用，其余编号保持稳定。
+R-03、R-10 与 R-15 为保留编号，不得复用。其余编号保持稳定。
 
 ### R-01 横条填充上限 85%
 最长条不顶到轨道右端，留出呼吸余量。
@@ -85,9 +85,6 @@ style-lab/*.css 是源文件，改动必须同步嵌入 panel.css 对应横幅�
 非流式成功以全时长代理 ttftMs → 生成段≈0 → 被 TPS_MIN_GEN_SEC 过滤。UI 已按 R-12 标注。
 - 锚点：usage-rollup.mjs `TPS_MIN_GEN_SEC`（约 :31，折叠时逐行过滤）+ usage-stats.mjs TPS 合并出口；agent-metrics.mjs 非流式 ttft 代理（约 :824/:2078）
 
-### R-15 已作废
-旧版曾以 `coveredAgents` 避免 request 与 session-end 行双计；当前工时统计只使用 request 行，session-end 行不再合并。编号不再复用。
-
 ### R-16 渠道名读取时解析（键=不可变 id，label=displayName）
 journal/统计按渠道或号池 id 分键（wire 身份，永不随改名变）；统计接口在**读取时**经注入的 channelLabel 解析器把 id 翻成 displayName（改名 30s 轮询内生效、删渠道回退裸 id、空 key 恒为「未知渠道」）。键一律保持裸 id（图例显隐按 key 持久化），只有 label 被解析。池 id 可复用成员渠道 id（wire 语义 pools-before-providers 同款），同名时**池的显示名赢**；映射快照属于整个 panel 路由器，15s TTL 内复用，到期随下一次统计读取刷新，store 不可读或 `storeOk:false` 时沿用旧表，首次失败不阻止后续恢复。趋势渠道口径下空 key 的图例显示为「未知渠道」，不出空白 chip。
 - 锚点：usage-stats.mjs `labelChannel`（channelLabel 注入）+ panel.mjs `refreshStatsChannelLabels`（getBoardState 供名，poolNames 覆盖 providerNames）
@@ -108,13 +105,11 @@ journal/统计按渠道或号池 id 分键（wire 身份，永不随改名变）
 codex 卡的实例行只对应 codex.exe 引擎进程（桌面 GUI 每会话拉起的 app-server 子进程），一个桌面会话一行，实例 id 形如 `codex-<引擎pid>`。ChatGPT.exe 外壳与 codex-code-mode-host.exe / codex-command-runner.exe 沙箱宿主仍计入卡面进程数（`procCounts.codex` / `codexPids` 全家桶口径不变），但不产生实例行：`normalizeInstanceId` 与实例 housekeeping（占位行、PID 存活对账）都只对 `codexEnginePids` 集合 reconcile；GUI pid 标签经血缘表折叠到引擎 pid，同会话收敛到同一行。
 - 锚点：agent-metrics.mjs `codexEnginePids`（parseTasklistCsv 约 :447 填入；normalizeInstanceId 约 :210、实例 housekeeping 约 :1862 消费）
 - 钉住：agent-metrics.test.mjs「lists one instance for a desktop session (ChatGPT.exe GUI + codex.exe engine)」+「spawns no instance row for a short-lived codex-command-runner.exe」+「evicts the codex instance row when its engine process exits」+「folds codex ids against the engine pid set, not the whole bucket」
-- 拍板：2026-09-12（全家桶口径下一个桌面会话恒列 GUI+引擎两行、command-runner 闪现再加行，收窄）
 
 ### R-20 状态检测/渠道可用性/Flow Rail 覆盖一次性 relay 流量
 看板「状态检测」卡、渠道管理页行尾可用性灯/TTFT 均值、顺序回退快照的唯一数据源是常驻 relay 进程内的 stability 追踪器与链状态；一次性 relay（claude/kimi 的 per-launch relay，随机端口、面板够不到）的流量必须经 session-report 通道捎带，由常驻 relay 代记代并：reporter 随快照捎带 `stabilityBatch`（终态 + 尝试级失败各一条，归因与 TTFT 规则同 R-06/R-07 与 journal 行，monotonic `seq`，POST 成功才清缓冲、失败重发）与 `chainRuntime`（链位置 + 节点成败全量覆盖）；常驻 `reportSession` 按会话游标去重后喂本进程 stability 追踪器，`/api/internal/route-chain-runtime` 把各存活会话的链 dump 并入 `buildChainRuntime`（同映射取最新 since）。禁止在一次性 relay 内自建 stability 追踪器（瞬态进程落盘即竞态）。
 - 锚点：agent-metrics.mjs `createSessionReporter`（stabilityPending / recordRetryCtx / setChainState）+ `reportSession`（sessionStabilitySeq 去重 / reportedChainStates / getReportedChainRuntime）；server.mjs `tracker?.setChainState?.(handler.chainState)`；openai-server.mjs route-chain-runtime 合并处
 - 钉住：agent-metrics.test.mjs「per-launch stability batch + chain runtime relay」组；anthropic-server-chain.test.mjs「稳定性批量随快照捎带」「链运行时随快照捎带」；openai-server-chain.test.mjs「一次性 relay 捎带的链状态并入 runtime」
-- 拍板：2026-09-15（claude 流量长期不进状态检测/渠道灯，用户拍板修复）
 
 ### R-21 TTFT 出榜样本下限 10（与 TPS 同机制）
 每模型有效 TTFT 样本（`ok===true && ttftMs>0` 的请求）不足 10 个时整行从「首字响应 TTFT」卡的按模型 Top5 剔除——与 R-17 同一理由：小样本均值被单请求噪声主导，读数没有参考意义。数据层面剔除（usage-stats.mjs 聚合出口），不是前端隐藏；样本数徽标「· N 次」仍在值文案里，达标的行照常标注。今日概览的平均 TTFT 与按桶 avg/p95 趋势不受此下限影响（那是全窗口口径，非按模型行）。
@@ -190,7 +185,7 @@ TTFT 卡内榜按模型 `avg` **升序**（越快越前），并列按 key 字�
 
 1. **成功率系统性偏乐观**：abort 不落行（R-13）+ 进程崩溃丢 in-flight 请求行（recordEnd 才落行）+ 强杀无 reportEnd 的 claude 会话不落 session 行。已接受，不补。
 2. **panel 重启丢 startTs**：`sessionFirstSeen` 纯内存，重启后 ended 到达的会话落 `durationMs=0` 零时长行；reporter 重启/PID 复用时长失真。
-3. **端点工时表**：只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`，不再合并 `session-end` 行。
+3. **端点工时表**：只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`，不合并 `session-end` 行。
 4. **口径并存**：今日概览（自然日）vs 趋势（滚动 24h/7d）；工时表的 `sessions` 与 `workMs` 只根据 request 行统计，热力图/趋势也只算 request 行；今日概览已按 R-12 原则不另行标注。
 5. **非流式 TTFT=全时长代理**：进 TTFT 均值但不进 TPS（R-14）。
 6. **p95 nearest-rank 小样本≈max**：days=1 每模型常 <10 条——不足 10 样本的按模型行已被 R-17/R-21 挡在榜外，残余噪音只剩 10-19 条的边缘档（nearest-rank 在 n=10 时仍取到 max）。
