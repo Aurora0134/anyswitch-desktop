@@ -55,7 +55,8 @@ import {
 } from "./agent-discovery.mjs";
 import { RESUME_COMMAND } from "./session-scan.mjs";
 import { INSTANCE_ID_MAX_LEN } from "./agent-metrics.mjs";
-import { desktopPorts } from "../shared/desktop-runtime.mjs";
+import { desktopMode, desktopPorts } from "../shared/desktop-runtime.mjs";
+import { isModelManaged } from "./model-takeover.mjs";
 
 // The resident relay on 47921 is the only credential route: the base URL is
 // always it (no per-launch relay is started for a terminal session).
@@ -236,6 +237,9 @@ function resolveAgentExecutable(agentId, base) {
 // ANTHROPIC_API_KEY, XAI's pair) are kept out of the PTY.
 export function buildAgentSessionEnv({ agentId, port = AGENT_RELAY_PORT, token, base = {}, instanceId = null }) {
   const target = requireTarget(agentId);
+  // New, resumed and switched terminal sessions use the same native environment
+  // as external launchers. A direct session must also preserve native API keys.
+  if (desktopMode && !isModelManaged(agentId, base)) return {};
   const instance = sessionInstanceId(agentId, base.cwd ?? process.cwd(), instanceId);
   const env = buildTargetEnv(agentId, { port, token, base, instanceId: instance });
   for (const key of target.unset) env[key] = null;

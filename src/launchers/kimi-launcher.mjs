@@ -16,6 +16,7 @@
 // configuration instead of exiting: nothing is injected, nothing is stripped,
 // and one stderr line says the session is not routed through Anyswitch.
 
+import { isModelManaged } from "../agents/model-takeover.mjs";
 import { nativeModelState, restoreNativeModel } from "./native-model.mjs";
 import { spawn } from "node:child_process";
 import { join, basename } from "node:path";
@@ -199,12 +200,14 @@ export async function runKimiLauncher({
   // 句柄，session tracker 与拆除逻辑整体不涉及。
   let relay;
   try {
-    relay = await startRelay();
+    if (isModelManaged("kimi", base)) relay = await startRelay();
   } catch (error) {
     log(
       `Anyswitch relay could not start (${error?.message ?? error}); ` +
         `launching kimi with its native configuration — this session is not routed through Anyswitch.`,
     );
+  }
+  if (!relay) {
     return await spawnKimi({ env: buildKimiNativeFallbackEnv({ base }), args: kimiArgs });
   }
   const tracker = relay.sessionTracker ?? null;

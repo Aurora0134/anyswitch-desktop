@@ -1,6 +1,6 @@
 const { spawn } = require("node:child_process");
 const { createHmac, randomBytes } = require("node:crypto");
-const { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdirSync, mkdtempSync, realpathSync } = require("node:fs");
 const { rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { delimiter, dirname, isAbsolute, join, relative, resolve } = require("node:path");
@@ -152,7 +152,6 @@ function createDesktopRuntime({
     ANYSWITCH_DESKTOP_TERMINAL_PORT: String(ports.terminal),
   };
   const panelUrl = "http://127.0.0.1:" + ports.panel + "/panel";
-  const relayIntention = { path: join(dataRoot, "relay-intention.json"), value: null };
   const children = {};
   let stopping = null;
   let restarting = null;
@@ -186,35 +185,6 @@ function createDesktopRuntime({
       consecutiveFailures: health.consecutiveFailures ?? 0, lastFailureKind: health.lastFailureKind ?? null };
   }
 
-  // Relay's run-intention ledger: did the user leave the relay running the
-  // last time the desktop ran? The login autostart path has no --start-relay
-  // (that flag exists only for the updater's restart), so this file is the
-  // ONLY way boot can learn the relay's state. Runtime mutates it through the
-  // same routed actions the panel uses (start/stop/restart), so the intent
-  // tracks what the user actually did — a manual stop stays stopped on the
-  // next boot. The ledger is read ONCE per runtime (readRelayIntention below);
-  // later reads come back stale and are ignored, so only boot consumes it.
-  // Crash-safety note: writing means a real stop of the whole desktop was
-  // imminent or complete; a crash mid-write leaves either the old record or
-  // no record, never a half-read one.
-  function writeRelayIntention(value) {
-    relayIntention.value = value;
-    try {
-      mkdirSync(dataRoot, { recursive: true });
-      const tmp = relayIntention.path + ".tmp";
-      writeFileSync(tmp, JSON.stringify({ running: value }) + "\n");
-      renameSync(tmp, relayIntention.path);
-    } catch { /* best-effort: a missing record means "not running" on next boot */ }
-  }
-
-  function readRelayIntention() {
-    if (relayIntention.value === null) {
-      relayIntention.value = false;
-      try { relayIntention.value = JSON.parse(readFileSync(relayIntention.path, "utf8")).running === true; } catch {}
-    }
-    return relayIntention.value;
-  }
-
   async function getRelayStatus() {
     const record = children.relay;
     if (!record || record.exited) return relayState("stopped");
@@ -229,7 +199,7 @@ function createDesktopRuntime({
       if (res.ok) {
         const body = await res.json();
         if (body.proof === proof && body.kind === "relay" && body.pid === record.child.pid && children.relay === record && record.shutdownId === undefined) {
-          return relayState("running", body.pid, body.health);
+          return { ...relayState("running", body.pid, body.health), startTime: record.startTime };
         }
       }
     } catch { /* unresolved owner or relay health */ }
@@ -238,8 +208,22 @@ function createDesktopRuntime({
 
   // A stopped Relay cannot own cleanup: it may already have crashed. Run the
   // same isolated sync child from the desktop supervisor and wait before a
-  // subsequent start. Boot intent is deliberately independent of live state.
+  // subsequent start. A clean shutdown cancels any pending recovery.
   let withdrawal = null;
+  let relayRetry = null;
+  let retryDelay = 1000;
+  let superviseRelay = false;
+
+  function scheduleRelayRecovery() {
+    if (!superviseRelay || stopping || relayRetry || children.relay) return;
+    relayRetry = setTimeout(() => {
+      relayRetry = null;
+      void startRelay();
+    }, retryDelay);
+    relayRetry.unref();
+    retryDelay = Math.min(retryDelay * 2, 30_000);
+  }
+
   function withdrawModels() {
     if (isolated || !clientSyncAuthorized || children.relay) return Promise.resolve();
     withdrawal ??= (async () => {
@@ -270,25 +254,6 @@ function createDesktopRuntime({
     const { method, path } = request;
     if (method === "GET" && path === "/panel/api/relay/status") {
       return { status: 200, body: { ok: true, relay: await getRelayStatus() } };
-    }
-    if (method === "POST" && ["/panel/api/relay/start", "/panel/api/relay/stop", "/panel/api/relay/restart"].includes(path)) {
-      const action = path.split("/").pop();
-      const generation = stopGeneration;
-      let result;
-      if (action === "start") result = await startRelay();
-      else {
-        // The routed stop is the panel's manual stop — the one place the
-        // "keep it stopped on next boot" intent is recorded. A record also
-        // lingers after stop() below (same running:false value), and is
-        // overwritten by a later start.
-        if (action === "stop") writeRelayIntention(false);
-        const relay = children.relay;
-        await stopChild(relay);
-        await (relay?.withdrawal ?? withdrawModels());
-        result = action === "restart" && generation === stopGeneration
-          ? await startRelay() : { ok: true, relay: relayState("stopped") };
-      }
-      return { status: result.ok ? 200 : 500, body: result };
     }
     if (method === "POST" && path === "/panel/api/panel-host/restart") {
       const generation = stopGeneration;
@@ -357,7 +322,7 @@ function createDesktopRuntime({
     const child = spawn(nodePath, [hostScript, kind], {
       cwd: serviceRoot, env: serviceEnv, stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
     });
-    const record = { kind, child, ready: false, exited: false, completions: new Map() };
+    const record = { kind, child, startTime: Date.now(), ready: false, exited: false, completions: new Map() };
     children[kind] = record;
     let resolveExit;
     record.exit = new Promise((done) => { resolveExit = done; });
@@ -365,7 +330,10 @@ function createDesktopRuntime({
       record.exited = true;
       if (children[kind] === record) {
         delete children[kind];
-        if (kind === "relay") record.withdrawal = withdrawModels();
+        if (kind === "relay") {
+          record.withdrawal = withdrawModels();
+          scheduleRelayRecovery();
+        }
       }
       for (const completion of record.completions.values()) clearTimeout(completion.timer);
       record.completions.clear();
@@ -449,15 +417,20 @@ function createDesktopRuntime({
   }
 
   async function startRelay() {
+    if (stopping) return { ok: false, reason: "desktop runtime is stopping" };
+    superviseRelay = true;
+    const generation = stopGeneration;
     if (withdrawal) await withdrawal;
+    if (generation !== stopGeneration) return { ok: false, reason: "desktop runtime stopped" };
     const reused = children.relay?.ready === true;
     try {
       await launch("relay");
       const relay = await getRelayStatus();
       if (relay.status !== "running") return { ok: false, relay, reused: false, reason: "desktop Relay readiness was not confirmed" };
-      writeRelayIntention(true);
+      retryDelay = 1000;
       return { ok: true, relay, reused };
     } catch (error) {
+      scheduleRelayRecovery();
       return { ok: false, relay: await getRelayStatus(), reused: false, reason: error.message };
     }
   }
@@ -476,13 +449,10 @@ function createDesktopRuntime({
   async function stop() {
     if (stopping) return stopping;
     stopGeneration += 1;
+    superviseRelay = false;
+    clearTimeout(relayRetry);
+    relayRetry = null;
     stopping = (async () => {
-      // The desktop is going down (user exit or install restart). Whatever the
-      // relay's state is NOW is what the next boot restores: running → the
-      // updater's --start-relay and the login task both bring it back; stopped
-      // (panel's manual stop already recorded it) stays stopped. The update
-      // path may re-write this after the new process takes over.
-      writeRelayIntention(children.relay?.ready === true);
       const relay = children.relay;
       const results = await Promise.allSettled([stopChild(children.panel), stopChild(relay)]);
       await (relay?.withdrawal ?? withdrawal);
@@ -501,7 +471,6 @@ function createDesktopRuntime({
 
   return { start, stop, restart, startRelay, withdrawModels, isRelayRunning: async () => (await getRelayStatus()).status === "running",
     panelUrl, isolated, nodePath, dataRoot, readUpdateSettings, authorizeClientSync,
-    shouldRestoreRelayOnBoot: () => readRelayIntention(),
     getUpdateReleaseService, loadUpdateNetwork };
 }
 

@@ -127,6 +127,7 @@ export async function runCodexLauncher({
   // failing means relay === null and codex launches on its own configuration
   // below instead of the launch being refused.
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "codex",
     port: RELAY_PORT,
     log,
@@ -203,7 +204,7 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
     : await import("./codex-merge-config.mjs");
   const code = await runCodexLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? residentModelWriter(writeCodexConfig),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeCodexConfig, { agentId: "codex" }),
     loadStore: deps.loadStore ?? loadStore,
     spawnCodex: deps.spawnCodex ?? realSpawnCodex,
     log: deps.log ?? ((line) => process.stderr.write(`${line}\n`)),

@@ -23,8 +23,9 @@ Anyswitch Desktop runs an Electron shell and system tray that manage three local
 - **Install directory**: `%LOCALAPPDATA%\Programs\Anyswitch Desktop`
 - **User data directory**: `%LOCALAPPDATA%\Anyswitch Desktop` (separate from the browser edition's `%LOCALAPPDATA%\Anyswitch`; Desktop can import a Web-exported `anyswitch-export-*.zip` configuration bundle, but this is not a full or bidirectional migration. Per-model customizations in `provider.models` reset to discovered model data filtered by `modelFilter`; `clientPolicies` remain stored but are not applied by Desktop; channels listed in `skippedCredentials` or missing an API key must have their keys re-entered after import.)
 - **Local service ports**: Panel `47920` / Relay `47921` / Terminal `47923` (bound to `127.0.0.1` only)
-- **Model management** follows Relay. Starting Relay syncs managed channels. Stopping it removes managed models and restores native selections, including the native Codex catalog. Skills and presets keep their existing settings. Open clients may need to reload their configuration.
-- **Client configs and shims**: Directly manages supported client configurations under the real user profile and shims under `%USERPROFILE%\.config\anyswitch-bin` (maintaining the per-user `HKCU` `Path`). If both the browser edition and desktop edition run on the same machine, both write to the same real client configs and the later sync overwrites the earlier one; manage relay start/stop and sync order accordingly
+- **Model takeover** is set per agent in **Dashboard → Service status → Model takeover (模型接管)**. Turn it on to sync managed models or off to restore native selections. Direct traffic uses the client’s own configuration and credentials and is excluded from Anyswitch statistics. Open clients may need a restart. Skills, presets and MCP remain independent.
+- **Relay** starts and exits with the desktop app. It stays available in the tray and when all agents connect directly. New installations default to direct access. Upgrades initialize each agent from the last saved Relay state. Configure startup at sign-in under **Settings → General → Startup (设置 → 通用 → 启动)**.
+- **Client configs and shims**: Directly manages supported client configurations under the real user profile and shims under `%USERPROFILE%\.config\anyswitch-bin` (maintaining the per-user `HKCU` `Path`). If both the browser edition and desktop edition run on the same machine, both write to the same real client configs and the later sync overwrites the earlier one. Avoid managing the same client from both editions.
 - **Launch & autostart entries**: After installation, launch from the desktop or Start menu shortcut **Anyswitch Desktop.lnk**, or start to the tray on sign-in via the **Anyswitch Desktop Panel** scheduled task. The install root also provides `anyswitch.cmd`, for example `anyswitch.cmd src/launchers/codex-launcher.mjs`.
 
 ## Send your first request
@@ -32,7 +33,7 @@ Anyswitch Desktop runs an Electron shell and system tray that manage three local
 1. Launch **Anyswitch Desktop** to open the control panel window (you can also open `http://127.0.0.1:47920/panel` in a browser from the tray menu).
 2. Add a channel under **Model management (模型管理)** with a channel ID, upstream Base URL, and API key. Upstream keys are sealed via Windows DPAPI for the current user using per-provider entropy `AnyswitchDesktop|DPAPI|<ProviderId>` and are never written to disk in plaintext.
 3. Save the channel and wait for model discovery, or add model IDs manually if the upstream does not expose a model list.
-4. Confirm the relay service is running under **Dashboard → Service status (看板 → 服务状态)**.
+4. In **Dashboard → Service status → Model takeover (看板 → 服务状态 → 模型接管)**, enable the agents that should use your Anyswitch channels.
 5. Open a new tab in **Virtual terminal (虚拟终端)** to launch a supported client, or run a launcher via `anyswitch.cmd` from the install root. Send a message and inspect request status and latency metrics in **Dashboard** and **Usage stats (使用统计)**.
 
 ## Supported clients and capabilities

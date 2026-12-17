@@ -155,6 +155,7 @@ export async function runGrokLauncher({
   // native fallback: when both levels fail, relay is null and grok launches on
   // its own configuration below instead of the launch being refused.
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "grok",
     port: RELAY_PORT,
     log,
@@ -254,7 +255,7 @@ export function realSpawnGrok({ env, args, onPid = () => {} }) {
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runGrokLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? residentModelWriter(writeGrokConfig),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeGrokConfig, { agentId: "grok" }),
     loadStore: deps.loadStore ?? loadStore,
     loadToken: deps.loadToken ?? ((root) => loadOrGenerateToken(root)),
     // Per-launch session reporter (kimi pattern, agentId "grok"): posts the

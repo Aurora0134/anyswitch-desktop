@@ -7,7 +7,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - **凭据不出本机**：上游 API Key 用 Windows DPAPI（CurrentUser 作用域，单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`）按提供方封存，relay 仅在请求时即时解密，**从不落盘明文**。解密结果是否在本进程内保留由设置项「缓存上游密钥」决定（`credentialCacheEnabled`，默认开）：关闭时用后即焚、每个请求重新解密；开启时按**凭据密文哈希**复用已解出的值，密文一变（轮换密钥／改 `credentialFile`／换 store）立即失效，开关关掉的当下即清空内存中的明文。
 - **store 即唯一真相源**：一份 `store.json` 描述全部 provider、模型目录、模型映射与号池元数据，relay 路由纯靠它，管理面（panel）写、relay 与各端点配置写手读。
 - **无感多地址退避 + 协议透传**：主地址失败自动按序重试备用地址（180s 生成预算、5xx 透传）；Anthropic 客户端经 relay 无缝对接 OpenAI 兼容上游。
-- **桌面独立运行与受控生命周期**：由 Electron 主壳（`desktop/main.cjs` / `desktop/runtime.cjs`）托管 `panel`（`47920`）、`relay`（`47921`）与 `terminal`（`47923`）三个环回服务进程，面板与托盘菜单分离管理各进程生命周期；支持免管理员权限开机自启（登录任务 **Anyswitch Desktop Panel**）。
+- **桌面独立运行与受控生命周期**：由 Electron 主壳（`desktop/main.cjs` / `desktop/runtime.cjs`）托管 `panel`（`47920`）、`relay`（`47921`）与 `terminal`（`47923`）三个环回服务进程，Relay 随主进程启停，意外退出后由主进程退避重试。设置页通用面板支持免管理员权限开机自启（登录任务 **Anyswitch Desktop Panel**）。
 
 ## 2. 架构分层
 
@@ -130,7 +130,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `desktop/updater.cjs` / `desktop/update-provider.cjs` / `desktop/update-manifest.cjs` / `desktop/update-recovery.mjs` — Anyswitch Desktop 自更新面：固定从官方 GitHub Releases 发现版本与安装器，复用 `resources/service` 中的 release-service 查询与 net-proxy 出口，按 GitHub 资产的 SHA-256 与大小流式校验下载；用户确认「应用更新」后生成带本地 SHA-512 的离线恢复事务并执行安装。
 - `src/shared/desktop-runtime.mjs` / `src/shared/desktop-client-guardrail.mjs` — 桌面常量与运行环境契约（数据根 `Anyswitch Desktop`、安装根 `Programs\Anyswitch Desktop`、端口 `47920/47921/47923`、测试隔离沙箱契约与默认关闭的历史护栏开关）。
 - `src/relay/relay-host.mjs` — 常驻 relay 宿主（`127.0.0.1:47921`）。同时是唯一把运行日志落盘的进程（`logs/relay-host.log`），运行日志开关的活闸门装在这里；崩溃记录（`uncaughtException` / `unhandledRejection` 经 `appendCrashLog`）走直写路径，不受开关管。
-- `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 停止时面板仍可用。
+- `src/panel/panel-host.mjs` — 独立常驻控制面板宿主（`127.0.0.1:47920`）：Relay 尚未就绪时仍可查看状态。
 - `src/panel/panel.mjs` — 面板路由（`/panel` 与 `/panel/api/*`），与 `desktop/runtime.cjs` 协同处理应用信息、托盘/IPC 更新路由（`/panel/api/updates*`、`/panel/api/self-update*`）、开机自启（`/panel/api/autostart*`）、桌面快捷方式（`/panel/api/desktop-shortcut/create`）、客户端环境检测与升级（`/panel/api/environment*`）及 store/stats/skills/presets/terminal 接口。
 - `panel-ui/panel.html` / `panel-ui/panel.css` / `panel-ui/panel.js` — 桌面控制面板前端资源（含桌面标题栏控件、实时监测、渠道管理、Skills、提示词预设、使用统计、终端与设置视图）。
 - `src/agents/agent-discovery.mjs` 提供客户端启动入口。关于页沿用该入口，缺失时再通过 `src/agents/npm-paths.mjs` 查找其他全局目录并核对包和入口。补充查找只用于更新，不改变启动器或服务进程的 PATH，也不触发提示词与技能同步。
@@ -140,7 +140,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/version-check.mjs` 与 `src/ops/release-service.mjs` 负责客户端版本比较、官方版本查询与桌面版的 GitHub Releases 发现。本地结果缓存一分钟，成功的远端结果缓存十分钟。手动检测可强制刷新。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
 - `src/relay/relay-process-manager.mjs` — relay 生命周期管理（探针探测、状态查询）。
-- `src/agents/agent-sync.mjs` — store 变更毫秒级同步下游 agent 配置（zcode/dsh/pi/kimi/qoder/codex/opencode/grok/workbuddy/mcode）。
+- `src/agents/agent-sync.mjs` 按接管选择同步客户端模型。看板通过 `POST /panel/api/model-takeover` 请求切换单个 Agent，面板用 `GET /panel/api/status` 返回接管选择与服务状态。
 - `src/relay/relay-settings.mjs` — 持久设置（`%LOCALAPPDATA%\Anyswitch Desktop\settings.json`，原子写）：keep-alive（`mode: "off" | "on"`、`maxRetries`、`backoffMs`、`endpoints`）、`updateChannel`、Claude 四档接管开关（`claudeTierMappingsEnabled`）、bypassPermissions 启动开关（`claudeBypassPermissions`）、运行日志总开关（`loggingEnabled`）、最低显示级别（`logLevel`）与上游密钥缓存开关（`credentialCacheEnabled`）等，由现读闸门即时生效、不按 mtime 缓存。
 - `src/agents/instance-socket-owner.mjs` — relay 侧 socket→PID 兜底数据源：解析 netstat 输出维护「连接对端端口 → 客户端进程 PID」缓存，openai 服务器在请求无 `x-agent-instance` 头时用它合成 `<agentId>-<PID>` 实例 id。
 - `src/ops/autostart.mjs` / `src/ops/desktop-shortcut.mjs` — 桌面版开机登录任务（**Anyswitch Desktop Panel**）与桌面快捷方式（**Anyswitch Desktop.lnk**）管理。
@@ -153,9 +153,11 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - Codex 桌面端通过 Microsoft Store 升级。Claude 桌面端在用户主动检查时读取 MSIX 元数据，安装前核对签名、发布者和包身份。DSH 桌面端按官方清单流式下载同源安装器，核对长度、SHA-512 和安装位置。
 
 ### 客户端集成
-- Relay 启动时等待首次模型同步，运行中由配置变更和手动同步刷新。桌面主进程在 Relay 退出或关闭状态下启动时执行模型撤回，手动同步也遵循当前开关。同步和启动器写入共用跨进程锁，写入前再次检查 Relay。
+- `src/agents/model-takeover.mjs` 将本机选择保存到数据目录下的 `model-takeover.json`。首次同步从 `relay-intention.json` 读取旧版开关，缺省为全部直连。该文件独立于渠道配置。切换在同步锁内只写入或撤回目标 Agent，成功后原子保存选择。
+- Relay 启动、渠道变化、设置更新、令牌轮换与手动同步只写入已接管的 Agent。启动器对直连 Agent 沿用客户端环境，写配置前在同一把跨进程锁内复查接管状态和 Relay 可用性。退出时撤回托管模型并保留选择。已切为直连的客户端若仍以原身份访问本地中继，需重启以加载原生配置。Claude Desktop 的自设网关由用户管理，Anyswitch 仅在接管时刷新指向本机的网关令牌。
+- 内置终端在新建、续接、重开和切换 Agent 时读取当前选择。完整启动命令携带全新的环境变量变更集，直连传空集，避免保留上一会话的本地中继地址、令牌或对原生凭据的删除标记。
 - 撤回复用各客户端的托管条目识别逻辑，只恢复被接管的模型选择，保留用户后续修改、Skills、预设与启动器。Codex 撤下托管提供商和模型目录指针后，重新按原生配置加载目录。
-- `src/launchers/codex-launcher.mjs` / `opencode-launcher.mjs` / `pi-launcher.mjs` / `zcode-launcher.mjs` / `dsh-launcher.mjs` / `kimi-launcher.mjs` / `qoder-launcher.mjs` / `grok-launcher.mjs` / `workbuddy-launcher.mjs` / `zcode-cli-launcher.mjs` — 各客户端启动器：仅连接已开启的 Relay，连接失败时按原生环境启动。连接成功后同步托管配置，按各客户端约定提供鉴权与实例标识，并设置 NO_PROXY 后启动客户端。`src/launchers/zcode-cli-launcher.mjs` 使用独立槽位 `%LOCALAPPDATA%\Anyswitch Desktop\zcode-cli`。
+- `src/launchers/codex-launcher.mjs` / `opencode-launcher.mjs` / `pi-launcher.mjs` / `zcode-launcher.mjs` / `dsh-launcher.mjs` / `kimi-launcher.mjs` / `qoder-launcher.mjs` / `grok-launcher.mjs` / `workbuddy-launcher.mjs` / `zcode-cli-launcher.mjs` — 各客户端启动器只为接管中的 Agent 连接 Relay，直连或连接失败时按原生环境启动。连接成功后同步托管配置，按各客户端约定提供鉴权与实例标识，并设置 NO_PROXY 后启动客户端。`src/launchers/zcode-cli-launcher.mjs` 使用独立槽位 `%LOCALAPPDATA%\Anyswitch Desktop\zcode-cli`。
 - `src/launchers/qoder-cdp-refresh.mjs` — Qoder 模型目录重载：带只绑 127.0.0.1 的 DevTools 端口拉起并通知渲染进程重载目录（尽力而为，不阻塞启动）。
 - opencode 启动器经 `writeOpencodeConfig` 同步 `~/.config/opencode/opencode.json`、注入 `ANYSWITCH_AGENT_INSTANCE`（`<cwd基名>-<launcher pid>`），直启无该环境变量时由 relay 走 socket→PID 兜底。
 - 消费侧（collector.startRequest 内的 `normalizeInstanceId`）按进程血缘将 `<cwd基名>-<launcher pid>` 归一为规范的 `<agentId>-<客户端pid>`。

@@ -15,6 +15,7 @@
 // (relay-host.log) and fixing, not papering over with a 2s poll. Re-login or
 // re-run restores it.
 
+import { isModelManaged } from "../agents/model-takeover.mjs";
 import { createWriteStream, mkdirSync, realpathSync, appendFileSync, statSync, renameSync, existsSync, unlinkSync, openSync, closeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -690,6 +691,7 @@ function createResidentDeps(options = {}) {
     socketOwner,
     serviceHealth,
     desktopOwned: desktopMode,
+    isAgentManaged: desktopMode ? id => isModelManaged(id, options.base) : null,
     panelRouter: createPanelRouter({ storePaths: paths, logger, metricsCollector, hostKind: "relay-host" }),
     metricsCollector,
     logger,
@@ -802,9 +804,12 @@ export async function startResidentRelay(options = {}) {
   // see warmProcessScanCache for the failure shape this pre-empts.
   if (deps.metricsCollector) warmProcessScanCache(deps.metricsCollector);
 
-  // Preflight: refuse to listen if the store is unusable.
+  // Desktop also hosts terminals before the first channel is configured.
+  // Requests and config writers still check the store independently.
   const probe = deps.loadStore();
-  if (!probe.ok) {
+  if (!probe.ok && desktopMode) {
+    logger.warn("Anyswitch store unavailable; waiting for configuration");
+  } else if (!probe.ok) {
     logger.error("Anyswitch store not usable; refusing to start resident relay");
     throw new Error("the Anyswitch global store is not usable; refusing to start the resident relay");
   }

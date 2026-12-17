@@ -137,6 +137,7 @@ export async function runQoderLauncher({
   // native fallback: when both levels fail, relay is null and Qoder launches
   // on its own configuration below instead of the launch being refused.
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "qoder",
     port: RELAY_PORT,
     log,
@@ -248,7 +249,7 @@ export function realSpawnQoder({ env, args, onSpawned }) {
 export async function main(argv = process.argv.slice(2), overrides = {}) {
   const code = await runQoderLauncher({
     startRelay: connectResidentRelay,
-    writeConfig: residentModelWriter(writeQoderConfig, overrides),
+    writeConfig: residentModelWriter(writeQoderConfig, { ...overrides, agentId: "qoder" }),
     loadStore,
     loadToken: (root) => loadOrGenerateToken(root),
     refreshCatalog: (options) => refreshQoderModelCatalog(options),

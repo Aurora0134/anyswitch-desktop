@@ -241,6 +241,7 @@ export async function runZcodeCliLauncher({
   // native fallback: when both levels fail, relay is null and the CLI launches
   // on its own configuration below instead of the launch being refused.
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "zcode-cli",
     port: RELAY_PORT,
     log,
@@ -311,7 +312,7 @@ export function realSpawnZcodeCli({ env, args, entry, spawnFn = spawn, nodeExe =
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runZcodeCliLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? residentModelWriter(writeZcodeCliConfig),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeZcodeCliConfig, { agentId: "zcode" }),
     loadStore: deps.loadStore ?? loadStore,
     loadToken: deps.loadToken ?? ((root) => loadOrGenerateToken(root)),
     spawnZcodeCli: deps.spawnZcodeCli ?? realSpawnZcodeCli,

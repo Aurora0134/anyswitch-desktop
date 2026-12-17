@@ -10,6 +10,8 @@
 // is left untouched (see agentInstallState).
 
 import { watch, existsSync } from "node:fs";
+import { changeModelTakeover, readModelTakeover, AGENT_ENDPOINTS } from "./model-takeover.mjs";
+import { loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
 import { guardedClientEnv } from "../shared/desktop-client-guardrail.mjs";
 import { dirname, isAbsolute } from "node:path";
 import { loadStore, storePaths as defaultStorePaths } from "../store/store-io.mjs";
@@ -31,7 +33,7 @@ import { writeMcodeConfig, mcodeConfigPath } from "../launchers/mcode-merge-conf
 // 区分「整次没做成」和「个别端点没写进去」：十一个端点里挂掉一个，不该让同步按钮
 // 整颗报红。端点名与字段名固定，前端按名字取用。claude 在同步面维护的是 3p 配置
 // 的静态密钥（模型仍经中继动态发现），写入手见 claude-merge-config.mjs 模块头。
-export const AGENT_ENDPOINTS = ["claude", "zcode", "dsh", "pi", "kimi", "qoder", "codex", "opencode", "grok", "workbuddy", "mcode"];
+export { AGENT_ENDPOINTS };
 export const SYNC_RESULT_PREFIX = "__ANYSWITCH_SYNC_RESULT__";
 
 // Codex 的模型目录每次同步都整份重写，而只改模型不动配置文本时 unchanged 为真，
@@ -134,6 +136,7 @@ function skippedEndpointResult(name, logger) {
  *
  * @param {object} options
  * @param {object} [options.store] - Parsed store (if omitted, loaded via loadStore)
+ * @param {string[]} [options.endpoints] - Only run writers for these agents
  * @param {number} options.port - Relay listening port (e.g. 47921)
  * @param {string} options.token - Relay authentication token
  * @param {string} options.root - Anyswitch root path (%LOCALAPPDATA%\Anyswitch Desktop)
@@ -143,6 +146,7 @@ function skippedEndpointResult(name, logger) {
  */
 export async function syncAllAgentConfigs({
   store: maybeStore,
+  endpoints = AGENT_ENDPOINTS,
   port,
   token,
   root,
@@ -160,13 +164,23 @@ export async function syncAllAgentConfigs({
     store = loaded.store;
   }
 
-  // 键从 AGENT_ENDPOINTS 单源派生：端点清单加一项，这里自动跟着有键，不再
+  // 仅为本轮需要接管的端点分配结果。端点清单加一项，这里自动跟着有键，不再
   // 另立一份手抄键名单。值留 null 表示「本轮没有写手给出结果」，return 前的
   // 完整性守卫会把这种缺口点名成端点级失败，不再静默。
-  const results = Object.fromEntries(AGENT_ENDPOINTS.map((name) => [name, null]));
+  const results = Object.fromEntries(endpoints.map((name) => [name, null]));
+
+  async function run(id, write) {
+    if (!Object.hasOwn(results, id)) return;
+    try {
+      await write();
+    } catch (err) {
+      results[id] = { ok: false, error: err.message };
+      logger?.warn?.(id + " config sync failed: " + err.message);
+    }
+  }
 
   // 1. ZCode config sync (~/.zcode/v2/config.json)
-  try {
+  await run("zcode", async () => {
     const zPath = zcodeConfigPath(writeBase);
     const zResult = !isAbsolute(zPath)
       ? relativeHomeFailure(zPath)
@@ -177,13 +191,10 @@ export async function syncAllAgentConfigs({
     if (!zResult.ok) {
       logger?.warn?.(`zcode config.json not updated: ${zResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.zcode = { ok: false, error: err.message };
-    logger?.warn?.(`zcode config sync failed: ${err.message}`);
-  }
+  });
 
   // 2. DSH profile patches (~/.dsh/profiles/<name>/cordis.patch.yml).
-  try {
+  await run("dsh", async () => {
     const dshHome = dshHomePath(writeBase);
     const dshResult = !isAbsolute(dshHome)
       ? relativeHomeFailure(dshHome)
@@ -194,13 +205,10 @@ export async function syncAllAgentConfigs({
     if (!dshResult.ok) {
       logger?.warn?.(`dsh profile patch not updated: ${dshResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.dsh = { ok: false, error: err.message };
-    logger?.warn?.(`dsh config sync skipped: ${err.message}`);
-  }
+  });
 
   // 3. Pi models.json sync (~/.pi/agent/models.json)
-  try {
+  await run("pi", async () => {
     const piPath = piModelsPath(writeBase);
     const piResult = !isAbsolute(piPath)
       ? relativeHomeFailure(piPath)
@@ -211,13 +219,10 @@ export async function syncAllAgentConfigs({
     if (!piResult.ok) {
       logger?.warn?.(`pi models.json not updated: ${piResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.pi = { ok: false, error: err.message };
-    logger?.warn?.(`pi config sync skipped: ${err.message}`);
-  }
+  });
 
   // 4. Kimi Code config.toml sync (~/.kimi-code/config.toml)
-  try {
+  await run("kimi", async () => {
     const kimiPath = kimiConfigPath(writeBase);
     const kimiResult = !isAbsolute(kimiPath)
       ? relativeHomeFailure(kimiPath)
@@ -235,13 +240,10 @@ export async function syncAllAgentConfigs({
     } else if (kimiResult.thinking === "invalid") {
       logger?.warn?.("kimi 全局思考开关的值无法识别，已跳过接管：请打开 kimi 设置确认该项后重新同步。");
     }
-  } catch (err) {
-    results.kimi = { ok: false, error: err.message };
-    logger?.warn?.(`kimi config sync skipped: ${err.message}`);
-  }
+  });
 
   // 5. Qoder settings.json sync (~/.qoder/settings.json)
-  try {
+  await run("qoder", async () => {
     const qPath = qoderSettingsPath(writeBase.USERPROFILE ?? "");
     const qoderResult = !isAbsolute(qPath)
       ? relativeHomeFailure(qPath)
@@ -252,13 +254,10 @@ export async function syncAllAgentConfigs({
     if (!qoderResult.ok) {
       logger?.warn?.(`qoder settings.json not updated: ${qoderResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.qoder = { ok: false, error: err.message };
-    logger?.warn?.(`qoder config sync skipped: ${err.message}`);
-  }
+  });
 
   // 6. Codex config.toml sync (~/.codex/config.toml)
-  try {
+  await run("codex", async () => {
     const codexPath = codexConfigPath(writeBase);
     const codexResult = !isAbsolute(codexPath)
       ? relativeHomeFailure(codexPath)
@@ -273,13 +272,10 @@ export async function syncAllAgentConfigs({
     // 结尾的合并计数行不算它，没有这条目录更新就整次静默。
     const catalogLine = codexCatalogLogMessage(codexResult.catalog);
     if (catalogLine) logger?.info?.(catalogLine);
-  } catch (err) {
-    results.codex = { ok: false, error: err.message };
-    logger?.warn?.(`codex config sync skipped: ${err.message}`);
-  }
+  });
 
   // 7. OpenCode opencode.json sync (~/.config/opencode/opencode.json)
-  try {
+  await run("opencode", async () => {
     const ocPath = opencodeConfigPath(writeBase);
     const ocResult = !isAbsolute(ocPath)
       ? relativeHomeFailure(ocPath)
@@ -290,13 +286,10 @@ export async function syncAllAgentConfigs({
     if (!ocResult.ok) {
       logger?.warn?.(`opencode.json not updated: ${ocResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.opencode = { ok: false, error: err.message };
-    logger?.warn?.(`opencode config sync skipped: ${err.message}`);
-  }
+  });
 
   // 8. Grok Build config.toml sync (~/.grok/config.toml)
-  try {
+  await run("grok", async () => {
     const grokPath = grokConfigPath(writeBase);
     const grokResult = !isAbsolute(grokPath)
       ? relativeHomeFailure(grokPath)
@@ -307,13 +300,10 @@ export async function syncAllAgentConfigs({
     if (!grokResult.ok) {
       logger?.warn?.(`grok config.toml not updated: ${grokResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.grok = { ok: false, error: err.message };
-    logger?.warn?.(`grok config sync skipped: ${err.message}`);
-  }
+  });
 
   // 9. WorkBuddy models.json sync (~/.workbuddy/models.json, WORKBUDDY_CONFIG_DIR 可改根)
-  try {
+  await run("workbuddy", async () => {
     // home 与其他端点同口径（base.USERPROFILE）：这里不是启动器，路径必须跟着
     // 注入的 base 走；home 缺失时解析成相对路径，由上面的闸门判失败。
     const workbuddyPath = workbuddyModelsPath(writeBase, writeBase.USERPROFILE ?? "");
@@ -326,37 +316,32 @@ export async function syncAllAgentConfigs({
     if (!workbuddyResult.ok) {
       logger?.warn?.(`workbuddy models.json not updated: ${workbuddyResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.workbuddy = { ok: false, error: err.message };
-    logger?.warn?.(`workbuddy config sync skipped: ${err.message}`);
-  }
+  });
 
   // 10. Claude Desktop 3p 配置密钥保鲜（%LOCALAPPDATA%\Claude-3p\configLibrary）。
-  // claude 没有 launcher：3p 部署持静态密钥，轮换后靠这里重指到现行代次，否则
+  // CLI 启动时注入环境。3p 部署持静态密钥，轮换后靠这里重指到现行代次，否则
   // 桌面端模型目录 401。与各端点同口径过安装闸门；profile 是否存在/是否指向本
   // relay 由写手自判，不在盘上不新建任何文件。
-  try {
+  await run("claude", async () => {
     const cdDir = claudeDesktopProfileDir(writeBase);
+    const installed = agentInstallState("claude", base) !== "absent";
     const cdResult = !isAbsolute(cdDir)
       ? relativeHomeFailure(cdDir)
-      : agentInstallState("claude", base) === "absent"
+      : !installed
         ? skippedEndpointResult("claude", logger)
         : writeClaudeDesktopConfig(port, token, cdDir, { log: logger });
-    results.claude = cdResult;
+    results.claude = installed && cdResult.notInstalled ? { ...cdResult, launcherOnly: true } : cdResult;
     if (!cdResult.ok) {
       logger?.warn?.(`claude 3p profile not updated: ${cdResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.claude = { ok: false, error: err.message };
-    logger?.warn?.(`claude config sync failed: ${err.message}`);
-  }
+  });
 
   // 11. MiniMax Code config.yaml sync（~/.minimax/config.yaml，MINIMAX_DATA_DIR /
   // MAVIS_DATA_DIR 可改根）。mcode 本接入面仅桌面形态（官方另有 mcode CLI，未纳入
   // 本车道）：无 shim、无终端托管，安装判定只认 MiniMax Code.exe，配置写入走
   // custom_provider 的 anyswitch- 前缀命名空间，身份走 URL 段前缀
   // /openai/mcode~<渠道>/v1。
-  try {
+  await run("mcode", async () => {
     const mcodePath = mcodeConfigPath(writeBase);
     const mcodeResult = !isAbsolute(mcodePath)
       ? relativeHomeFailure(mcodePath)
@@ -367,16 +352,13 @@ export async function syncAllAgentConfigs({
     if (!mcodeResult.ok) {
       logger?.warn?.(`mcode config.yaml not updated: ${mcodeResult.reason ?? "unknown"}`);
     }
-  } catch (err) {
-    results.mcode = { ok: false, error: err.message };
-    logger?.warn?.(`mcode config sync skipped: ${err.message}`);
-  }
+  });
 
-  // 完整性守卫：AGENT_ENDPOINTS 登记的每个端点都必须有写手结果。写手块漏写
+  // 完整性守卫：本轮指定的每个端点都必须有写手结果。写手块漏写
   // 某端点时该键停在 null，曾会静默缺席 synced/failed，面板对用户虚报同步面；
   // 这里把缺口按端点级失败点名（reason 只进日志，摘要名单只带端点名），整体
   // 成败语义与退出码契约不变。
-  for (const name of AGENT_ENDPOINTS) {
+  for (const name of endpoints) {
     if (results[name] !== null) continue;
     results[name] = { ok: false, reason: `sync writer did not run for "${name}"` };
     logger?.error?.(`syncAllAgentConfigs: "${name}" is listed in AGENT_ENDPOINTS but no writer ran for it`);
@@ -386,7 +368,7 @@ export async function syncAllAgentConfigs({
   // info，而成功是无新闻——本轮真正写盘的端点收成一行（带名单），没动过的
   // 端点与未安装跳过不占数；失败仍走各自的逐端点 warn/error。一轮下来没有
   // 任何端点写盘时整行省略。
-  const updated = AGENT_ENDPOINTS.filter((name) => {
+  const updated = endpoints.filter((name) => {
     const r = results[name];
     return r?.ok === true && r.unchanged !== true && r.notInstalled !== true;
   });
@@ -395,6 +377,28 @@ export async function syncAllAgentConfigs({
   }
 
   return { ok: true, results };
+}
+
+// The worker calls this inside withModelSyncLock after probing the owned Relay.
+// A queued sync or withdrawal must never undo a newer choice or a restart.
+export async function syncManagedModels({ root, running, port, logger, base = process.env, withdraw = false, takeover = null }) {
+  async function apply(enabled, endpoints) {
+    if (!endpoints.length) return { ok: true, results: {} };
+    if (!enabled) {
+      const { withdrawAgentModels } = await import("../ops/uninstall-agent.mjs");
+      return withdrawAgentModels({ root, logger, endpoints, base });
+    }
+    if (!running) throw new Error("Desktop Relay unavailable");
+    return syncAllAgentConfigs({ port, token: loadOrGenerateToken(root), root, logger, endpoints, base });
+  }
+
+  if (takeover) {
+    if (takeover.enabled && !running) throw new Error("Desktop Relay unavailable");
+    return changeModelTakeover(root, takeover, apply, logger);
+  }
+  if ((withdraw && running) || (!withdraw && !running)) return { ok: true, results: {} };
+  const choices = readModelTakeover(root, { initialize: running });
+  return apply(!withdraw, AGENT_ENDPOINTS.filter(id => choices[id]));
 }
 
 const DEFAULT_DEBOUNCE_MS = 250;

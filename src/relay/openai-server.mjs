@@ -1,7 +1,7 @@
 import { createServer, request } from "node:http";
 import { createOpenAIHandler, normalizeDeveloperRole, openAIError } from "./openai-handler.mjs";
 import { parseOpenAIPath, buildOpenAIPath, AGENT_SEGMENT_SEPARATOR, AGGREGATE_ENTRY_SEGMENT } from "./openai-path.mjs";
-import { createHandler, errorBody } from "./handler.mjs";
+import { createHandler, errorBody, extractPresentedToken } from "./handler.mjs";
 import { sendJson, runStreamWithKeepAlive, openAIStreamChannel, anthropicStreamChannel, responsesStreamChannel, appendFailoverContext, logIdentitySegment } from "./stream-pipe.mjs";
 import { translateResponsesRequest } from "./responses-translate.mjs";
 import { validateStore } from "../store/store-schema.mjs";
@@ -958,12 +958,24 @@ export function createOpenAIRelayServer(deps) {
       return deps.panelRouter.handle(req, res);
     }
 
+    // A client already running at switch time may still hold a loopback URL.
+    // Leave unattributed traffic, health checks and terminal operations alone.
+    function rejectDirectAgent(id) {
+      if (!id || !deps.isAgentManaged || deps.isAgentManaged(id)) return false;
+      // Unauthenticated requests keep the protocol handler’s normal 401.
+      if (!relayTokenAccepted(deps, extractPresentedToken(req.headers))) return false;
+      sendJson(res, 409, errorBody("invalid_request_error", "此 Agent 已切换为直连，请重启客户端以加载原生配置。"));
+      return true;
+    }
+
     try {
       const modelsMatch = path.match(/^\/openai\/[^/]+\/v1\/models$/);
       if (modelsMatch && req.method === "GET") {
         // agentHint 缺省（路径本身不合法）时退回原口径，错误由 handler 报。
         const parsed = parseOpenAIPath(path);
-        const result = await handler.handleModels(path, req.headers, openaiAgentIdFrom(req.headers, parsed.agentHint));
+        const agentId = openaiAgentIdFrom(req.headers, parsed.agentHint);
+        if (rejectDirectAgent(agentId)) return;
+        const result = await handler.handleModels(path, req.headers, agentId);
         sendJson(res, result.status, result.body);
         return;
       }
@@ -994,6 +1006,7 @@ export function createOpenAIRelayServer(deps) {
         // 时保留原段，错误形状由 handler 的同一 parser 负责报出。
         const parsedRoute = parseOpenAIPath(routePath);
         const openaiAgentId = openaiAgentIdFrom(req.headers, parsedRoute.agentHint);
+        if (rejectDirectAgent(openaiAgentId)) return;
         if (openaiAgentId === null) logUnattributedRequest(deps, "openai chat", req, body?.model);
         // 提交窗在途桥（2026-11-17）：连接属主 pid 随 meta 捎带给 collector 的
         // per-pid 在途计数（与 wbClientPid 同款通道）。无会话头端点的请求起手
@@ -1229,6 +1242,7 @@ export function createOpenAIRelayServer(deps) {
         // handler 侧对 stream 请求补齐。
         const parsedRoute = parseOpenAIPath(routePath);
         const openaiAgentId = openaiAgentIdFrom(req.headers, parsedRoute.agentHint);
+        if (rejectDirectAgent(openaiAgentId)) return;
         if (openaiAgentId === null) logUnattributedRequest(deps, "openai responses", req, body?.model);
         // codex 后台/内部请求（记忆整理、guardian 审批、缓存预热等引擎自发的
         // 模型请求，分类口径见 isCodexBackgroundRequest）在面板上整体隔离：
@@ -1362,7 +1376,9 @@ export function createOpenAIRelayServer(deps) {
       // can discover models and send messages without a per-launch relay.
 
       if (path === "/v1/models" && req.method === "GET") {
-        const result = await anthropicHandler.handleModels(req.headers, anthropicAgentIdFrom(req.headers));
+        const agentId = anthropicAgentIdFrom(req.headers);
+        if (rejectDirectAgent(agentId)) return;
+        const result = await anthropicHandler.handleModels(req.headers, agentId);
         sendJson(res, result.status, result.body);
         return;
       }
@@ -1379,6 +1395,7 @@ export function createOpenAIRelayServer(deps) {
 
         // Detect the agent for metrics attribution.
         const agentId = anthropicAgentIdFrom(req.headers);
+        if (rejectDirectAgent(agentId)) return;
         if (agentId === null) logUnattributedRequest(deps, "anthropic messages", req, body?.model);
         // Claude 非流式 = 引擎内部噪声（见 isClaudeBackgroundMessagesRequest）：
         // 记账面整体隔离，实例身份与 codex 后台同一规则跳过——不挂桶行、不走

@@ -13,6 +13,7 @@
 // entries still carrying this launch's tag, so concurrent launchers never
 // clobber each other's restore). If the relay can be neither reused nor
 // started, pi is launched with its on-disk configuration as-is.
+import { isModelManaged } from "../agents/model-takeover.mjs";
 import { spawn } from "node:child_process";
 import { resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
 import { join, isAbsolute, basename } from "node:path";
@@ -171,12 +172,14 @@ export async function runPiLauncher({
 }) {
   let relay;
   try {
-    relay = await startRelay();
+    if (isModelManaged("pi", base)) relay = await startRelay();
   } catch (error) {
     // Both relay acquisition levels failed (resident probe + own bind) —
     // launch pi with its on-disk configuration instead of failing the command
     // outright. No relay env rides along: pi behaves as a native install.
     log(`warning: Anyswitch relay unavailable (${error.message}); launching pi with its existing configuration`);
+  }
+  if (!relay) {
     return await spawnPi({ env: { ...base }, args: piArgs });
   }
 
@@ -254,7 +257,7 @@ function realSpawnPi({ env, args }) {
 export async function main(argv = process.argv.slice(2), deps = {}) {
   const code = await runPiLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeModels: deps.writeModels ?? residentModelWriter(writePiModels),
+    writeModels: deps.writeModels ?? residentModelWriter(writePiModels, { agentId: "pi" }),
     spawnPi: deps.spawnPi ?? realSpawnPi,
     log: deps.log ?? ((line) => process.stderr.write(`${line}\n`)),
     piArgs: argv,

@@ -23,16 +23,17 @@ Anyswitch Desktop 通过 Electron 桌面主壳与托盘托管控制面板、中�
 - **安装目录**：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
 - **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（与浏览器版 `%LOCALAPPDATA%\Anyswitch` 分开保存；可在 Desktop 中导入 Web 导出的 `anyswitch-export-*.zip` 配置包，但这不是双向或完整迁移。导入后，渠道的逐模型自定义设置会按 `discovered` 中符合 `modelFilter` 的模型重置；`clientPolicies` 会保留为配置数据，但 Desktop 不会应用；导出包中列在 `skippedCredentials` 的渠道及缺少 API Key 的渠道需在导入后重新填写密钥。）
 - **本地服务端口**：Panel `47920` / Relay `47921` / Terminal `47923`（仅监听 `127.0.0.1`）
-- **模型接管**随 Relay 开关生效。开启时同步托管渠道，关闭时撤下托管模型并恢复原生选择。Codex 关闭接管后重新使用原生模型目录。Skills 和预设继续按原设置托管。已打开的客户端可能需要重新加载配置。
-- **客户端配置与 shim**：直接管理真实用户目录下的受支持客户端配置与 `%USERPROFILE%\.config\anyswitch-bin` shim（并同步维护当前用户的 `HKCU` `Path`）。若同一台机器同时运行浏览器版与桌面版，两边会读写同一批真实客户端配置，后同步的一方会覆盖先同步的一方，需自行控制两边 Relay 的启停与同步时序
-- **开机自启与入口**：安装后可通过桌面或开始菜单快捷方式 **Anyswitch Desktop.lnk** 启动应用，或通过登录任务 **Anyswitch Desktop Panel** 登录后启动到托盘；安装根目录提供 `anyswitch.cmd` 调度入口，例如 `anyswitch.cmd src/launchers/codex-launcher.mjs`。
+- **模型接管**由 **看板 → 服务状态 → 模型接管** 里的各个 Agent 开关控制。打开后同步托管模型，关闭后撤下该 Agent 的托管模型并恢复原生选择。直连沿用客户端自己的地址和凭据，请求不计入 Anyswitch 统计。已打开的客户端可能需要重启。Skills、预设和 MCP 独立管理。
+- **Relay** 随桌面应用启动和退出。收起到托盘或把所有 Agent 切为直连后，Relay 和内置终端仍可用。首次安装默认直连，升级时沿用旧版最后记录的 Relay 开关作为各 Agent 的初始选择。
+- **客户端配置与 shim**：直接管理真实用户目录下的受支持客户端配置与 `%USERPROFILE%\.config\anyswitch-bin` shim（并同步维护当前用户的 `HKCU` `Path`）。若同一台机器同时运行浏览器版与桌面版，两边会读写同一批真实客户端配置，后同步的一方会覆盖先同步的一方，请避免两边同时接管同一客户端。
+- **开机自启与入口**：安装后可通过桌面或开始菜单快捷方式 **Anyswitch Desktop.lnk** 启动应用，也可在 **设置 → 通用 → 启动** 打开 **开机自启**，由登录任务 **Anyswitch Desktop Panel** 启动到托盘；安装根目录提供 `anyswitch.cmd` 调度入口，例如 `anyswitch.cmd src/launchers/codex-launcher.mjs`。
 
 ## 发出第一条请求
 
 1. 安装后启动 **Anyswitch Desktop**，在桌面窗口打开控制台（也可通过托盘菜单的「在浏览器中打开」访问 `http://127.0.0.1:47920/panel`）。
 2. 在 **模型管理** 中新增渠道，填写渠道 ID、上游 Base URL 与 API Key；上游密钥由 Windows DPAPI 按当前用户及提供方熵 `AnyswitchDesktop|DPAPI|<ProviderId>` 封存，不以明文落盘。
 3. 保存渠道并等待模型发现；上游不返回模型列表时可手动补充模型 ID。
-4. 确认 **看板 → 服务状态** 中的中继服务处于运行状态。
+4. 在 **看板 → 服务状态 → 模型接管** 打开要使用 Anyswitch 渠道的 Agent，其他 Agent 可保持直连。
 5. 打开 **虚拟终端** 新建标签页并启动受支持客户端，或在安装根目录通过 `anyswitch.cmd` 拉起对应启动器，发送消息后可在 **看板** 与 **使用统计** 查看请求记录和延迟指标。
 
 ## 受管客户端与功能范围

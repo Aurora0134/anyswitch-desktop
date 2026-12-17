@@ -22,7 +22,7 @@ export const AGENT_SYNC_RUN_SCRIPT = join(here, "agent-sync-run.mjs");
 // from the process result and endpoint summary, without changing the result.
 // timeout distinguishes a timed-out runner from other signal exits (code null).
 export function spawnAgentSync({ port, logger = null, timeoutMs = 120_000, spawnFn = spawn,
-  withdraw = false, nodePath = process.execPath, env = process.env }) {
+  withdraw = false, takeover = null, nodePath = process.execPath, env = process.env }) {
   return new Promise((resolve) => {
     let settled = false;
     function finish(result) {
@@ -48,7 +48,10 @@ export function spawnAgentSync({ port, logger = null, timeoutMs = 120_000, spawn
 
     let child;
     try {
-      child = spawnFn(nodePath, [AGENT_SYNC_RUN_SCRIPT, "--port", String(port), ...(withdraw ? ["--withdraw"] : [])], {
+      const args = [AGENT_SYNC_RUN_SCRIPT, "--port", String(port)];
+      if (withdraw) args.push("--withdraw");
+      if (takeover) args.push("--takeover", takeover.agentId, String(takeover.enabled));
+      child = spawnFn(nodePath, args, {
         stdio: ["ignore", "pipe", "pipe"],
         env,
         // The resident relay/panel run windowless (silent-start.vbs); never

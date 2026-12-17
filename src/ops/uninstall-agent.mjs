@@ -950,7 +950,7 @@ export function createUninstallDriver({
 // Relay lifecycle cleanup. No store, relay token, application discovery,
 // prompt injection, skill junctions, shim retirement or PATH changes. Sweep
 // even an uninstalled client if a previous sync left our entries behind.
-export async function withdrawAgentModels({ root, base = process.env, logger = null }) {
+export async function withdrawAgentModels({ root, endpoints = null, base = process.env, logger = null }) {
   const env = guardedClientEnv(base);
   if (!isAbsolute(env.USERPROFILE ?? "") || !isAbsolute(root ?? "")) {
     return { ok: false, reason: "unresolved model configuration root" };
@@ -958,6 +958,7 @@ export async function withdrawAgentModels({ root, base = process.env, logger = n
   const ctx = { env, homeDir: env.USERPROFILE, sidecarRoot: root, modelsOnly: true };
   const results = {};
   for (const def of ENDPOINT_DEFS) {
+    if (endpoints && !endpoints.includes(def.id)) continue;
     // Claude CLI only receives an environment delta. Claude Desktop's gateway
     // profile is user-provisioned; token refresh does not own its model list.
     if (def.id === "claude") {

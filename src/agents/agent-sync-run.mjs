@@ -13,8 +13,7 @@
 // summary to log the batch outcome separately from per-endpoint diagnostics.
 
 import { withModelSyncLock } from "./model-sync-lock.mjs";
-import { syncAllAgentConfigs, buildSyncSummary, formatSyncSummaryLine } from "./agent-sync.mjs";
-import { loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
+import { syncManagedModels, buildSyncSummary, formatSyncSummaryLine } from "./agent-sync.mjs";
 import { desktopClientSyncAllowed, desktopPorts, probeDesktopService, resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
 
 const DEFAULT_PORT = desktopPorts.relay;
@@ -47,15 +46,17 @@ async function main() {
   const port = parsePort(process.argv.slice(2));
   if (!desktopClientSyncAllowed(port)) throw new Error("Desktop client configuration sync is unavailable");
   const root = relayDataRoot();
+  const withdraw = process.argv.includes("--withdraw");
+  const index = process.argv.indexOf("--takeover");
+  let takeover = null;
+  if (index !== -1) {
+    const [agentId, value] = process.argv.slice(index + 1);
+    if (withdraw || !["true", "false"].includes(value)) throw new Error("Invalid model takeover value");
+    takeover = { agentId, enabled: value === "true" };
+  }
   const result = await withModelSyncLock(root, async () => {
     const running = await probeDesktopService("relay");
-    if (process.argv.includes("--withdraw")) {
-      if (running) return { ok: true, results: {} };
-      const { withdrawAgentModels } = await import("../ops/uninstall-agent.mjs");
-      return withdrawAgentModels({ root, logger });
-    }
-    if (!running) return { ok: true, results: {} };
-    return syncAllAgentConfigs({ port, token: loadOrGenerateToken(root), root, logger });
+    return syncManagedModels({ root, running, port, logger, withdraw, takeover });
   });
   const summary = buildSyncSummary(result);
   // 机器可读摘要原样落 stdout（不加日志前缀，行首就是约定的标记）：面板靠它
@@ -69,7 +70,7 @@ async function main() {
     process.exit(1);
   }
   // Endpoint diagnostics and the count of rewritten configs are emitted by
-  // syncAllAgentConfigs. The parent owns the batch failure summary.
+  // syncManagedModels. The parent owns the batch failure summary.
   process.exit(0);
 }
 

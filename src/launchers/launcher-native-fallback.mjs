@@ -1,3 +1,4 @@
+import { isModelManaged } from "../agents/model-takeover.mjs";
 import { withModelSyncLock } from "../agents/model-sync-lock.mjs";
 import { readFileSync } from "node:fs";
 import { DEFAULT_RELAY_PORT, probeRelay as probeResidentRelay } from "../relay/openai-server.mjs";
@@ -10,7 +11,7 @@ export async function connectResidentRelay({
   readToken = (path) => readFileSync(path, "utf8").trim(),
 } = {}) {
   const port = DEFAULT_RELAY_PORT;
-  if (!await probe(port)) throw new Error("Anyswitch Relay is not running. Start Relay in Anyswitch to use its channels.");
+  if (!await probe(port)) throw new Error("Anyswitch Relay is not running. Start Anyswitch Desktop to use its channels.");
   const token = readToken(getTokenPath(root));
   if (!token) throw new Error("Anyswitch Relay is unavailable.");
   return { port, token, reused: true, close: async () => {} };
@@ -43,12 +44,14 @@ export async function connectResidentRelay({
 // must launch natively.
 export async function acquireRelayOrNative({
   endpoint,
+  base = process.env,
   port,
   log,
   probeRelay = null,
   residentRelay = null,
   startRelay,
 }) {
+  if (!isModelManaged(endpoint === "zcode-cli" ? "zcode" : endpoint, base)) return null;
   if (probeRelay && residentRelay) {
     let probeHit = false;
     try {
@@ -84,9 +87,9 @@ export function buildNativeLauncherEnv({ base = {} } = {}) {
 
 // Recheck after waiting for a simultaneous stop or store sync. Never hold the
 // lock while the client itself runs.
-export function residentModelWriter(write, { probeRelay = probeResidentRelay, base = process.env } = {}) {
+export function residentModelWriter(write, { agentId, probeRelay = probeResidentRelay, base = process.env } = {}) {
   return (...args) => withModelSyncLock(relayDataRoot(base), async () => {
-    if (!await probeRelay(DEFAULT_RELAY_PORT)) return { ok: true, unchanged: true };
+    if (!isModelManaged(agentId, base) || !await probeRelay(DEFAULT_RELAY_PORT)) return { ok: true, unchanged: true };
     return write(...args);
   });
 }

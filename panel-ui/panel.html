@@ -71,7 +71,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
 <script id="panelStartupBootstrap">
 (function () {
   const root = document.documentElement;
-  // 拉起一次开屏：launcher 首开与看板重启窗口（主脚本 playStartupSplash）共用。
+  // 拉起一次开屏：launcher 首开与应用更新窗口（主脚本 playStartupSplash）共用。
   // 已在播放中则原样返回；带 deadlineMs 调用会重设兜底时限。release 只摘
   // data-startup 隐藏图层，不拆 DOM——图层常驻，复播直接重置重用。
   window.panelStartupBegin = function (deadlineMs) {
@@ -115,7 +115,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
     // 这一条与开屏出不出无关（它管的是落位，不是画面），所以关掉开屏动画照旧打点。
     window.panelStartupLaunch = true;
   } else if (startupAnimOn) {
-    // 本页来自看板「重启」后的自动刷新：开屏层从首绘起接力旧页面的定格画面，
+    // 本页来自应用更新后的自动刷新：开屏层从首绘起接力旧页面的定格画面，
     // restoreView 据此恢复上次 tab 且不静默入场动画（重启回来的那次切换播 view-enter/board-enter）。
     // 关着开屏动画时这个点一律不打：主脚本只在「开屏控制器在场」时才消费并清掉那份待播
     // 入场动画名，控制器不在场还打点，那份名字就永久悬着、这一遍入场动画也放不出来。
@@ -179,7 +179,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
   // panel.html 里的静态基准序（ZCode 打头），取数落地后再整屏跳一次。让 JS 更早跑
   // 修不掉：JS 再早也晚于首绘。所以由绘制前脚本把那一帧直接画对。
   // 存档由 reorderAgentCards 在真正重排的那一刻写入，读回来就是用户刷新前看到的
-  // 那幅画面。launcher 首开与看板「重启」回跳有开屏层挡着，那一帧本就看不见。
+  // 那幅画面。launcher 首开与应用更新回跳有开屏层挡着，那一帧本就看不见。
   // 只在存档正好是这套端点的完整排列时介入：多一项、少一项、有重复一律不画——
   // 宁可仍闪一次基准序，也不画出一个首帧与运行时两边都不认的顺序。
   // order 生效的前提是卡容器为 flex，这条由 panel.test.mjs 钉住。
@@ -344,7 +344,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
   </div>
 </div>
 <script id="panelStartupAnimation">
-// 单次开屏动画：boot 路径解析到此处立即执行一次；看板重启复播由主脚本在
+// 单次开屏动画：boot 路径解析到此处立即执行一次；应用更新时的复播由主脚本在
 // panelStartupBegin 之后再次调用。每次播放先清掉上一轮的节点连线与定格态
 // （settled 时 CSS 已切到 img），否则会叠在定格画面上放不出动画。
 // replayPulse 由调用方显式给定：要不要播脉冲是「这一次播放」的属性，不是页面
@@ -692,7 +692,7 @@ if (window.panelStartupController) panelStartupPlay();
       <!-- 左侧：服务状态控制与实时日志 (Sidebar) -->
       <aside class="sidebar-col">
         <!-- 运行概览 -->
-        <div class="panel-card">
+        <div class="panel-card" id="serviceCard" data-pending>
           <div class="card-header">
             <h2 class="card-title">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
@@ -711,17 +711,17 @@ if (window.panelStartupController) panelStartupPlay();
                 <span class="prop-name">已连续运行</span>
                 <span class="prop-val" id="sbUptime">-</span>
               </div>
-              <div class="prop-row" style="border-top:1px dashed var(--divider); padding-top:8px; margin-top:2px;">
-                <span class="prop-name">开机自启常驻</span>
-                <label class="toggle">
-                  <input type="checkbox" id="autostartToggle">
-                  <span class="slider"></span>
-                </label>
-              </div>
             </div>
-            <div class="board-service-actions">
-              <button class="btn btn-mini btn-danger" id="sbRelayToggleBtn" style="flex:1; justify-content:center;" disabled>⏹ 停止</button>
-              <button class="btn btn-mini" id="sbRelayRestartBtn" style="justify-content:center;" disabled>🔄 重启</button>
+            <div class="model-takeover">
+              <button type="button" id="takeoverDisclosure" aria-controls="takeoverBody" aria-expanded="true">
+                模型接管
+                <span id="takeoverCount"></span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div id="takeoverBody">
+                <div id="takeoverList"></div>
+                <div id="takeoverHint" role="status">正在检测 Agent…</div>
+              </div>
             </div>
           </div>
         </div>
@@ -2223,11 +2223,27 @@ if (window.panelStartupController) panelStartupPlay();
        panel-settings-open 标记：刷新时 restoreView 若见其为 "1" 会直接落回设置页
        （优先级低于 terminal-open），并非刷新必回主视图。 -->
   <section class="settings-view" id="settingsView" hidden>
-    <!-- 「通用」：按语义分五张卡。「显示」「抗截断」「Claude Code」「运行日志」带卡头（复用各
-         视图通用的 card-header/card-title 标准件），其余几项暂不归类、平卡放置；
-         控件 id、逐项独立保存/失败回滚语义不变。「开屏动画」是本机浏览器偏好，不占
-         /api/settings：开屏必须在绘制前就能被读到，等服务端存档就晚了（同主题/样式/终端字号） -->
     <div class="settings-panel" id="settingsPanelGeneral" role="tabpanel" aria-labelledby="railDirGeneral">
+      <div class="panel-card">
+        <div class="card-header">
+          <h2 class="card-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg>
+            启动
+          </h2>
+        </div>
+        <div class="card-body">
+          <div class="modal-item">
+            <div>
+              <div class="modal-item-title">开机自启</div>
+              <div class="modal-item-desc">登录 Windows 后，Anyswitch 自动启动并常驻托盘。</div>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="autostartToggle" role="switch" aria-label="开机自启">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
       <div class="panel-card">
         <div class="card-header">
           <h2 class="card-title">
@@ -2238,11 +2254,11 @@ if (window.panelStartupController) panelStartupPlay();
         <div class="card-body">
           <!-- 开屏动画：存档在 localStorage 的 panel-startup-animation（"1"/"0"，缺省视为开），
                由 head 里的 panelStartupBootstrap 在绘制前读，主脚本只在两处跟随——设置页
-               回显这颗开关、看板「重启」的复播入口问它。不 POST、不进 settingsSaving。 -->
+               回显这颗开关、应用更新时的复播问它。不 POST、不进 settingsSaving。 -->
           <div class="modal-item">
             <div>
               <div class="modal-item-title">开屏动画</div>
-              <div class="modal-item-desc">关闭时不展示开屏动画；开启时，打开面板与看板重启后展示开屏动画。</div>
+              <div class="modal-item-desc">打开面板和应用更新时展示开屏动画。</div>
             </div>
             <label class="toggle">
               <input type="checkbox" id="startupAnimationToggle">
@@ -3038,26 +3054,6 @@ if (window.panelStartupController) panelStartupPlay();
           <div class="diff-modal-col-body" id="storeDiffPrunedBody"></div>
         </div>
       </div>
-    </div>
-  </div>
-</div>
-
-<!-- Relay 生命周期二次确认模态框：停止与重启共用同一张 #stopRelayModal。
-     openLifecycleModal("stop"|"restart") 会改写标题（停止 Relay 服务 / 重启 Relay 与面板
-     服务）与确认键文案（确认停止 / 确认重启），故它不是「停止专用」弹层。 -->
-<div class="modal-overlay" id="stopRelayModal">
-  <div class="modal-card" style="max-width:440px;">
-    <div class="modal-head">
-      <h3 style="color:var(--danger);" id="relayLifecycleTitle">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-        <span id="relayLifecycleTitleText">停止 Relay 服务</span>
-      </h3>
-      <button class="modal-close-btn" id="stopRelayCloseBtn" aria-label="关闭">✕</button>
-    </div>
-    <div class="modal-body" id="stopRelayBody" style="font-size:13px; color:var(--text-2); line-height:1.6;"></div>
-    <div class="modal-foot">
-      <button class="btn" id="stopRelayCancelBtn">取消</button>
-      <button class="btn btn-danger" id="stopRelayConfirmBtn">确认停止</button>
     </div>
   </div>
 </div>

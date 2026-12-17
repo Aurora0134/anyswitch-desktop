@@ -1783,9 +1783,11 @@ export function createTerminalHost({
       resume: session.resume ?? null, label: session.label,
       agentId: session.agentId ?? null, agentName: session.agentName ?? null,
     };
+    // A complete Agent relaunch supplies a fresh environment, including {} for
+    // native clients. Keep merge semantics for incremental token-only updates.
+    const agentLaunch = update.launch && update.envDelta && (update.agentId || original.agentId);
     const target = {
-      // Null remains a deletion marker until merged with the process environment.
-      env: { ...original.env, ...update.envDelta },
+      env: agentLaunch ? update.envDelta : { ...original.env, ...update.envDelta },
       launch: update.launch ?? original.launch,
       cwd: update.cwd ?? original.cwd,
       resume: update.clearResume ? null : (update.resume ?? original.resume),

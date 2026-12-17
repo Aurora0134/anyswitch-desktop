@@ -58,7 +58,6 @@ function parseStartupArgs(argv) {
   }
   return {
     tray: argv.includes("--tray"),
-    startRelay: argv.includes("--start-relay"),
     health: file === null ? null : { file: path.normalize(file), token },
     verifyInstalled,
     devExit,
@@ -375,6 +374,7 @@ async function launchDesktop({
   function getRestartArgs(relayWasRunning) {
     const window = record?.window;
     const args = !window?.isVisible() || window.isMinimized() ? ["--tray"] : [];
+    // Older builds still use this argument after an update rollback.
     if (relayWasRunning) args.push("--start-relay");
     return args;
   }
@@ -390,7 +390,7 @@ async function launchDesktop({
     return true;
   }
 
-  async function recoverAfterFailedShutdown(relayWasRunning) {
+  async function recoverAfterFailedShutdown() {
     panel = null;
     panelUnavailable = false;
     refreshTray();
@@ -414,9 +414,7 @@ async function launchDesktop({
     if (current) current.panelLoading = null;
     await Promise.all([
       current && loadPanel(current, true).catch(error => { report(error); showSplash(current); }),
-      relayWasRunning && (async () => {
-        if (!await runtime.isRelayRunning()) await restoreRelay();
-      })().catch(report),
+      restoreRelay().catch(report),
     ]);
   }
 
@@ -424,20 +422,13 @@ async function launchDesktop({
     if (shutdownTask) return shutdownTask;
     healthInterrupted = true;
     shutdownTask = Promise.resolve().then(async () => {
-      let relayWasRunning = false;
-      if (recover && runtime) {
-        try { relayWasRunning = await runtime.isRelayRunning(); } catch (error) {
-          if (exitForInstall) throw error;
-          report(error);
-        }
-      }
-      const restartArgs = exitForInstall && getRestartArgs(relayWasRunning);
+      const restartArgs = exitForInstall && getRestartArgs(await runtime.isRelayRunning());
       try {
         await runtime?.stop();
         if (exitForInstall) await exitForInstall(restartArgs);
       } catch (error) {
         // A rejected install gate has not committed. A failed stop never reaches it.
-        if (recover) await recoverAfterFailedShutdown(relayWasRunning);
+        if (recover) await recoverAfterFailedShutdown();
         else if (await retryStopAndQuit()) return;
         throw error;
       }
@@ -567,18 +558,11 @@ async function launchDesktop({
       handlePanelLoadFailure(current, error);
       return false;
     });
-    // --start-relay is the updater's relay-resume signal; the login autostart
-    // path has no flag, so the runtime's persisted ledger ("was the relay
-    // running when the desktop last stopped?") is what makes the relay boot
-    // with the desktop. restoreRelay's failure path stays an error report +
-    // panel-visible stopped state — the user retries from the panel.
-    const restoreRelayIntent = options.startRelay
-      || runtime.shouldRestoreRelayOnBoot?.() === true;
-    if (!restoreRelayIntent) await runtime.withdrawModels?.();
-    const restored = restoreRelayIntent ? restoreRelay().then(() => true, error => {
+    // The Relay belongs to the desktop, including tray and update launches.
+    const restored = restoreRelay().then(() => true, error => {
       if (!shutdownTask) report(error);
       return false;
-    }) : true;
+    });
     const [loadResult, relayReady] = await Promise.all([loaded, restored]);
     if (options.health && loadResult === true && relayReady && !healthInterrupted) {
       publishHealth(options.health, build, panel.href);

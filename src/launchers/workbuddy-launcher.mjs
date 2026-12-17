@@ -190,6 +190,7 @@ export async function runWorkbuddyLauncher({
   const cliPath = resolveWorkbuddyExecutable(base);
 
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "workbuddy",
     port: RELAY_PORT,
     log,
@@ -275,7 +276,7 @@ export function realSpawnWorkbuddy({ env, args, onPid = () => {}, node, cli, spa
 export async function main(argv = process.argv.slice(2), deps = {}) {
   return runWorkbuddyLauncher({
     startRelay: deps.startRelay ?? connectResidentRelay,
-    writeConfig: deps.writeConfig ?? residentModelWriter(writeWorkbuddyModels),
+    writeConfig: deps.writeConfig ?? residentModelWriter(writeWorkbuddyModels, { agentId: "workbuddy" }),
     loadStore: deps.loadStore ?? loadStore,
     loadToken: deps.loadToken ?? ((root) => loadOrGenerateToken(root)),
     createTracker: deps.createTracker ?? (({ token }) => {

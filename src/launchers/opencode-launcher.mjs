@@ -183,6 +183,7 @@ export async function runOpencodeLauncher({
   // failing means relay === null and opencode launches on its own
   // configuration below instead of the launch being refused.
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "opencode",
     port: RELAY_PORT,
     log,
@@ -233,7 +234,7 @@ export async function runOpencodeLauncher({
 export async function main(argv = process.argv.slice(2)) {
   const code = await runOpencodeLauncher({
     startRelay: connectResidentRelay,
-    writeConfig: residentModelWriter(writeOpencodeConfig),
+    writeConfig: residentModelWriter(writeOpencodeConfig, { agentId: "opencode" }),
     log: (line) => process.stderr.write(`${line}\n`),
     opencodeArgs: argv,
   });

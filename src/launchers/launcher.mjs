@@ -28,6 +28,7 @@
 //     ANTHROPIC_API_KEY is stripped so a stray real key can't ride along.
 //   - The session token is never logged.
 
+import { isModelManaged } from "../agents/model-takeover.mjs";
 import { spawn } from "node:child_process";
 import { dirname, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -160,12 +161,14 @@ export async function runLauncher({
   // relay-mode discovery decision) and there is no relay handle to tear down.
   let relay;
   try {
-    relay = await startRelay();
+    if (isModelManaged("claude", base)) relay = await startRelay();
   } catch (error) {
     log(
       `Anyswitch relay could not start (${error?.message ?? error}); ` +
         `launching Claude with its native configuration — this session is not routed through Anyswitch.`,
     );
+  }
+  if (!relay) {
     return await spawnClaude({ env: buildNativeFallbackEnv({ base }), args: claudeArgs });
   }
   const tracker = relay.sessionTracker ?? null;

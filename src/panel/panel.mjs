@@ -29,7 +29,8 @@ import { loadSettings, saveSettings, defaultSettingsPath, createLogLevelGate } f
 import { logLevelAllows } from "../shared/logger.mjs";
 import { desktopBuild, desktopClientSyncAllowed, desktopMode, desktopPorts, fetchOwnedDesktopService, probeDesktopService } from "../shared/desktop-runtime.mjs";
 import { loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
-import { getRelayStatus, startRelay, stopRelay, restartRelay, RELAY_PORT } from "../relay/relay-process-manager.mjs";
+import { getRelayStatus, RELAY_PORT } from "../relay/relay-process-manager.mjs";
+import { AGENT_ENDPOINTS, readModelTakeover } from "../agents/model-takeover.mjs";
 import { spawnAgentSync } from "../agents/agent-sync-spawn.mjs";
 import { readSyncStatus, writeSyncStatus, syncStatusFromResult } from "../shared/sync-status.mjs";
 import { createSkillsService, pickFile, pickFolder } from "../agents/agent-skills.mjs";
@@ -1164,15 +1165,7 @@ export function createPanelRouter({
   desktopPid,
   appInfo = desktopMode ? { ...APP_INFO, ...desktopBuild, desktopPid } : APP_INFO,
   requestFromDesktop = null,
-  // Relay lifecycle is owned by relay-process-manager (a separate process).
-  // These default to the real supervisor but are injectable so the
-  // router is unit-testable without spawning processes or binding sockets.
-  //
-  // The agent-config sync spawner gets the same treatment: the reasoning-level
-  // setting governs what every endpoint's config is told, so saving it fires a
-  // sync. The default spawns a real child process that rewrites the user's own
-  // endpoint configs under ~/.zcode, ~/.pi, ~/.codex and friends — a unit test
-  // must never do that, so this is injectable like the relay controls.
+  // Isolate client configuration writes in a short-lived sync worker.
   spawnAgentSyncFn = spawnAgentSync,
   // 垫片对账（shim-reconcile.mjs）：手动同步完成后对齐终端命令门牌与接线状
   // 态。默认 null——只有真正的面板宿主（startPanelHost）注入真实现；路由器单
@@ -1181,9 +1174,6 @@ export function createPanelRouter({
   getRelayStatusFn = requestFromDesktop
     ? async () => (await requestFromDesktop({ method: "GET", path: "/panel/api/relay/status", query: {} })).body.relay
     : (root) => getRelayStatus(root),
-  startRelayFn = (root) => startRelay(root),
-  stopRelayFn = (root) => stopRelay(root),
-  restartRelayFn = (root) => restartRelay(root),
   // Which process owns this router copy: "panel-host" = the control plane on
   // 47920 (serves the page, owns panel lifecycle), "relay-host" = the data
   // plane (API surface only; its /panel document redirects).
@@ -2555,6 +2545,46 @@ export function createPanelRouter({
     return loaded;
   }
 
+  function modelTakeoverStatus() {
+    try {
+      return readModelTakeover(relayRoot);
+    } catch {
+      // Keep service status and terminal access usable if preferences are damaged.
+      return null;
+    }
+  }
+
+  async function handleModelTakeover(req, res) {
+    if (!desktopClientSyncAllowed(RELAY_PORT)) {
+      return sendJson(res, 403, { ok: false, error: "当前环境无法修改客户端配置" });
+    }
+    try {
+      const { agentId, enabled } = await readJsonBody(req) ?? {};
+      if (!AGENT_ENDPOINTS.includes(agentId) || typeof enabled !== "boolean") {
+        return sendJson(res, 400, { ok: false, error: "无效的 Agent 或接管状态" });
+      }
+      if (enabled && (await getRelayStatusFn(relayRoot))?.status !== "running") {
+        return sendJson(res, 503, { ok: false, error: "Relay 尚未就绪，请稍后重试" });
+      }
+      const loaded = enabled && loadStore(storePaths);
+      if (enabled && (!loaded.ok || !Object.keys(loaded.store.providers ?? {}).length)) {
+        return sendJson(res, 409, { ok: false, error: "请先在模型管理中配置可用渠道" });
+      }
+      const result = await spawnAgentSyncFn({ port: RELAY_PORT, logger, takeover: { agentId, enabled } });
+      const { parseSyncSummaryLine } = await import("../agents/agent-sync.mjs");
+      const summary = parseSyncSummaryLine(result.stdout);
+      const modelTakeover = modelTakeoverStatus();
+      if (result.ok && summary?.ok && summary.synced.includes(agentId) && modelTakeover?.[agentId] === enabled) {
+        // On first use, the store may have been created after panel startup.
+        if (enabled) refreshLauncherShims();
+        return sendJson(res, 200, { ok: true, modelTakeover });
+      }
+      return sendJson(res, 409, { ok: false, error: "未能切换模型接管，请检查客户端安装和配置文件后重试" });
+    } catch (error) {
+      return sendJson(res, error.statusCode ?? 500, { ok: false, error: "切换模型接管失败，请稍后重试" });
+    }
+  }
+
   async function handleStatus(res) {
     // Provider count from the store — metadata only, never credentials.
     let providerCount = 0;
@@ -2569,9 +2599,7 @@ export function createPanelRouter({
       // store-io is part of the same app dir; a failure here is "store unreadable",
       // surfaced as storeOk:false rather than a crash.
     }
-    // Relay lifecycle is owned by relay-process-manager (a separate process).
-    // The panel (this process, 47920) reports its own PID + the relay's
-    // live status so the UI can render running/stopped/starting + a start button.
+    // Desktop owns the Relay child and reports its observed health over IPC.
     let relay = { status: "unknown", pid: null, port: RELAY_PORT };
     try {
       relay = (await getRelayStatusFn(relayRoot)) ?? relay;
@@ -2594,6 +2622,7 @@ export function createPanelRouter({
     }
     sendJson(res, 200, {
       ...desktopBuild,
+      ...(desktopMode ? { modelTakeover: modelTakeoverStatus(), canManageModels: desktopClientSyncAllowed(RELAY_PORT) } : {}),
       running: relay.status === "running",
       panelPort: desktopPorts.panel,
       pid: process.pid,
@@ -2611,36 +2640,6 @@ export function createPanelRouter({
     try {
       const relay = await getRelayStatusFn(relayRoot);
       sendJson(res, 200, { ok: true, relay });
-    } catch (err) {
-      sendJson(res, 500, { ok: false, error: err.message });
-    }
-  }
-
-  async function handleRelayStart(res) {
-    logger?.info("Relay start requested from panel control");
-    try {
-      const result = await startRelayFn(relayRoot);
-      sendJson(res, result.ok ? 200 : 500, result);
-    } catch (err) {
-      sendJson(res, 500, { ok: false, error: err.message });
-    }
-  }
-
-  async function handleRelayStop(res) {
-    logger?.info("Relay stop requested from panel control");
-    try {
-      const result = await stopRelayFn(relayRoot);
-      sendJson(res, result.ok ? 200 : 500, result);
-    } catch (err) {
-      sendJson(res, 500, { ok: false, error: err.message });
-    }
-  }
-
-  async function handleRelayRestart(res) {
-    logger?.info("Relay restart requested from panel control");
-    try {
-      const result = await restartRelayFn(relayRoot);
-      sendJson(res, result.ok ? 200 : 500, result);
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err.message });
     }
@@ -2892,6 +2891,12 @@ export function createPanelRouter({
   // kimi, qoder, codex, opencode, grok). Runs the standalone sync runner so the
   // merge logic loads from disk — catalog-writer fixes apply here without a
   // panel/relay restart.
+  function refreshLauncherShims() {
+    if (!reconcileShimsFn) return;
+    Promise.resolve().then(() => reconcileShimsFn({ log: (level, message) => logger?.[level]?.(message) }))
+      .catch(error => logger?.warn?.("shim reconcile failed (non-fatal): " + error.message));
+  }
+
   async function handleAgentSync(res) {
     logger?.info("agent endpoint sync requested from panel");
     try {
@@ -2920,10 +2925,7 @@ export function createPanelRouter({
       // 接线状态可能刚变过（同步就是接线面的落盘动作）——垫片对账跟上，让终
       // 端命令门牌与面板所见一致。fire-and-forget：对账是外围设施，不拖慢同
       // 步按钮的响应，失败也不翻红本次同步。
-      if (reconcileShimsFn) {
-        Promise.resolve(reconcileShimsFn({ log: (level, message) => logger?.[level]?.(message) }))
-          .catch((error) => logger?.warn?.(`shim reconcile failed (non-fatal): ${error?.message ?? error}`));
-      }
+      refreshLauncherShims();
       // 同步进程在 stdout 上留了一行机器可读摘要。个别端点写不进去不再算整次
       // 失败：其余端点已经同步好，按钮只把没写进去的端点报出来。仓库数据读不
       // 出来或同步进程自己崩了，才是真的失败。
@@ -3619,6 +3621,7 @@ export function createPanelRouter({
       return res.end(method === "HEAD" ? undefined : body);
     }
 
+    if (/^\/panel\/api\/relay\/(start|stop|restart)$/.test(path)) return sendJson(res, 405, { ok: false });
     if (desktopMode && path.startsWith("/panel/api/")) {
       if (path === "/panel/api/sync-agents" && !desktopClientSyncAllowed(RELAY_PORT)) {
         return sendJson(res, 403, { ok: false, error: "unavailable" });
@@ -3630,10 +3633,11 @@ export function createPanelRouter({
           && !await probeDesktopService("relay")) {
         return sendJson(res, 503, { ok: false, error: "终端服务不在运行，请稍后重试" });
       }
+      if (method === "POST" && path === "/panel/api/model-takeover") return handleModelTakeover(req, res);
       const isDesktopRoute = path === "/panel/api/updates" || path.startsWith("/panel/api/updates/") || path === "/panel/api/self-update"
         || path.startsWith("/panel/api/self-update/") || path === "/panel/api/autostart"
         || path.startsWith("/panel/api/autostart/") || path === "/panel/api/desktop-shortcut/create"
-        || /^\/panel\/api\/relay\/(status|start|stop|restart)$/.test(path) || path === "/panel/api/panel-host/restart";
+        || path === "/panel/api/relay/status" || path === "/panel/api/panel-host/restart";
       if (isDesktopRoute) {
         if (method !== "GET" && method !== "POST") return sendJson(res, 405, { ok: false });
         if (!requestFromDesktop) return sendJson(res, 503, { ok: false });
@@ -3722,9 +3726,6 @@ export function createPanelRouter({
       return sendJson(res, 200, { ok: true, items: listBackups(relayRoot) });
     }
     if (path === "/panel/api/relay/status" && method === "GET") return handleRelayStatus(res);
-    if (path === "/panel/api/relay/start" && method === "POST") return handleRelayStart(res);
-    if (path === "/panel/api/relay/stop" && method === "POST") return handleRelayStop(res);
-    if (path === "/panel/api/relay/restart" && method === "POST") return handleRelayRestart(res);
     if (path === "/panel/api/panel-host/restart" && method === "POST") return handlePanelHostRestart(res);
     if (path === "/panel/api/sync-agents" && method === "POST") return handleAgentSync(res);
     if (path === "/panel/api/sync-status" && method === "GET") return handleSyncStatus(res);

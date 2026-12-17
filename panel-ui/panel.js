@@ -357,7 +357,7 @@ async function api(method, path, body, signal) {
   // 「开屏动画」本机偏好：与 head 里的 panelStartupBootstrap 读同一条存档、同一缺省
   // 口径（缺省按「开」处理）。绘制前的那一份判定只能同步读 localStorage——主脚本是
   // defer 外链、HTML 由后端按静态文件直出，服务端存档读回来首绘已经过去了。
-  // 这里只负责绘制之后的两处：设置页这颗开关的回显与写入、看板「重启」的复播入口。
+  // 这里只负责绘制之后的两处：设置页这颗开关的回显与写入、应用更新后的复播。
   function startupAnimationEnabled() {
     try { return localStorage.getItem("panel-startup-animation") !== "0"; } catch { return true; }
   }
@@ -378,7 +378,8 @@ async function api(method, path, body, signal) {
     if (typeof initTerminalHostControls === "function") initTerminalHostControls();
     if (typeof initRailCollapse === "function") initRailCollapse();
     if (typeof initTerminalRail === "function") initTerminalRail();
-    initRelayControls();
+    initModelTakeover();
+    initPanelRecovery();
     if (typeof window.createMcpTab === "function") {
       mcpTab = window.createMcpTab({
         api, toast, escapeHtml, showSkillsModal, popSkillsContextMenu, hideSkillsContextMenu, revealStackedDetail,
@@ -627,10 +628,7 @@ async function api(method, path, body, signal) {
   // relay 状态 → 顶栏与侧栏的呈现。抽成纯函数是为了这段判断能在测试里真跑一遍，
   // 而不是只对源码做正则断言。
   //
-  // 「服务异常」这一态是因为
-  // 2026-10-05 那次连续 70 分钟的请求全败被显示成「运行中 / 运行正常」——进程在、
-  // 端口在、探针也答得出来，但每一个真实请求都在失败。它不是「已停止」（进程还
-  // 活着，停止按钮该给的是「停止」），也不是「正常」。
+  // 进程在运行时，仍可因连续转发失败显示「服务异常」。
   function relayStatusPresentation(relay, defaultPort) {
     const port = relay.port || defaultPort;
     if (relay.status === "running" && relay.degraded === true) {
@@ -705,7 +703,7 @@ async function api(method, path, body, signal) {
       : { status: "unknown" });
     const now = Date.now();
     const confirmed = ["running", "starting", "stopped"].includes(relay.status);
-    updateRelayControls(relay);
+    updateModelTakeover(res, requestId);
     if (confirmed) lastConfirmedRelayAt = now;
     else if (lastConfirmedRelayAt !== null && now - lastConfirmedRelayAt < RELAY_STATUS_GRACE_MS) return;
 
@@ -716,11 +714,10 @@ async function api(method, path, body, signal) {
     $("sbStateBadge").className = presentation.badgeClass;
     $("sbStateBadge").textContent = presentation.badgeText;
     if (res) $("sbHost").textContent = `127.0.0.1:${relay.port || activeRelayPort}`;
-    if (relay.status === "running") {
-      if (res?.startTime) {
-        $("sbUptime").textContent = formatDurationSeconds(now - res.startTime);
-      }
-    }
+    $("serviceCard").removeAttribute("data-pending");
+    const startedAt = relay.startTime ?? res?.startTime;
+    $("sbUptime").textContent = relay.status === "running" && startedAt
+      ? formatDurationSeconds(now - startedAt) : "-";
   }
 
   // 端点卡排序语义：三段分层——「生成中」的卡在顶层；待命超过 STANDBY_SINK_MS
@@ -1016,11 +1013,13 @@ async function api(method, path, body, signal) {
     installedAgentIds = ids;
     installedAgentIdsAt = Date.now();
     if (ids === null) {
+      renderModelTakeover();
       renderSessErrBanner(); // 检测未知＝按「全部可见」重画（fail-open）
       return;
     }
     const same = prev instanceof Set && ids.size === prev.size && [...ids].every((id) => prev.has(id));
     if (same) return;
+    renderModelTakeover();
     writeInstalledAgentsSnapshot(ids);
     applyAgentCardVisibility(ids);
     if (rebuildKeepAliveButtons) rebuildKeepAliveButtons(); // 设置-抗截断端点钮（幂等重建）
@@ -6150,7 +6149,7 @@ async function api(method, path, body, signal) {
       // 本机浏览器偏好，逐控件即时写存档、不 POST：开屏在绘制前就要决定出不出，
       // 走 /api/settings 就赶不上那一帧（同主题、面板样式、终端字号）。
       // 写下去的值对当前这一页不再有影响——开屏只在页面起点出现一次，
-      // 下一次打开面板、或下一次看板重启回跳的那个新页面按新值走。
+      // 下一次打开面板、或下一次应用更新后的复播的那个新页面按新值走。
       startupAnimationToggle.checked = startupAnimationEnabled();
       startupAnimationToggle.onchange = () => {
         try {
@@ -11372,9 +11371,9 @@ async function api(method, path, body, signal) {
       const state = normalizeTerminalHostState(d && typeof d.state === "string" ? d.state : "");
       if (state === "running") connectTerminalBackend();
       else if (state === "stopped" || state === "exited") startTerminalHost();
-      else toast("Relay 未在运行，请先在左侧栏点「▶ 启动」", true);
+      else toast("Relay 尚未就绪，请稍后重试", true);
     }).catch(() => {
-      toast("Relay 未在运行，请先在左侧栏点「▶ 启动」", true);
+      toast("Relay 尚未就绪，请稍后重试", true);
     });
   }
 
@@ -12651,9 +12650,129 @@ async function api(method, path, body, signal) {
     });
   }
 
-  // 服务控制（启动 / 停止 / 重启）—— 按钮随 relay 状态动态切换
-  // 运行中 → ⏹ 停止（红 btn-danger），停止 → ▶ 启动（蓝 btn-primary）。
-  let currentRelayState = { status: "unknown" };
+  // 服务状态只管接管选择。行序固定，不跟随右侧卡片的活跃度、折叠或显隐。
+  let takeoverLoaded = false;
+  let takeoverChoices = null;
+  let takeoverAvailable = false;
+  let takeoverRunning = false;
+  let takeoverAfterRequest = 0;
+  const takeoverPending = new Map();
+
+  function initModelTakeover() {
+    const disclosure = $("takeoverDisclosure");
+    const body = $("takeoverBody");
+    const key = "panel-model-takeover-collapsed";
+    function collapse(value) {
+      body.hidden = value;
+      disclosure.setAttribute("aria-expanded", String(!value));
+    }
+    try { collapse(localStorage.getItem(key) === "1"); } catch {}
+    disclosure.onclick = () => {
+      collapse(!body.hidden);
+      try { localStorage.setItem(key, body.hidden ? "1" : "0"); } catch {}
+    };
+    renderModelTakeover();
+  }
+
+  function updateModelTakeover(res, requestId) {
+    if (!res || requestId <= takeoverAfterRequest) return;
+    const next = res.modelTakeover ?? null;
+    const running = res.relay?.status === "running";
+    const available = res.canManageModels === true;
+    if (takeoverLoaded && takeoverAvailable === available && takeoverRunning === running
+        && AGENT_CARD_ORDER.every(id => next?.[id] === takeoverChoices?.[id])) return;
+    takeoverLoaded = true;
+    takeoverAvailable = available;
+    takeoverRunning = running;
+    takeoverChoices = next;
+    renderModelTakeover();
+  }
+
+  async function switchModelTakeover(agentId, enabled, name) {
+    if (takeoverPending.has(agentId)) return;
+    takeoverPending.set(agentId, enabled);
+    renderModelTakeover();
+    try {
+      const data = await api("POST", "/api/model-takeover", { agentId, enabled });
+      if (data.modelTakeover?.[agentId] !== enabled) throw new Error();
+      // Concurrent switches may finish in a different order. Only commit this row.
+      takeoverChoices = { ...takeoverChoices, [agentId]: enabled };
+      const reload = boardLiveAgentIds?.has(agentId) ? "，请重启该客户端使配置生效" : "";
+      toast(name + (enabled ? " 已接管" : " 已切换为直连") + reload);
+    } catch (error) {
+      toast(panelError(error, name + " 切换失败，请重试"), true);
+    } finally {
+      takeoverAfterRequest = statusRequestId;
+      takeoverPending.delete(agentId);
+      renderModelTakeover();
+      void refreshStatus();
+    }
+  }
+
+  function renderModelTakeover() {
+    const list = $("takeoverList");
+    const ids = AGENT_CARD_ORDER.filter(id => installedAgentIds?.has(id));
+    const count = ids.filter(id => takeoverChoices?.[id]).length;
+    $("takeoverCount").textContent = installedAgentIds && takeoverChoices ? count + " / " + ids.length + " 个 Agent" : "";
+    const hint = $("takeoverHint");
+    hint.textContent = !installedAgentIds ? "正在检测 Agent…"
+      : !ids.length ? "未检测到已安装的 Agent。"
+      : !takeoverLoaded ? "正在读取接管设置…"
+      : !takeoverChoices ? "暂时无法读取接管设置。"
+      : !takeoverAvailable ? "当前环境无法修改客户端配置。"
+      : !takeoverRunning ? "Relay 尚未就绪，暂时无法开启接管。"
+      : !count && !takeoverPending.size ? "全部 Agent 直连，Relay 仍在运行。" : "";
+    hint.hidden = !hint.textContent;
+
+    // Preserve keyboard focus while status polls or a switch is in flight.
+    for (const row of [...list.children]) {
+      if (!ids.includes(row.dataset.endpoint) || !takeoverChoices) row.remove();
+    }
+    for (const id of AGENT_CARD_ORDER) {
+      const card = document.querySelector('.agent-cards-container .panel-card[data-agent-id="' + id + '"]');
+      const heading = card?.querySelector(".agent-headings h3");
+      if (!heading) continue;
+      let badge = heading.parentElement.querySelector(".takeover-direct");
+      const direct = takeoverChoices?.[id] === false;
+      if (direct && !badge) {
+        badge = document.createElement("span");
+        badge.className = "badge badge-neutral takeover-direct";
+        badge.textContent = "直连";
+        heading.after(badge);
+        const note = document.createElement("div");
+        note.className = "takeover-direct-note";
+        note.textContent = "使用客户端原生配置，直连请求不计入统计。下方数据仅反映接管期间的请求。";
+        card.querySelector(".agent-top-bar").after(note);
+      } else if (!direct && badge) {
+        badge.remove();
+        card.querySelector(".takeover-direct-note")?.remove();
+      }
+      if (!ids.includes(id) || !takeoverChoices) continue;
+      let row = list.querySelector('[data-endpoint="' + id + '"]');
+      if (!row) {
+        row = document.createElement("label");
+        row.className = "takeover-row";
+        row.dataset.endpoint = id;
+        row.innerHTML = '<span class="takeover-icon" aria-hidden="true"></span><span class="takeover-name"></span>'
+          + '<span class="takeover-state"></span><span class="toggle"><input type="checkbox" role="switch"><span class="slider"></span></span>';
+        const avatar = card.querySelector(".agent-avatar");
+        if (avatar) row.firstElementChild.append(avatar.cloneNode(true));
+        const name = heading.textContent.trim();
+        row.querySelector(".takeover-name").textContent = name;
+        const input = row.querySelector("input");
+        input.setAttribute("aria-label", "接管 " + name + " 的模型配置");
+        input.onchange = () => switchModelTakeover(id, input.checked, name);
+        list.insertBefore(row, list.children[ids.indexOf(id)] ?? null);
+      }
+      const pending = takeoverPending.has(id);
+      const input = row.querySelector("input");
+      input.checked = takeoverPending.get(id) ?? takeoverChoices[id];
+      input.disabled = pending || !takeoverAvailable || (!takeoverRunning && !input.checked);
+      row.dataset.managed = String(input.checked);
+      row.querySelector(".takeover-state").textContent = pending ? "切换中…" : input.checked ? "接管" : "直连";
+      row.title = input.checked ? "关闭后使用客户端原生配置" : "开启后使用 Anyswitch 的模型配置";
+    }
+  }
 
   // 面板服务（panel-host, 47920）自身的重启窗口：true = 已请求它退出、正在等新
   // 进程接管 47920。这个窗口里页面的服务端整个没了，徽标和按钮的每秒重算全部
@@ -12715,187 +12834,13 @@ async function api(method, path, body, signal) {
     isStartupRestartPage: () => window.panelStartupRestart === true,
   });
 
-  function updateRelayControls(relay) {
-    currentRelayState = relay || { status: "unknown" };
-    const toggleBtn = $("sbRelayToggleBtn");
-    const restartBtn = $("sbRelayRestartBtn");
-    if (!toggleBtn) return;
-
-    // 重启窗口内两个按钮一律按住：relay 一回来本函数就会被 1s 轮询再次调用，
-    // 不在这里拦住，恢复期间重启键会重新可点，能再触发一次重启。
-    if (panelRestarting || !["running", "starting", "stopped"].includes(currentRelayState.status)) {
-      toggleBtn.disabled = true;
-      if (restartBtn) restartBtn.disabled = true;
-      return;
-    }
-
-    if (currentRelayState.status === "running") {
-      toggleBtn.className = "btn btn-mini btn-danger";
-      toggleBtn.textContent = "⏹ 停止";
-      toggleBtn.disabled = false;
-      if (restartBtn) restartBtn.disabled = false;
-    } else if (currentRelayState.status === "starting") {
-      toggleBtn.className = "btn btn-mini";
-      toggleBtn.textContent = "启动中…";
-      toggleBtn.disabled = true;
-      if (restartBtn) restartBtn.disabled = true;
-    } else {
-      toggleBtn.className = "btn btn-mini btn-primary";
-      toggleBtn.textContent = "▶ 启动";
-      toggleBtn.disabled = false;
-      if (restartBtn) restartBtn.disabled = true;
-    }
-  }
-
-  function initRelayControls() {
-    const toggleBtn = $("sbRelayToggleBtn");
-    const restartBtn = $("sbRelayRestartBtn");
-    const stopModal = $("stopRelayModal");
-    const stopCloseBtn = $("stopRelayCloseBtn");
-    const stopCancelBtn = $("stopRelayCancelBtn");
-    const stopConfirmBtn = $("stopRelayConfirmBtn");
-    const stopBody = $("stopRelayBody");
-    const titleText = $("relayLifecycleTitleText");
-    let pendingLifecycleAction = "stop";
-
-    function closeStopModal() {
-      stopModal.classList.remove("show");
-    }
-
-    if (stopCloseBtn) stopCloseBtn.onclick = closeStopModal;
-    if (stopCancelBtn) stopCancelBtn.onclick = closeStopModal;
-    stopModal.onclick = (e) => {
-      if (e.target === stopModal) closeStopModal();
-    };
-
-    if (toggleBtn) {
-      toggleBtn.onclick = () => {
-        if (currentRelayState.status === "running") {
-          openLifecycleModal("stop");
-        } else if (currentRelayState.status === "stopped") {
-          executeStartRelay();
-        }
-      };
-    }
-
-    async function openLifecycleModal(action) {
-      pendingLifecycleAction = action;
-      const isRestart = action === "restart";
-      if (titleText) titleText.textContent = isRestart ? "重启 Relay 与面板服务" : "停止 Relay 服务";
-      if (stopConfirmBtn) stopConfirmBtn.textContent = isRestart ? "确认重启" : "确认停止";
-      let summary = isRestart
-        ? `<p style="margin:0 0 8px;">确定要重启 Relay 代理服务与面板服务吗？重启期间所有指向 <code>127.0.0.1:${activeRelayPort}</code> 的本地 Agent 请求将中断。</p>`
-        : `<p style="margin:0 0 8px;">确定要停止 Relay 代理服务吗？停止后所有指向 <code>127.0.0.1:${activeRelayPort}</code> 的本地 Agent 请求将中断。</p>`;
-      try {
-        const data = await api("GET", "/api/agents");
-        const agents = (data && data.agents) || [];
-        const labels = { zcode: "ZCode", claude: "Claude Code", dsh: "DeepSeek Harness", opencode: "OpenCode", pi: "Pi", kimi: "Kimi Code", qoder: "Qoder", codex: "Codex", grok: "Grok Build", workbuddy: "WorkBuddy", mcode: "MiniMax Code" };
-        const busy = agents.filter((a) => {
-          const generating = (a.metrics && a.metrics.activeRequests > 0) || a.activeRequests > 0;
-          return generating || a.status === "running";
-        });
-        if (busy.length) {
-          const names = busy.map((a) => labels[a.id] || a.name || a.id).join("、");
-          summary += `<p style="margin:0 0 8px;">将会打断：${names}</p>`;
-        } else {
-          summary += `<p style="margin:0 0 8px;">当前没有进行中的请求，但仍会断开中继连接。</p>`;
-        }
-      } catch {
-        summary += `<p style="margin:0 0 8px;">无法读取当前会话，仍可能打断正在进行的请求。</p>`;
-      }
-      // 停止 = 只动数据面、控制台保活（拆分架构的承诺）；重启 = 两个都换，页面
-      // 会短暂断开并由本页自动刷新恢复。
-      summary += isRestart
-        ? `<p style="margin:0; font-size:11.5px; color:var(--text-3);">注：控制面板服务一并重启，本页面会短暂断开、几秒后自动刷新；运行日志的历史会随之清空。</p>`
-        : `<p style="margin:0; font-size:11.5px; color:var(--text-3);">注：仅影响中继转发，当前控制面板保持在线。</p>`;
-      if (stopBody) stopBody.innerHTML = summary;
-      stopModal.classList.add("show");
-    }
-
-    async function executeStartRelay() {
-      toggleBtn.disabled = true;
-      try {
-        const res = await api("POST", "/api/relay/start");
-        if (res.ok) {
-          toast("Relay 启动成功");
-        } else {
-          toast("启动失败: " + (res.error || "未知错误"), true);
-        }
-      } catch (e) {
-        toast(panelError(e, "请求失败"), true);
-      } finally {
-        updateRelayControls(currentRelayState);
-      }
-    }
-
-    async function executeStopRelay() {
-      toggleBtn.disabled = true;
-      try {
-        const res = await api("POST", "/api/relay/stop");
-        if (res.ok) {
-          toast("Relay 已安全停止");
-        } else {
-          toast("停止失败: " + (res.error || "未知错误"), true);
-        }
-      } catch (e) {
-        toast(panelError(e, "请求失败"), true);
-      } finally {
-        updateRelayControls(currentRelayState);
-      }
-    }
-
-    // 重启窗口复播开屏：确认重启即整屏盖住，动画停在定格画面直到换新进程接管
-    // 触发 location.reload() 收尾；relay 换新失败、面板换新被拒、恢复超时三类
-    // 失败路径显式收回，把页面还给用户。兜底时限取恢复超时外加余量。
-    // 显式传 true：这是用户主动点重启触发的播放，无论本页是不是上次重启恢复来的，
-    // 都该完整播一遍脉冲。不传的话，停在上次恢复页上再点重启会被静默吞成定格。
-    // 现读存档而不是沿用本页加载时那份判定：用户刚在这页上关掉开屏动画就点重启，
-    // 不该看到开屏——三条失败收回路径都用可选链，图层不在场时 dropStartupSplash 自然空转。
+  function initPanelRecovery() {
     const playStartupSplash = () => {
       if (!startupAnimationEnabled()) return;
       window.panelStartupBegin?.(PANEL_RESTART_RECOVERY_TIMEOUT_MS + 5_000);
       window.panelStartupPlay?.(true);
     };
     const dropStartupSplash = () => window.panelStartupController?.release?.();
-
-    async function executeRestartRelay() {
-      restartBtn.disabled = true;
-      playStartupSplash();
-      // ① relay 先换：这一步由面板进程转手执行，页面不断线。失败到此为止，
-      //    绝不在 relay 没起来的情况下去动面板自己。
-      try {
-        await api("POST", "/api/relay/restart");
-      } catch (e) {
-        toast(panelError(e, "重启失败"), true);
-        updateRelayControls(currentRelayState);
-        dropStartupSplash();
-        return;
-      }
-      // ② 面板服务再换自己。这个请求的「失败」有两种完全不同的含义：连接被退出
-      //    掐断（预期内，重启确实开始了）vs 服务端明确拒绝（403/409/500，面板还
-      //    活着且没动）。api() 把两者都抛成 Error，所以这里用裸 fetch 分清。
-      let restartStarted;
-      let refusal = "";
-      try {
-        const r = await fetch(API_BASE + "/api/panel-host/restart", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-AnySwitch-Panel": "1" },
-        });
-        restartStarted = r.ok;
-        if (!r.ok) {
-          try { refusal = ((await r.json()).error) || `HTTP ${r.status}`; } catch { refusal = `HTTP ${r.status}`; }
-        }
-      } catch {
-        restartStarted = true; // 连接中断：多半是进程已经退出，交给恢复轮询验证
-      }
-      if (!restartStarted) {
-        toast(`Relay 已重启；面板服务未重启（${refusal}）`, true);
-        updateRelayControls(currentRelayState);
-        dropStartupSplash();
-        return;
-      }
-      watchPanelHostComeBack();
-    }
 
     // 等 panel-host 换新进程。刻意不复用 1s 状态轮询：那条链带 document.hidden
     // 门控，用户点完重启切去别的标签页就再也检测不到换新，页面会一直停在已死的
@@ -12910,8 +12855,6 @@ async function api(method, path, body, signal) {
       if (dot) dot.className = "pulse-dot starting";
       if (statusText) statusText.textContent = "面板服务重启中…";
       if (sbState) { sbState.className = "badge badge-warn"; sbState.textContent = "重启中"; }
-      if (toggleBtn) toggleBtn.disabled = true;
-      if (restartBtn) restartBtn.disabled = true;
 
       const deadline = Date.now() + PANEL_RESTART_RECOVERY_TIMEOUT_MS;
       let aliveIdentity = null; // 窗口内最后一次「仍在应答」的身份，用于超时时说清是哪种失败
@@ -12954,7 +12897,7 @@ async function api(method, path, body, signal) {
     }
 
     // 关于页一键自更新进入换装阶段（worker 就绪、panel-host 即将自杀换新）：
-    // 由这里接管页面恢复监视，与手动「重启」走同一套 watchPanelHostComeBack 编排水。
+    // 由这里接管页面恢复监视。
     // 同时拉起开屏层：脉冲播完定格盖住换装窗口，新页面（startup=restart）的定格
     // 才有「旧页面刚播过」的接力语义——旧页面不播，新页面就只剩一张无动画的闪屏。
     document.addEventListener("anyswitch:self-update-swap", () => {
@@ -12963,19 +12906,6 @@ async function api(method, path, body, signal) {
         watchPanelHostComeBack();
       }
     });
-
-    if (stopConfirmBtn) {
-      stopConfirmBtn.onclick = async () => {
-        closeStopModal();
-        if (panelRestarting || currentRelayState.status !== "running") return;
-        if (pendingLifecycleAction === "restart") await executeRestartRelay();
-        else await executeStopRelay();
-      };
-    }
-
-    if (restartBtn) {
-      restartBtn.onclick = () => openLifecycleModal("restart");
-    }
   }
 
   // ═══════════════════════════════════════════════
@@ -17550,7 +17480,7 @@ async function api(method, path, body, signal) {
     return p;
   }
 
-  // 手动刷新的视觉反馈：按钮走 .btn:disabled 的 45% 变暗（与看板「重启」键同源，
+  // 手动刷新的视觉反馈：按钮走 .btn:disabled 的 45% 变暗（与其他操作按钮同源，
   // 暗着即「还没好」），持续到整列 cascade 播完才亮起。等待串在刷新之后而不是与请求
   // 并行取最大值：cascade 只能在数据落地那次渲染起跑，从点击起算会让亮起早于动画收尾
   // 一个请求耗时。请求慢于 320ms 时总暗时长就是「请求 + cascade」，语义仍然对。
@@ -23600,7 +23530,7 @@ async function api(method, path, body, signal) {
     }
   }
 
-  // 手动刷新的视觉反馈：按钮走 .btn:disabled 的 45% 变暗（与看板「重启」键、
+  // 手动刷新的视觉反馈：按钮走 .btn:disabled 的 45% 变暗（与其他操作按钮、
   // skills 刷新键同源，暗着即「还没好」），持续到数据落地后各栏目生长动画
   // 播完才亮起。重播=进 tab 首渲同款：趋势图清屏 reveal 左至右生长（重置
   // statsTrendPrev）+ 用量环/柱状图一笔画生长（重置 statsUsageRevealed）；

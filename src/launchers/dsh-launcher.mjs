@@ -121,6 +121,7 @@ export async function runDshLauncher({
   // native fallback: when both levels fail, relay is null and dsh launches on
   // its own configuration below instead of the launch being refused.
   const relay = await acquireRelayOrNative({
+    base,
     endpoint: "dsh",
     port: RELAY_PORT,
     log,
@@ -198,7 +199,7 @@ export async function main(argv = process.argv.slice(2)) {
     // 面板 ingest（47920），重试/故障才进得了面板「运行日志」（Claude 启动器
     // 同款转发，见 shared/logger.mjs 的 createPanelForwardingLogger）。
     startRelay: connectResidentRelay,
-    writeConfig: residentModelWriter(writeDshConfig),
+    writeConfig: residentModelWriter(writeDshConfig, { agentId: "dsh" }),
     spawnDsh: realSpawnDsh,
     log: (line) => process.stderr.write(`${line}\n`),
     dshArgs: argv,
