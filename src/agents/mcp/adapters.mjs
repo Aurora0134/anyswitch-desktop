@@ -130,9 +130,11 @@ export function summary(s) {
       s.overrides || (s.url && (new URL(s.url).search || new URL(s.url).username))) };
 }
 
+export const isClientManaged = (id, raw) => id === "workbuddy" && raw?.managedBy === "connector";
+
 export function nativeSpec(id, raw) {
   check(object(raw));
-  check(id !== "workbuddy" || raw.managedBy !== "connector", "WorkBuddy 连接器管理的条目不可接管");
+  check(!isClientManaged(id, raw), "WorkBuddy 连接器管理的条目不可接管");
   return normalize(id === "dsh" ? raw.config : raw, { native: true });
 }
 export const isActive = raw => raw.enabled !== false && raw.disabled !== true;

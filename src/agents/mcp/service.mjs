@@ -1,6 +1,6 @@
 import { relayDataRoot } from "../../relay/relay-settings.mjs";
 import { parseConfig, check, object, safeKey } from "./formats.mjs";
-import { endpoints, nativeSpec, isActive, project, normalize, summary, validateName } from "./adapters.mjs";
+import { endpoints, nativeSpec, isActive, isClientManaged, project, normalize, summary, validateName } from "./adapters.mjs";
 import { loadLibrary, fingerprint, readText, open, seal, systemCodec, saveDefinition, commit } from "./library.mjs";
 import { probe } from "./probe.mjs";
 
@@ -68,9 +68,15 @@ function state(source, agents) {
     return { id: s.id, name: s.name, description: s.description, tags: s.tags, enabled: s.enabled, info: s.info, links };
   });
   for (const ep of agents.values()) {
+    if (!ep.ready) continue;
     if (ep.error) { failures.push({ agent: ep.id, error: ep.error }); continue; }
     const names = new Set(ep.docs.flatMap(f => Object.keys(f.doc.entries)));
+    ep.clientManaged = [];
     for (const name of names) {
+      if (ep.docs.some(f => isClientManaged(ep.id, own(f.doc.entries, name)))) {
+        ep.clientManaged.push(name);
+        continue;
+      }
       if (owned.has(signature(ep.id, name))) continue;
       const cur = entry(ep, name);
       if (cur.error) { failures.push({ agent: ep.id, name, error: cur.error }); continue; }
@@ -81,7 +87,8 @@ function state(source, agents) {
   }
   return {
     servers, local, failures, revision: source.revision,
-    endpoints: [...agents.values()].map(({ id, label, path, error }) => ({ id, label, path, error })),
+    endpoints: [...agents.values()].map(({ id, label, path, ready, error, clientManaged }) =>
+      ({ id, label, path, ready, error, clientManaged })),
   };
 }
 
@@ -89,7 +96,7 @@ function state(source, agents) {
 // their redacted summaries are identical.
 function difference(previous, live, link, enabled) {
   if (!live) return ["本机条目已移除"];
-  if (link.hash === null) return ["本机新增同名条目"];
+  if (link?.hash === null) return ["本机新增同名条目"];
   const names = {
     type: "传输方式", url: "服务地址", command: "启动命令", args: "参数", cwd: "工作目录",
     headers: "请求头", env: "环境变量", env_vars: "环境变量引用", env_http_headers: "请求头引用",
@@ -97,7 +104,8 @@ function difference(previous, live, link, enabled) {
   };
   const changed = Object.entries(names).filter(([key]) =>
     fingerprint(previous[key] ?? null) !== fingerprint(live.spec[key] ?? null)).map(([, label]) => label);
-  if (live.active !== (enabled && link.enabled)) changed.push("启停状态");
+  if (link && live.active !== (enabled && link.enabled)) changed.push("启停状态");
+  if (!link && fingerprint(previous.overrides ?? {}) !== fingerprint(live.spec.overrides ?? {})) changed.push("客户端扩展项");
   return changed.length ? changed : ["客户端扩展项或配置位置"];
 }
 
@@ -203,12 +211,15 @@ export function createMcpService({ base = process.env, root = relayDataRoot(base
     }
     const agents = inspect();
     let focus;
-    if (action === "diff") {
+    if (action === "diff" || action === "localDiff") {
       const server = lookup(db, body.id);
       const ep = target(agents, body.agent);
-      const link = own(server.links, ep.id);
-      check(link);
-      const live = entry(ep, link.key);
+      const local = action === "localDiff";
+      const link = local ? null : own(server.links, ep.id);
+      if (!local) check(link);
+      const key = local ? server.name : link.key;
+      const live = entry(ep, key);
+      if (local) check(live && !db.servers.some(s => s.links[ep.id]?.key === key), "本机条目已变化，请刷新");
       check(!live?.error && (live?.hash ?? null) === body.hash, "本机配置已变化，请刷新");
       const spec = await open(server.sealed, server.id, codec);
       return { changed: difference(spec, live, link, server.enabled) };

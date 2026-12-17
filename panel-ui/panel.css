@@ -2937,8 +2937,15 @@
   .mcp-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(200px,100%),1fr)); gap: 12px; }
   .mcp-pick { padding: 8px; background: var(--surface-sunken); border-radius: 8px; display: grid; gap: 6px; }
   .mcp-pick .skills-detail-relpath { color: var(--text-3); }
-  #mcpIssues.folded .card-header { border-bottom: 0; }
-  #mcpDetailBody .skills-skill-row > div, #mcpIssueBody .skills-skill-row > span { min-width: 0; overflow-wrap: anywhere; }
+  #mcpDetailBody .skills-skill-row > div { min-width: 0; overflow-wrap: anywhere; }
+  #mcpIssueBody > .skills-group-title:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+  #mcpIssueBody :is(.skills-anomaly-row, .skills-anomaly-fold, .skills-anomaly-fold-side) { flex-wrap: wrap; }
+  #mcpIssueBody :is(.skills-anomaly-fold-side, .skills-anomaly-actions) { margin-left: auto; max-width: 100%; }
+  #mcpIssueBody .skills-anomaly-label { flex: 1 1 150px; }
+  #mcpIssueBody button:is(.skills-anomaly-label, .mcp-fold-title) {
+    font: inherit; letter-spacing: inherit; color: inherit; text-align: left;
+    background: none; border: none; padding: 0; cursor: pointer;
+  }
   .skills-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
   /* Skills 视图：主仓库卡片 */
   .skills-repo-path {
@@ -3341,7 +3348,7 @@
   .skills-anomaly-head-tools { display: inline-flex; align-items: center; gap: 8px; }
   /* 折叠全靠 [hidden]，而 .card-body 一旦在哪条规则里被重设 display 就会把它打回
      展开（设置页那两张卡正写着 display:flex）。这里给本卡补一条同特异性兜底。 */
-  #skillsAnomalyBody[hidden] { display: none; }
+  #mcpIssueBody[hidden], #skillsAnomalyBody[hidden] { display: none; }
 
   /* ── 「查看差异」两栏逐行对照弹窗 ──────────────────────────
      左＝主仓库、右＝该端点，四列网格（左行号 左正文 | 右行号 右正文），

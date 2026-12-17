@@ -1731,9 +1731,14 @@ if (window.panelStartupController) panelStartupPlay();
         </div>
         <div class="panel-card folded" id="mcpIssues">
           <div class="card-header">
-            <h2 class="card-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 2 21h20zM12 9v6m0 2v2"/></svg>待处理</h2>
-            <span class="skills-anomaly-head-tools"><span class="badge badge-warn" id="mcpIssueCount" hidden></span>
-            <button type="button" class="agent-detail-fold" id="mcpFold" aria-expanded="false">展开 ▾</button></span>
+            <h2 class="card-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg>
+              Agent 条目与异常
+            </h2>
+            <span class="skills-anomaly-head-tools">
+              <span class="badge badge-neutral" id="mcpIssueCount" hidden></span>
+              <button type="button" class="agent-detail-fold" id="mcpFold" aria-expanded="false" aria-controls="mcpIssueBody">展开 ▾</button>
+            </span>
           </div>
           <div class="card-body" id="mcpIssueBody" hidden></div>
         </div>

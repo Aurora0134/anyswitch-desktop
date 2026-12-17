@@ -23,7 +23,16 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
   const relevant = id => !agentMode || agent === id;
   const label = id => endpoint(id)?.label || id;
   const owned = s => Object.entries(s.links).filter(([id]) => relevant(id));
-  const issues = link => link.conflict || link.error;
+  const clientManaged = (ep, name) => ep?.clientManaged?.includes(name);
+  const linkError = (id, link) => link.error && endpoint(id)?.ready !== false && !clientManaged(endpoint(id), link.key);
+  const localGroups = {
+    same: { title: "与服务器库一致", action: "转为托管", batch: "批量转托管" },
+    different: { title: "同名不同配置", action: "另名导入", batch: "批量另名导入" },
+    new: { title: "本地独有", action: "导入服务器库", batch: "批量导入" },
+  };
+  // Keep the local selection independent of the server list. A changed item needs a fresh selection.
+  const openGroups = new Set(), picked = new Set();
+  const rowKey = r => JSON.stringify([r.agent, r.name, r.hash, r.match]);
   const localRows = () => data.local.filter(item => relevant(item.agent));
   function visible() {
     const filter = ui("Filter").value.toLowerCase().trim();
@@ -61,13 +70,15 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     ui("List").innerHTML = rows.map(s => {
       const links = owned(s);
       const count = links.filter(([, l]) => l.enabled).length;
+      const problem = links.some(([id, l]) => linkError(id, l)) ? "配置异常"
+        : links.some(([, l]) => l.conflict) ? "配置有差异" : "";
       const info = !s.enabled ? badge("已停用") : agentMode
         ? badge(s.links[agent].active ? "已配置" : "未启用", s.links[agent].active ? "ok" : "neutral")
         : badge(count ? count + " 个 Agent" : "未分配", count ? "ok" : "neutral");
       return `<button type="button" class="skills-list-row${selected.has(s.id) ? " selected" : ""}" data-id="${esc(s.id)}"
         draggable="${!agentMode && !ui("Filter").value && !mult}" aria-pressed="${selected.has(s.id)}">
         <span class="skills-list-line1"><span class="skills-list-name">${esc(s.name)}</span>
-          <span class="skills-ep-dots">${links.some(([, l]) => issues(l)) ? badge("待处理", "warn") : ""}${info}</span></span>
+          <span class="skills-ep-dots">${problem ? badge(problem, "warn") : ""}${info}</span></span>
         <span class="skills-list-desc">${esc([s.info.type, s.tags, s.description || s.info.address].filter(Boolean).join(" · "))}</span>
       </button>`;
     }).join("") || hint(ui("Filter").value ? "没有符合条件的服务器" : agentMode ? "可从服务器库添加已有配置" : "新增服务器或从本机导入已有配置");
@@ -87,13 +98,17 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     const buttons = agentMode ? "" : btn("edit", "编辑") + btn("pause", s.enabled ? "停用" : "恢复") + btn("remove", "删除", "btn-danger");
     const controls = data.endpoints.filter(ep => relevant(ep.id)).map(ep => {
       const link = s.links[ep.id], error = link?.error || ep.error;
-      const native = !link && data.local.some(r => r.name === s.name && r.agent === ep.id);
-      const warning = error || (link?.conflict ? "本机已修改" : native ? "本机已有" : "");
-      const tag = warning ? badge(error ? "无法同步" : warning, "warn") :
-        badge(link?.active ? "已配置" : !s.enabled && link?.enabled ? "已暂停" : "未配置", link?.active ? "ok" : "neutral");
+      const native = !link && data.local.find(r => r.name === s.name && r.agent === ep.id);
+      const protectedEntry = clientManaged(ep, link?.key ?? s.name);
+      const tag = protectedEntry ? badge("客户端管理") : ep.ready === false ? badge("未初始化")
+        : error ? badge("配置异常", "warn") : link?.conflict ? badge("配置有差异", "warn")
+        : native ? badge("本机已有")
+        : badge(link?.active ? "已配置" : !s.enabled && link?.enabled ? "已暂停" : "未配置", link?.active ? "ok" : "neutral");
       const key = link?.key && link.key !== s.name ? " · " + link.key : "";
-      const ctl = link?.conflict || (error && link) ? btn("diff", "处理", "btn-mini", `data-ep="${ep.id}"`)
-        : native ? btn("import", "导入", "btn-mini")
+      const attr = `data-ep="${ep.id}"`;
+      const ctl = link?.conflict || (error && link) ? btn("diff", error ? "查看详情" : "查看差异", "btn-mini", attr)
+        : protectedEntry ? ""
+        : native ? btn("import", localGroups[native.match].action, "btn-mini", attr)
         : `<label class="toggle"><input type="checkbox" aria-label="${esc(ep.label)}" data-target="${ep.id}"
           ${link?.enabled ? "checked" : ""} ${!s.enabled || error || busy ? "disabled" : ""}><span class="slider"></span></label>`;
       return `<div class="skills-skill-row"><div><span class="skills-skill-name">${esc(ep.label + key)} ${tag}</span>
@@ -110,23 +125,111 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
       ${note(s.enabled ? "已配置表示已写入。运行中的客户端可能需要重新加载。" : "服务器已停用，恢复后按原分配重新写入。")}`;
   }
 
+  function entryLabel(id, name, tag = "") {
+    return `<span class="skills-anomaly-ep">${esc(label(id))}</span>
+      <span class="skills-anomaly-name" title="${esc(name)}">${esc(name)}</span>${tag}`;
+  }
+
+  function localSection(group, rows) {
+    const { title, action, batch } = localGroups[group];
+    const open = openGroups.has(group);
+    const count = rows.filter(r => picked.has(rowKey(r))).length;
+    const all = count === rows.length;
+    const bar = open && count ? `<span class="skills-anomaly-batch">已选 ${count} 项
+      <button class="btn btn-mini" data-entry-action="batch">${batch}</button></span>` : "";
+    const selectAll = open ? `<button class="skills-anomaly-selectall${all ? " on" : ""}"
+      data-entry-action="all">${all ? "取消全选" : "全选"}</button>` : "";
+    const header = `<div class="skills-group-title skills-anomaly-fold" data-group="${group}" data-entry-action="fold">
+      <button class="mcp-fold-title" aria-expanded="${open}">${title}</button>
+      <span class="skills-anomaly-fold-side">${bar}${selectAll}
+        <span class="skills-anomaly-fold-hint">${open ? "▾ 收起" : "▸ 展开 · " + rows.length + " 项"}</span>
+      </span></div>`;
+    if (!open) return header;
+    const body = rows.map((r, i) => {
+      const on = picked.has(rowKey(r));
+      const compare = group === "different" ? '<button class="btn btn-mini" data-entry-action="compare">查看差异</button>' : "";
+      return `<div class="skills-anomaly-row skills-anomaly-task${on ? " selected" : ""}" data-index="${i}" data-entry-action="pick">
+        <button class="skills-anomaly-label" aria-pressed="${on}">${entryLabel(r.agent, r.name)}</button>
+        <span class="skills-anomaly-actions">${compare}<button class="btn btn-mini" data-entry-action="adopt">${action}</button></span>
+      </div>`;
+    }).join("");
+    return header + `<div class="skills-anomaly-fold-body" data-group="${group}">${body}</div>`;
+  }
+
   function renderIssues() {
     const local = localRows();
-    const rows = data.failures.filter(f => relevant(f.agent)).map(f =>
-      `<div class="skills-skill-row"><span>${esc(label(f.agent))} · ${esc(f.name || "")} ${esc(f.error)}</span></div>`);
-    for (const s of data.servers) for (const [id, link] of owned(s)) {
-      if (issues(link)) rows.push(`<div class="skills-skill-row"><span>${esc(s.name)} · ${esc(label(id))} ${esc(link.error || "配置有差异")}</span>
-        ${btn("diff", "处理", "btn-mini", `data-server="${esc(s.id)}" data-ep="${esc(id)}"`)}</div>`);
+    const valid = new Set(local.map(rowKey));
+    for (const key of picked) if (!valid.has(key)) picked.delete(key);
+    const failures = data.failures.filter(f => relevant(f.agent));
+    const sections = [], errors = [], changes = [];
+    function row(id, name, status, actions) {
+      return `<div class="skills-anomaly-row"><span class="skills-anomaly-label">${entryLabel(id, name, badge(status, "warn"))}</span>
+        <span class="skills-anomaly-actions">${actions}</span></div>`;
     }
-    const count = rows.length + local.length;
-    if (local.length) rows.unshift(`<div class="skills-skill-row"><span>发现 ${local.length} 条未托管的配置</span>${btn("import", "选择导入", "btn-mini")}</div>`);
-    ui("IssueCount").textContent = count;
+    failures.forEach((f, i) => errors.push(row(f.agent, f.name || "配置文件", f.name ? "配置异常" : "读取失败",
+      `<button class="btn btn-mini" data-entry-action="details" data-index="${i}">查看详情</button>`)));
+    for (const s of data.servers) for (const [id, link] of owned(s)) {
+      const attr = `data-server="${esc(s.id)}" data-ep="${esc(id)}"`;
+      // A file-level failure applies to every link in it. Show it once above.
+      if (linkError(id, link) && !endpoint(id)?.error) {
+        errors.push(row(id, s.name, "配置异常", btn("diff", "查看详情", "btn-mini", attr)));
+      } else if (link.conflict) {
+        changes.push(row(id, s.name, link.hash ? "本地已修改" : "本地已移除", btn("diff", "查看差异", "btn-mini", attr)));
+      }
+    }
+    if (errors.length) sections.push('<div class="skills-group-title">配置异常</div>' + errors.join(""));
+    if (changes.length) sections.push('<div class="skills-group-title">已托管配置变更</div>' + changes.join(""));
+    const groups = new Map();
+    for (const group of Object.keys(localGroups)) {
+      const rows = local.filter(r => r.match === group);
+      if (!rows.length) { openGroups.delete(group); continue; }
+      groups.set(group, rows);
+      sections.push(localSection(group, rows));
+    }
+    const warnings = errors.length + changes.length;
+    const count = warnings + local.length;
+    ui("IssueCount").textContent = count + " 项";
     ui("IssueCount").hidden = !count;
+    ui("IssueCount").className = "badge " + (warnings ? "badge-warn" : "badge-neutral");
     ui("Fold").textContent = expanded ? "收起 ▴" : "展开 ▾";
     ui("Fold").setAttribute("aria-expanded", String(expanded));
     ui("Issues").classList.toggle("folded", !expanded);
-    ui("IssueBody").hidden = !expanded;
-    ui("IssueBody").innerHTML = rows.join("") || hint("暂无待处理项");
+    const body = ui("IssueBody");
+    body.hidden = !expanded;
+    body.innerHTML = sections.join("") || hint("没有异常或 Agent 条目");
+    body.onclick = e => {
+      const control = e.target.closest("[data-entry-action]");
+      if (!control || busy) return;
+      const action = control.dataset.entryAction;
+      if (action === "details") {
+        const f = failures[control.dataset.index];
+        return showSkillsModal({ title: "配置异常 · " + label(f.agent), hideCancel: true, confirmText: "关闭",
+          bodyHtml: `<div class="mcp-stack"><strong>${esc(f.name || "配置文件")}</strong>${esc(f.error)}
+            ${note(endpoint(f.agent)?.path || "")}</div>` });
+      }
+      const group = control.closest("[data-group]").dataset.group;
+      const rows = groups.get(group);
+      const item = rows[control.closest("[data-index]")?.dataset.index];
+      if (action === "adopt") return importLocal([item]);
+      if (action === "batch") return importLocal(rows.filter(r => picked.has(rowKey(r))));
+      if (action === "compare") return compareLocal(item).catch(err => toast(message(err), true));
+      if (action === "fold") {
+        if (openGroups.delete(group)) rows.forEach(r => picked.delete(rowKey(r)));
+        else openGroups.add(group);
+      } else if (action === "all") {
+        const all = rows.every(r => picked.has(rowKey(r)));
+        rows.forEach(r => all ? picked.delete(rowKey(r)) : picked.add(rowKey(r)));
+      } else if (action === "pick") {
+        const key = rowKey(item);
+        if (!picked.delete(key)) picked.add(key);
+      }
+      renderIssues();
+      if (e.detail === 0) {
+        const selector = action === "pick" ? `[data-index="${rows.indexOf(item)}"] button`
+          : action === "fold" ? ".mcp-fold-title" : ".skills-anomaly-selectall";
+        body.querySelector(`[data-group="${group}"] ${selector}`)?.focus({ preventScroll: true });
+      }
+    };
   }
 
   async function refresh() {
@@ -178,26 +281,40 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
       <label class="mcp-check"><input type="checkbox" id="mcpWithdraw">同时撤下已托管的客户端配置</label>`,
       "删除", () => change("delete", { ids, withdraw: ui("Withdraw").checked }), { danger: true });
   }
+  function comparison(name, info, localInfo, changed, managed) {
+    return `<strong>${esc(name)}</strong>
+      <div>服务器库<div class="mcp-summary">${esc(summary(info))}</div></div>
+      <div>本地配置<div class="mcp-summary">${esc(summary(localInfo))}</div></div>
+      ${badge("差异项 · " + changed.join("、"), managed ? "warn" : "neutral")}`;
+  }
   async function diff(s, id) {
     const link = s.links[id];
-    let changed = [];
-    if (!link.error) {
-      const result = await post("diff", { id: s.id, agent: id, hash: link.hash });
-      if (!data.servers.includes(s) || ui("View").hidden) return;
-      changed = result.changed;
+    if (link.error) {
+      return dialog("配置详情 · " + label(id), `<strong>${esc(s.name)}</strong><div>${esc(link.error)}</div>
+        ${note(endpoint(id)?.path || "")}${note("解除托管会保留 Agent 的本地配置。")}`,
+        "解除托管", () => change("resolve", { id: s.id, agent: id, mode: "detach" }), { cancelText: "关闭" });
     }
-    dialog("配置差异 · " + label(id), `<strong>${esc(s.name)}</strong>
-      <div>服务器库<div class="mcp-summary">${esc(summary(s.info))}</div></div>
-      <div>本机配置<div class="mcp-summary">${esc(link.error || summary(link.info))}</div></div>
-      ${changed.length ? badge("变化项 · " + changed.join("、"), "warn") : ""}
-      ${note("参数和凭据已隐藏。仅处理当前 Agent。")}
-      <label>处理方式<select class="skills-path-input" id="mcpResolution"><option value="detach">保留本机配置，解除托管</option>
-      ${link.error ? "" : `<option value="overwrite">${s.enabled && link.enabled ? "用库中配置覆盖本机" : "撤下本机配置"}</option>`}</select></label>`,
-      "确认处理", () => change("resolve", { id: s.id, agent: id, hash: link.hash, mode: ui("Resolution").value }));
+    const { changed } = await post("diff", { id: s.id, agent: id, hash: link.hash });
+    if (!data.servers.includes(s) || ui("View").hidden) return;
+    dialog("配置差异 · " + label(id), comparison(s.name, s.info, link.info, changed, true) + `
+      ${note("参数和凭据已隐藏。仅对当前 Agent 生效。")}
+      <label>选择操作<select class="skills-path-input" id="mcpResolution"><option value="detach">保留本机配置，解除托管</option>
+      <option value="overwrite">${s.enabled && link.enabled ? "用库中配置覆盖本机" : "撤下本机配置"}</option></select></label>`,
+      "确认", () => change("resolve", { id: s.id, agent: id, hash: link.hash, mode: ui("Resolution").value }));
+  }
+
+  async function compareLocal(item) {
+    const server = data.servers.find(s => s.name === item.name);
+    const { changed } = await post("localDiff", { id: server.id, agent: item.agent, hash: item.hash });
+    if (!data.local.includes(item) || !relevant(item.agent) || ui("View").hidden) return;
+    dialog("配置差异 · " + label(item.agent), comparison(item.name, server.info, item.info, changed, false) +
+      note("参数和凭据已隐藏。可继续在 Agent 中独立使用，另名导入会保留本地配置。"),
+      "另名导入", () => importLocal([item]), { cancelText: "关闭" });
   }
 
   function choose() {
-    const rows = data.servers.filter(s => !s.links[agent]?.enabled && s.enabled);
+    const rows = data.servers.filter(s => !s.links[agent]?.enabled && s.enabled &&
+      !clientManaged(endpoint(agent), s.links[agent]?.key ?? s.name));
     if (!rows.length) return toast("没有可添加的服务器");
     dialog("添加到 " + label(agent), rows.map(s => `<label class="mcp-check"><input type="checkbox" name="mcpExisting" value="${esc(s.id)}">
       ${esc(s.name)} · ${esc(summary(s.info))}</label>`).join("") + note(sensitive), "添加", () => {
@@ -206,19 +323,28 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
       return change("toggle", { ids, agent, enabled: true });
     });
   }
-  function importLocal() {
-    const rows = localRows();
+  function importLocal(selection) {
+    const rows = selection ?? localRows();
     if (!rows.length) return toast("未发现可导入的本机配置");
     const digests = new Map();
-    dialog("从本机导入", `<div>只将所选配置纳入管理，保留各端启停状态。同名同配置会合并。</div>` +
+    const reserved = new Set([...data.servers, ...rows].map(r => r.name));
+    const title = selection && rows.every(r => r.match === "same") ? "转为托管" : "从本机导入";
+    dialog(title, `<div>只将所选配置纳入管理，保留各端启停状态。同名同配置会合并。</div>` +
       rows.map((r, i) => {
+        const server = data.servers.find(s => s.name === r.name);
         const clash = r.match === "different" || (digests.has(r.name) && digests.get(r.name) !== r.digest);
-        digests.set(r.name, r.digest);
-        return `<div class="mcp-pick"><label class="mcp-check"><input type="checkbox" data-index="${i}">
-          ${esc(label(r.agent))} · ${esc(r.name)} ${badge(clash ? "同名不同配置" : r.active ? "已启用" : "已停用", clash ? "warn" : "neutral")}</label>
+        let alias = r.name;
+        if (clash || (server && (!server.enabled || server.links[r.agent]))) {
+          const stem = r.name.slice(0, 108) + "-" + r.agent;
+          alias = stem;
+          for (let n = 2; reserved.has(alias); n++) alias = stem + "-" + n;
+          reserved.add(alias);
+        } else digests.set(r.name, r.digest);
+        return `<div class="mcp-pick"><label class="mcp-check"><input type="checkbox" data-index="${i}" ${selection ? "checked" : ""}>
+          ${esc(label(r.agent))} · ${esc(r.name)} ${badge(clash ? "同名不同配置" : alias !== r.name ? "另名导入" : r.active ? "已启用" : "已停用")}</label>
           ${note(r.info.type + " · " + summary(r.info))}
-          <input class="skills-path-input" aria-label="库内名称" id="mcpAlias${i}" value="${esc(clash ? r.name + "-" + r.agent : r.name)}"></div>`;
-      }).join(""), "导入所选", () => {
+          <input class="skills-path-input" aria-label="库内名称" id="mcpAlias${i}" value="${esc(alias)}"></div>`;
+      }).join(""), title === "转为托管" ? "确认托管" : "导入所选", () => {
       const items = [...ui("Dialog").querySelectorAll("[data-index]:checked")].map(el => {
         const i = Number(el.dataset.index);
         const { agent, name, hash } = rows[i];
@@ -368,7 +494,7 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
   ui("Filter").oninput = render;
   ui("Add").onclick = () => agentMode ? choose() : editor();
   ui("Refresh").onclick = refresh;
-  ui("Import").onclick = importLocal;
+  ui("Import").onclick = () => importLocal();
   ui("View").addEventListener("change", e => {
     const target = e.target.dataset.target;
     if (target) toggle([focus], target, e.target.checked);
@@ -386,7 +512,7 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
       case "resumeMany": return enable([...selected], true);
       case "disableMany": return toggle([...selected], agent, false);
       case "diff": return diff(s, b.dataset.ep).catch(err => toast(message(err), true));
-      case "import": return importLocal();
+      case "import": return importLocal(data.local.filter(r => r.agent === b.dataset.ep && r.name === s.name));
       case "test": return confirmTest(s).catch(err => toast(message(err), true));
     }
   });
