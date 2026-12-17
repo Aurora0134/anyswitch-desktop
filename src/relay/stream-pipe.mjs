@@ -400,15 +400,17 @@ export async function pipeGuardedStream(res, upstreamBody, {
       await closeOpenEvent();
       await emit(verdict.errorLine);
       const message = verdict.error?.error?.message || "the upstream stream ended malformed after content was delivered";
-      if (verdict.truncated) {
+      // A malformed tool identity is terminal even when it cannot be resumed.
+      const failed = verdict.action === "error" || verdict.truncated;
+      if (failed) {
         tracker?.recordEnd({ status: 502, error: { status: 502, message }, usage: usageExtracted });
       } else {
         tracker?.recordEnd({ usage: usageExtracted });
       }
       return {
-        outcome: verdict.truncated ? "terminal" : "ok",
+        outcome: failed ? "terminal" : "ok",
         committed: true,
-        error: verdict.truncated ? message : undefined,
+        error: failed ? message : undefined,
         usage: usageExtracted,
       };
     }

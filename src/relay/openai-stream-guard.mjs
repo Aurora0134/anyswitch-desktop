@@ -89,12 +89,10 @@ const MALFORMED_JSON_CHUNK_MESSAGE =
 const THINK_ONLY_MESSAGE =
   "上游响应只有思考内容，没有正文也没有工具调用，内容可能不完整";
 
-// The guard holds a tool call per call: once a call carries id + name it is
-// legal to forward, but its arguments stream as text and a mid-stream cut
-// leaves half a JSON string that would blow up the client's parser. The
-// guard therefore keeps an open call's deltas until its arguments parse as
-// JSON, then releases the whole call as one frame. Answer text and reasoning
-// are never held by this path.
+// One SSE frame may finish one call and start another, or carry deltas for
+// several interleaved calls. Keep the original frames in order until every
+// participating index has complete arguments. No part of a shared frame can
+// be released early, or a cut could leave a partial call on the client.
 //
 // A withheld frame takes its blank separator with it. This state machine works
 // line by line, so a data line and the blank line that ends its SSE event are
@@ -106,7 +104,6 @@ const THINK_ONLY_MESSAGE =
 // the whole turn with "Unexpected non-whitespace character after JSON". So a
 // withheld frame is stored with its separator attached, and the physical blank
 // line is swallowed instead of forwarded.
-const PER_CALL_HOLD_TOOL_ARGS = true;
 
 // UTF-8 byte limits on pending data, not a cap on the lifetime of a stream.
 // Tool frames also count against the retained budget (validation, replay and
@@ -163,6 +160,7 @@ function parsesAsJson(text) {
 // event (see the header note).
 function withFrameSeparator(line) {
   if (line.endsWith("\n\n")) return line;
+  if (line.endsWith("\r\n")) return line + "\r\n";
   return line.endsWith("\n") ? `${line}\n` : `${line}\n\n`;
 }
 
@@ -268,6 +266,25 @@ function rewriteDataLine(line, parsed, envelope, thinkingTouched = false) {
   return `data:${sep}${JSON.stringify(parsed)}${nl}`;
 }
 
+// A resumed segment can replay one call alongside a new one. Remove only
+// the replayed deltas, retaining content, usage and terminal metadata.
+function omitReplayedCalls(frames, replayed) {
+  return frames.replace(/^data: *([^\r\n]+)(\r?\n\r?\n)/gm, (frame, json, separator) => {
+    const parsed = JSON.parse(json);
+    const choice = parsed.choices?.[0];
+    const delta = choice?.delta;
+    if (!Array.isArray(delta?.tool_calls)) return frame;
+    const kept = delta.tool_calls.filter(call => !replayed.has(call?.index));
+    if (kept.length === delta.tool_calls.length) return frame;
+    if (kept.length) delta.tool_calls = kept;
+    else {
+      delete delta.tool_calls;
+      if (!Object.keys(delta).length && !choice.finish_reason && !parsed.usage && parsed.choices.length === 1) return "";
+    }
+    return "data: " + JSON.stringify(parsed) + separator;
+  });
+}
+
 export class OpenAIStreamGuard {
   constructor({
     fillChunkEnvelope = null, envelopeSeed = null, priorCalls = [], captureShadow = true,
@@ -305,17 +322,12 @@ export class OpenAIStreamGuard {
     this.held = ""; // verbatim text withheld during the hold phase
     this.pendingDone = ""; // [DONE] line withheld until the verdict
     this.holdBlank = false; // also withhold the blank line right after [DONE]
-    this.calls = new Map(); // tool_call index -> { firstHadId, hasId, hasName, args }
-    // Shadow copy of what the caller has already forwarded, kept separately
-    // per kind: the resume path turns it back into an assistant prefill. Tool
-    // call arguments are NOT shadowed here — they only reach the client once
-    // the whole call is complete (see below), so a completed call is already
-    // recoverable from the completedCalls snapshot.
+    this.calls = new Map(); // accumulated id, name and arguments per tool index
+    this.pendingTools = null; // shared, byte-bounded hold for overlapping calls
+    // Resume only from output actually released to the client.
     this.forwardedText = "";
     this.forwardedReasoning = "";
-    // Completed tool calls, in the order the client saw them. A call is
-    // "complete" once its arguments parse as JSON (and it has id + name);
-    // before that it is the openCall below and its bytes stay with the guard.
+    // Completed calls in wire order, excluding replays and withheld groups.
     this.completedCalls = []; // [{ id, name, args }]
     // Calls the client already saw during an earlier segment of this same
     // response. A resumed model occasionally re-emits a call it had already
@@ -323,11 +335,6 @@ export class OpenAIStreamGuard {
     // name + same arguments = the same call, dropped on sight.
     this.priorCalls = Array.isArray(priorCalls) ? priorCalls.map((c) => ({ ...c })) : [];
     this.priorCallCount = this.priorCalls.length;
-    // The tool call whose arguments are still streaming. Held per call: the
-    // deltas the client has not seen yet. One open call at a time — a turn
-    // that interleaves two open calls is malformed upstream behaviour, and
-    // the guard treats the second one as a new open call.
-    this.openCall = null; // { index, id, name, args, withheld, sawFinish }
     // The blank separator of the last withheld frame has not been seen yet:
     // the next blank line belongs to that frame and must not be forwarded on
     // its own (the separator is re-attached on release).
@@ -375,14 +382,6 @@ export class OpenAIStreamGuard {
     this.held += line;
   }
 
-  holdTool(line) {
-    const open = this.openCall;
-    const frame = withFrameSeparator(line);
-    open.bytes = checkLimit("pending tool bytes", open.bytes + Buffer.byteLength(frame), this.limits.holdBytes);
-    open.withheld += frame;
-    this.frameBlankHeld = true;
-  }
-
   charge(bytes) {
     this.retainedBytes = checkLimit("retained bytes", this.retainedBytes + bytes, this.limits.retainedBytes);
   }
@@ -408,6 +407,7 @@ export class OpenAIStreamGuard {
       else {
         this.pendingDone = line;
         this.holdBlank = true;
+        return this.releaseTools();
       }
       return "";
     }
@@ -456,26 +456,18 @@ export class OpenAIStreamGuard {
     const thinkingTouched = this.applyThinkingRepair(parsed);
     this.trackToolCalls(parsed);
     this.trackContent(parsed);
-    // The pre-content hold phase: nothing is forwarded until the stream proves
-    // usable, so a first-word failure is still a clean retry; the per-call hold
-    // below is orthogonal to it.
-    if (this.holding) {
-      this.hold(rewriteDataLine(line, parsed, this.envelope, thinkingTouched));
-      if (this.isHealthy(parsed)) {
-        this.sawContent = true;
-        this.holding = false;
-        return this.releaseHeld();
-      }
-      return "";
-    }
-    // Per-call hold: a tool call whose arguments are still streaming is kept
-    // until it parses; everything else (text, reasoning, usage) goes through
-    // immediately and is shadowed for the resume path.
-    if (PER_CALL_HOLD_TOOL_ARGS) {
-      return this.routeForward(rewriteDataLine(line, parsed, this.envelope, thinkingTouched), parsed);
-    }
-    this.shadowForward(parsed);
-    return rewriteDataLine(line, parsed, this.envelope, thinkingTouched);
+    // Route each delta exactly once, using the state at this frame. A later
+    // tool name may lift the initial hold, but must not change earlier frames.
+    const forward = this.routeForward(rewriteDataLine(line, parsed, this.envelope, thinkingTouched), parsed);
+    if (!this.holding) return forward;
+    this.hold(forward);
+    if (!this.isHealthy(parsed)) return "";
+    this.sawContent = true;
+    this.holding = false;
+    const out = this.held;
+    this.held = "";
+    this.heldBytes = 0;
+    return out;
   }
 
   holdOrEmit(line) {
@@ -494,59 +486,13 @@ export class OpenAIStreamGuard {
     return line === "\n" || line === "\r\n";
   }
 
-  // Flush the pre-content hold: the held bytes contain both the first content
-  // and the frames that preceded it. The shadow and the per-call hold are
-  // applied to each frame inside — a frame that only opens a tool call is
-  // withheld, a text/reasoning frame is shadowed, and the open call's
-  // withheld bytes stay held.
-  releaseHeld() {
-    let out = "";
-    const text = this.held;
-    this.held = "";
-    this.heldBytes = 0;
-    // hold() only receives complete lines. Avoid a rope per character.
-    for (let start = 0; start < text.length;) {
-      const end = text.indexOf("\n", start) + 1;
-      if (!end) break;
-      out += this.releaseHeldLine(text.slice(start, end));
-      start = end;
-    }
-    return out;
-  }
-
-  releaseHeldLine(line) {
-    if (this.frameBlankSwallowed(line)) return "";
-    const payload = dataPayload(line);
-    if (payload === null) return line;
-    if (payload === "[DONE]") {
-      this.pendingDone = line;
-      this.holdBlank = true;
-      return "";
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(payload);
-    } catch {
-      return line;
-    }
-    if (parsed === null || typeof parsed !== "object") return line;
-    if (PER_CALL_HOLD_TOOL_ARGS) {
-      return this.routeForward(line, parsed);
-    }
-    this.shadowForward(parsed);
-    return line;
-  }
-
-  // The shadow copy of a forwarded frame. Tool-call deltas are not shadowed
-  // — a completed call is recovered from completedCalls, and an open call's
-  // bytes stay with the guard until it closes.
-  shadowForward(parsed) {
+  shadowForward(parsed, target = this) {
     if (!this.captureShadow) return;
     const delta = parsed?.choices?.[0]?.delta;
     if (!delta) return;
-    if (typeof delta.content === "string") this.forwardedText += delta.content;
+    if (typeof delta.content === "string") target.forwardedText += delta.content;
     for (const field of REASONING_FIELDS) {
-      if (typeof delta[field] === "string") this.forwardedReasoning += delta[field];
+      if (typeof delta[field] === "string") target.forwardedReasoning += delta[field];
     }
   }
 
@@ -591,117 +537,74 @@ export class OpenAIStreamGuard {
     return `data: ${JSON.stringify(parsed)}\n\n`;
   }
 
-  // The per-call hold decides whether a frame reaches the client now.
-  // Returns the text safe to forward: usually the frame itself, sometimes
-  // the completed call released as one frame, sometimes nothing.
   routeForward(forward, parsed) {
-    const delta = parsed?.choices?.[0]?.delta;
-    const calls = Array.isArray(delta?.tool_calls)
-      ? delta.tool_calls.filter((call) => call !== null && typeof call === "object" && call.index != null)
-      : [];
-    if (calls.length === 0) {
-      if (this.openCall === null) {
-        this.shadowForward(parsed);
-        return forward;
+    const choice = parsed.choices?.[0];
+    const calls = choice?.delta?.tool_calls;
+    if (Array.isArray(calls)) {
+      // An orphan continuation can never become a valid first delta. The
+      // verdict still reports it, but it must not trap a preceding no-arg call.
+      if (calls.length && calls.every(call => this.calls.get(call?.index)?.firstHadId === false)) {
+        this.frameBlankHeld = true;
+        return "";
       }
-      // Text, reasoning, finish_reason, or a usage frame while arguments are
-      // still arriving: it belongs to the open call's turn and is withheld
-      // with it, so the client never sees the call's tail before its args.
-      // The frame keeps its blank separator, and the physical one that follows
-      // is swallowed (see frameBlankSwallowed).
-      this.holdTool(forward);
-      // finish_reason proves no further argument deltas are coming, which is
-      // what makes an argument-less call whole.
-      if (delta?.finish_reason) this.openCall.sawFinish = true;
-      return "";
+      for (const call of calls) {
+        const rec = this.calls.get(call?.index);
+        if (!rec) continue;
+        const pending = this.pendingTools ??= {
+          indices: new Map(), incomplete: new Set(), frames: "", bytes: 0,
+          forwardedText: "", forwardedReasoning: "",
+        };
+        pending.indices.set(call.index, rec);
+        // Empty arguments can still receive deltas from a later frame.
+        if (rec.firstHadId && rec.name && rec.args && parsesAsJson(rec.args)) pending.incomplete.delete(call.index);
+        else pending.incomplete.add(call.index);
+      }
     }
-    let out = "";
-    // A different call index means the open call will receive no more
-    // arguments: close it before absorbing this frame.
-    if (this.openCall !== null && calls[0].index !== this.openCall.index) {
-      // The next index proves this call's arguments are final, so an
-      // argument-less call here is whole rather than merely unfinished.
-      out += this.closeOpenCall(true);
-      this.openCall = this.newOpenCall(calls[0]);
-    } else if (this.openCall === null) {
-      this.openCall = this.newOpenCall(calls[0]);
+    const pending = this.pendingTools;
+    if (!pending) {
+      this.shadowForward(parsed);
+      return forward;
     }
-    out += this.absorbCallFrame(calls, forward);
-    return out;
+    const frame = withFrameSeparator(forward);
+    pending.bytes = checkLimit("pending tool bytes", pending.bytes + Buffer.byteLength(frame), this.limits.holdBytes);
+    pending.frames += frame;
+    this.frameBlankHeld = true;
+    this.shadowForward(parsed, pending);
+    if (pending.incomplete.size && !choice?.finish_reason) return "";
+    return this.releaseTools();
   }
 
-  newOpenCall(call) {
-    return {
-      index: call.index,
-      id: hasText(call.id) ? call.id : "",
-      name: hasText(call.function?.name) ? call.function.name : "",
-      args: "",
-      withheld: "",
-      bytes: 0,
-    };
-  }
-
-  // Append one frame's tool-call payloads to the open call. The frame's bytes
-  // are withheld whole — including its blank separator, which is why the
-  // released block is still N separate SSE events: the client sees a call open
-  // and its arguments arrive in one piece, never delta by delta.
-  absorbCallFrame(calls, forward) {
-    const open = this.openCall;
-    if (open === null) return "";
-    this.holdTool(forward);
-    for (const call of calls) {
-      if (call.index !== open.index) continue;
-      if (typeof call.function?.arguments === "string") open.args += call.function.arguments;
-      if (hasText(call.id)) open.id = call.id;
-      if (hasText(call.function?.name)) open.name = call.function.name;
+  releaseTools() {
+    const pending = this.pendingTools;
+    if (!pending) return "";
+    // Only a terminal boundary proves an argument-less call is complete.
+    // Keep malformed groups pending so finish() cannot return a clean pass.
+    for (const index of pending.incomplete) {
+      const rec = pending.indices.get(index);
+      if (!rec.firstHadId || !rec.name || rec.args !== "") return "";
     }
-    // Completeness is judged from what this call has seen so far, never from
-    // the live `calls` map: held frames are replayed through this path, and
-    // the map already knows about fields that a replayed frame has not
-    // reached yet.
-    const complete =
-      hasText(open.id) &&
-      hasText(open.name) &&
-      // Empty arguments stay open until the call is closed by the next index
-      // or by the end of the stream: more argument deltas may still arrive.
-      open.args.length > 0 &&
-      parsesAsJson(open.args);
-    return complete ? this.closeOpenCall(false) : "";
-  }
-
-  // Release the open call's withheld bytes. A call that is whole (id + name,
-  // and arguments that are absent or parse) is released verbatim — every frame
-  // still followed by its own blank separator, so the block reads as N separate
-  // SSE events. One that is not whole is DROPPED — the client never saw it, so
-  // a truncated call leaves no broken state behind. `final` marks the end of
-  // the stream, where empty arguments are legal (a call with no arguments).
-  closeOpenCall(final) {
-    const open = this.openCall;
-    if (open === null) return "";
-    this.openCall = null;
-    const whole =
-      hasText(open.id) &&
-      hasText(open.name) &&
-      (open.args.length === 0 ? final || open.sawFinish : parsesAsJson(open.args));
-    if (!whole) {
-      // Dropped: an incomplete call is invisible to the client, so the turn
-      // can be resumed instead of poisoning the client's parser.
-      return "";
+    const replayed = new Set();
+    for (const [index, rec] of pending.indices) {
+      if (!rec.released) {
+        const prior = this.priorCalls.findIndex(c => c.name === rec.name && c.args === rec.args);
+        if (prior !== -1) {
+          this.priorCalls.splice(prior, 1);
+          rec.replayed = true;
+        } else if (this.captureShadow) {
+          checkLimit("completed tool count", this.completedCalls.length + this.priorCallCount + 1, this.limits.toolCalls);
+          rec.shadow = { id: rec.id, name: rec.name, args: rec.args };
+          this.completedCalls.push(rec.shadow);
+        }
+        rec.released = true;
+      } else if (rec.shadow) {
+        rec.shadow.args = rec.args;
+      }
+      if (rec.replayed) replayed.add(index);
     }
-    // A resumed segment may replay a call the client already has. Drop this
-    // one copy (and only this one: a genuine third call with the same shape
-    // still goes through) — executing a tool twice is worse than a missing
-    // call the model can re-request.
-    const prior = this.priorCalls.findIndex((c) => c.name === open.name && c.args === open.args);
-    if (prior !== -1) {
-      this.priorCalls.splice(prior, 1);
-      return "";
-    }
-    if (this.captureShadow) {
-      checkLimit("completed tool count", this.completedCalls.length + this.priorCallCount + 1, this.limits.toolCalls);
-      this.completedCalls.push({ id: open.id, name: open.name, args: open.args });
-    }
-    return open.withheld;
+    this.forwardedText += pending.forwardedText;
+    this.forwardedReasoning += pending.forwardedReasoning;
+    this.pendingTools = null;
+    return replayed.size ? omitReplayedCalls(pending.frames, replayed) : pending.frames;
   }
 
   // Answer text and reasoning are tracked separately: the think-only verdict
@@ -731,12 +634,12 @@ export class OpenAIStreamGuard {
           // clients; remember it so the verdict can account for it. An
           // empty string counts as missing — a "" id/name is as unusable
           // as an absent one, and some upstreams stream "" continuations.
-          rec = { firstHadId: hasText(call.id), hasId: false, hasName: false, args: "" };
+          rec = { firstHadId: hasText(call.id), id: "", name: "", args: "" };
           checkLimit("tool count", this.calls.size + 1, this.limits.toolCalls);
           this.calls.set(call.index, rec);
         }
-        if (hasText(call.id)) rec.hasId = true;
-        if (hasText(call.function?.name)) rec.hasName = true;
+        if (hasText(call.id)) rec.id = call.id;
+        if (hasText(call.function?.name)) rec.name = call.function.name;
         if (typeof call.function?.arguments === "string") rec.args += call.function.arguments;
       }
     }
@@ -758,7 +661,7 @@ export class OpenAIStreamGuard {
           if (call === null || typeof call !== "object") continue;
           const key = call.index ?? 0;
           const rec = this.calls.get(key);
-          if (rec !== undefined && rec.hasId && rec.hasName) return true;
+          if (rec?.firstHadId && rec.name) return true;
         }
       }
     }
@@ -793,7 +696,7 @@ export class OpenAIStreamGuard {
 
   hasIncompleteToolCall() {
     for (const rec of this.calls.values()) {
-      if (!rec.firstHadId || !rec.hasId || !rec.hasName) return true;
+      if (!rec.firstHadId || !rec.id || !rec.name) return true;
     }
     return false;
   }
@@ -846,10 +749,7 @@ export class OpenAIStreamGuard {
   // chunk() first is the caller's job.
   finish() {
     this.finished = true;
-    // A call still open at the end of the stream: release it if it is whole
-    // (an argument-less call is legal), otherwise it stays dropped — the
-    // client never saw it, so it cannot poison the turn's output.
-    const openTail = this.openCall === null ? "" : this.closeOpenCall(true);
+    const openTail = this.releaseTools();
     const repairTail = this.flushThinkingRepair();
     const tail = openTail + (this.holding ? this.held : repairTail + this.pendingDone) + this.partial;
     this.partial = "";
@@ -940,7 +840,7 @@ export class OpenAIStreamGuard {
     }
     // The stream terminated cleanly but a tool call's arguments do not parse
     // as JSON: the argument string was silently truncated mid-way.
-    if (this.hasTruncatedToolArgs()) {
+    if (this.pendingTools || this.hasTruncatedToolArgs()) {
       return {
         action: "error",
         reason: "truncated_tool_args",
