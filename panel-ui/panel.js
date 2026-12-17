@@ -380,7 +380,10 @@ async function api(method, path, body, signal) {
     if (typeof initTerminalRail === "function") initTerminalRail();
     initRelayControls();
     if (typeof window.createMcpTab === "function") {
-      mcpTab = window.createMcpTab({ api, toast, escapeHtml, showSkillsModal, hideSkillsModal, popSkillsContextMenu, revealStackedDetail });
+      mcpTab = window.createMcpTab({
+        api, toast, escapeHtml, showSkillsModal, popSkillsContextMenu, hideSkillsContextMenu, revealStackedDetail,
+        initManagementListDrag, playSkillsListCascade, cascadeDuration: SKILLS_CASCADE_TOTAL_MS,
+      });
     }
     initSkillsTab();
     initPresetsTab();
@@ -19483,8 +19486,6 @@ async function api(method, path, body, signal) {
     // 多选（照 skills）：Ctrl/⌘+点击切换成员资格，普通左键集合={该行}，再点唯一
     // 选中行取消；点列表空白处清空选中与焦点
     $("presetsList").addEventListener("click", (e) => {
-      // 拖拽重排落位后的合成 click：吞掉，不当成选中操作
-      if (suppressPresetClick) { suppressPresetClick = false; return; }
       const row = e.target.closest("[data-preset]");
       if (!row) {
         if (presetsSelection.size) {
@@ -19721,10 +19722,6 @@ async function api(method, path, body, signal) {
   // dragover 只算插入槽、指示线瞬移到位；drop 才按槽位算新顺序、DOM 一次性重排 +
   // 全列表 FLIP，提交后端后 refresh。过滤态行序 ≠ 预设顺序，渲染时不加 draggable，
   // 拖拽逻辑也直接忽略。
-  let presetDragId = null;         // 拖动中行 id
-  let presetDragSlot = null;       // 当前插入槽索引（相对 DOM 现序，含被拖行）
-  let suppressPresetClick = false; // dragend 后吞掉紧随的合成 click，避免误改选中
-
   function presetsListDraggable() {
     // 按 Agent 管理视同过滤态：可见行是全局顺序的子集，无法映射新顺序
     return !presetsAgentsMode() && !$("presetsFilterInput").value.trim();
@@ -19747,31 +19744,49 @@ async function api(method, path, body, signal) {
   }
 
   function initPresetsListDrag() {
-    const list = $("presetsList");
-    // 事件委托挂容器：行由 innerHTML 整批重建，绑行会丢
+    initManagementListDrag($("presetsList"), "data-preset", presetsListDraggable, async (nextIds) => {
+      try {
+        await api("POST", "/api/prompts/preset/reorder", { order: nextIds });
+        setTimeout(() => { refreshPresetsState(); }, 300);
+      } catch (err) {
+        renderPresetsList();
+        toast(panelError(err, "预设顺序保存失败"), true);
+      }
+    });
+  }
+
+  // 预设和 MCP 共用拖拽反馈。每个列表独立管理拖动状态和落盘操作。
+  function initManagementListDrag(list, attribute, canDrag, saveOrder) {
+    const selector = "[" + attribute + "]";
+    let dragId = null, dragSlot = null, suppressClick = false;
+    list.addEventListener("click", (e) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }, true);
     list.addEventListener("dragstart", (e) => {
-      if (!presetsListDraggable()) return;
-      const row = e.target.closest("[data-preset]");
-      if (!row) return;
-      presetDragId = row.getAttribute("data-preset");
-      presetDragSlot = null;
+      const row = e.target.closest(selector);
+      if (!row || !canDrag()) return e.preventDefault();
+      dragId = row.getAttribute(attribute);
+      dragSlot = null;
       row.classList.add("preset-row-dragging");
       e.dataTransfer.effectAllowed = "move";
-      e.dataTransfer.setData("text/plain", presetDragId);
+      e.dataTransfer.setData("text/plain", dragId);
     });
     list.addEventListener("dragover", (e) => {
-      if (!presetDragId) return;
+      if (!dragId) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       // 列表静止：不挪行、不让位，只按指针中线算插入槽，指示线瞬移到槽位
-      const rows = [...list.querySelectorAll("[data-preset]")];
+      const rows = [...list.querySelectorAll(selector)];
       if (!rows.length) return;
       let slot = rows.length;
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i].getBoundingClientRect();
         if (e.clientY < r.top + r.height / 2) { slot = i; break; }
       }
-      presetDragSlot = slot;
+      dragSlot = slot;
       let indicator = list.querySelector(".preset-drop-indicator");
       if (!indicator) {
         indicator = document.createElement("div");
@@ -19794,30 +19809,29 @@ async function api(method, path, body, signal) {
       }
     });
     list.addEventListener("drop", (e) => {
-      if (!presetDragId) return;
+      if (!dragId || !canDrag()) return;
       e.preventDefault();
-      const landedId = presetDragId;
-      const rows = [...list.querySelectorAll("[data-preset]")];
-      const dragEl = rows.find((el) => el.getAttribute("data-preset") === landedId);
+      const landedId = dragId;
+      const rows = [...list.querySelectorAll(selector)];
+      const dragEl = rows.find((el) => el.getAttribute(attribute) === landedId);
       if (!dragEl) return;
       // 槽位相对「移除被拖行后」的序列换算：槽在被拖行之后则前移一位
       const from = rows.indexOf(dragEl);
-      let slot = presetDragSlot == null ? from : presetDragSlot;
+      let slot = dragSlot ?? from;
       if (slot > from) slot -= 1;
       const restEls = rows.filter((el) => el !== dragEl);
       slot = Math.max(0, Math.min(slot, restEls.length));
-      const nextIds = restEls.map((el) => el.getAttribute("data-preset"));
+      if (slot === from) return;
+      const nextIds = restEls.map((el) => el.getAttribute(attribute));
       nextIds.splice(slot, 0, landedId);
       // 一次性重排：snapshot → DOM 应用新顺序 → 位移行 FLIP 归零
       const rects = new Map(rows.map((el) => [el, el.getBoundingClientRect()]));
-      const reordered = nextIds
-        .map((id) => rows.find((el) => el.getAttribute("data-preset") === id))
-        .filter(Boolean);
+      const reordered = [...restEls];
+      reordered.splice(slot, 0, dragEl);
       reordered.forEach((el) => list.insertBefore(el, null));
-      // 重排后把行内位次属性一并对齐，让 DOM 上的 index 与当前行序一致（当前无读取
-      // 方——data-preset-index 只在此处与列表渲染时写入；留着是为了排查/调试时属性
-      // 不撒谎，不要据此推断有代码按它读行）。
-      reordered.forEach((el, i) => el.setAttribute("data-preset-index", String(i)));
+      reordered.forEach((el, i) => {
+        if (el.hasAttribute(attribute + "-index")) el.setAttribute(attribute + "-index", String(i));
+      });
       dragEl.classList.remove("preset-row-dragging");
       if (!presetDragReducedMotion()) {
         reordered.forEach((el) => {
@@ -19833,29 +19847,20 @@ async function api(method, path, body, signal) {
       }
       dragEl.classList.add("preset-row-landed");
       setTimeout(() => dragEl.classList.remove("preset-row-landed"), 300);
-      (async () => {
-        try {
-          await api("POST", "/api/prompts/preset/reorder", { order: nextIds });
-          // 等 FLIP 收尾再重渲，避免动画中的行被 innerHTML 替换
-          setTimeout(() => { refreshPresetsState(); }, 300);
-        } catch (err) {
-          renderPresetsList();
-          toast(panelError(err, "预设顺序保存失败"), true);
-        }
-      })();
+      saveOrder(nextIds);
     });
     list.addEventListener("dragend", () => {
-      if (!presetDragId) return;
-      presetDragId = null;
-      presetDragSlot = null;
+      if (!dragId) return;
+      dragId = null;
+      dragSlot = null;
       // 拖动中 DOM 未变，未落位也无需重渲，只清理占位态与指示线
       const dragging = list.querySelector(".preset-row-dragging");
       if (dragging) dragging.classList.remove("preset-row-dragging");
       const indicator = list.querySelector(".preset-drop-indicator");
       if (indicator) indicator.remove();
       // 拖拽结束后浏览器会补发一次 click，吞掉以免误触选中
-      suppressPresetClick = true;
-      setTimeout(() => { suppressPresetClick = false; }, 0);
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 0);
     });
   }
 

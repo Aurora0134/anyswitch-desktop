@@ -150,6 +150,36 @@ function checkUnique(ep, server, db, name) {
   }
 }
 
+// Bind the confirmation to the exact set of agents and configuration locations reviewed.
+// Planning never changes a document or adopts a local entry, even if its definition matches.
+function planAll(db, agents, server, spec, enabled) {
+  check(server.enabled && typeof enabled === "boolean", "请先恢复服务器");
+  const targets = [], skipped = [];
+  for (const ep of agents.values()) {
+    const link = server.links[ep.id];
+    const name = keyFor(server, ep.id);
+    try {
+      check(!ep.error, ep.error);
+      checkUnique(ep, server, db, name);
+      const live = entry(ep, name);
+      check(!live?.error, live?.error);
+      check(link || !live, "保留本地同名配置");
+      check((live?.hash ?? null) === (link?.hash ?? null), "本地配置已变化");
+      check(Boolean(link?.enabled) !== enabled, enabled ? "已部署" : "未部署");
+      if (enabled) project(ep.id, name, spec, live?.copies[0].raw);
+      targets.push(ep.id);
+    } catch (error) {
+      if (!error.mcp) throw error;
+      skipped.push({ agent: ep.id, reason: error.message });
+    }
+  }
+  for (const id of Object.keys(server.links)) {
+    if (!agents.has(id)) skipped.push({ agent: id, reason: "Agent 不可用" });
+  }
+  const token = fingerprint([server.id, enabled, targets.map(id => [id, agents.get(id).files])]);
+  return { targets, skipped, token };
+}
+
 async function applyLink({ ep, db, server, spec, previous, enabled, codec, force }) {
   const id = ep.id;
   const name = keyFor(server, id);
@@ -224,7 +254,16 @@ export function createMcpService({ base = process.env, root = relayDataRoot(base
       const spec = await open(server.sealed, server.id, codec);
       return { changed: difference(spec, live, link, server.enabled) };
     }
-    if (action === "add") {
+    if (action === "planAll" || action === "toggleAll") {
+      const server = lookup(db, body.id);
+      const spec = await open(server.sealed, server.id, codec);
+      const plan = planAll(db, agents, server, spec, body.enabled);
+      if (action === "planAll") return plan;
+      check(plan.targets.length && body.token === plan.token, "目标 Agent 已变化，请刷新后重新确认");
+      for (const id of plan.targets) {
+        await applyLink({ ep: agents.get(id), db, server, spec, previous: spec, enabled: body.enabled, codec });
+      }
+    } else if (action === "add") {
       check(Array.isArray(body.rows) && body.rows.length && body.rows.length <= 100, "请选择 1 至 100 条配置");
       for (const row of body.rows) {
         check(object(row));

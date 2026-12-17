@@ -1703,13 +1703,18 @@ if (window.panelStartupController) panelStartupPlay();
               <button class="seg-switch-btn" data-mcp-mode="servers">按服务器管理</button>
               <button class="seg-switch-btn" data-mcp-mode="agents">按 Agent 管理</button>
             </div>
-            <label class="skills-skill-row" id="mcpAgentRow" hidden>当前 Agent<select id="mcpAgent" class="sessions-sel"></select></label>
           </div>
         </div>
         <div class="panel-card">
-          <div class="card-header"><h2 class="card-title">
+          <div class="card-header mcp-list-head"><h2 class="card-title">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
-            服务器列表</h2><span class="badge badge-neutral" id="mcpCount">0</span></div>
+            服务器列表</h2>
+            <label class="presets-agent-ctl" id="mcpAgentRow" hidden>
+              <span class="presets-agent-ctl-label">当前 Agent</span>
+              <select class="sessions-sel presets-agent-sel" id="mcpAgent"></select>
+            </label>
+            <span class="badge badge-neutral" id="mcpCount">0</span>
+          </div>
           <div class="card-body">
             <div class="skills-btn-row">
               <button class="btn" id="mcpAdd">新增服务器</button>
@@ -1722,7 +1727,7 @@ if (window.panelStartupController) panelStartupPlay();
         </div>
       </div>
       <div class="skills-col">
-        <div class="panel-card">
+        <div class="panel-card" id="mcpDetailCard" hidden>
           <div class="card-header"><h2 class="card-title">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3"/></svg>
             服务器详情</h2><span id="mcpType"></span></div>

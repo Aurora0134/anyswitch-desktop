@@ -1,5 +1,8 @@
 // MCP uses the same navigation, modals, context menu and API client as Skills and presets.
-window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showSkillsModal, popSkillsContextMenu, revealStackedDetail }) {
+window.createMcpTab = function createMcpTab({
+  api, toast, escapeHtml: esc, showSkillsModal, popSkillsContextMenu, hideSkillsContextMenu,
+  revealStackedDetail, initManagementListDrag, playSkillsListCascade, cascadeDuration,
+}) {
 
   const $ = id => document.getElementById(id);
   const ui = id => $("mcp" + id);
@@ -15,10 +18,16 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     start: "启动失败或进程已退出", failed: "连接失败", cancelled: "检测已取消", testing: "检测中…" };
   let data = { servers: [], endpoints: [], failures: [], local: [] };
   let agentMode = read("mode") === "agents", agent = read("agent") || "";
-  let expanded = read("fold") === "open", busy = false, epoch = 0, dragging, focus;
+  let expanded = read("fold") === "open", busy = false, epoch = 0, focus;
+  let firstLoad = true, planning = false;
   const selected = new Set(), results = new Map();
   let probeController;
-  const current = () => data.servers.find(s => s.id === focus);
+  const current = () => {
+    const rows = visible();
+    return rows.find(s => s.id === focus) ?? rows.findLast(s => selected.has(s.id));
+  };
+  const selectedIds = () => visible().filter(s => selected.has(s.id)).map(s => s.id);
+  const canDrag = () => !agentMode && !ui("Filter").value.trim() && selected.size <= 1 && !busy;
   const endpoint = id => data.endpoints.find(ep => ep.id === id);
   const relevant = id => !agentMode || agent === id;
   const label = id => endpoint(id)?.label || id;
@@ -44,10 +53,22 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     if (id) selected.add(id);
     focus = id;
   }
-  function render() {
+  function deploymentCount(s) {
+    const available = data.endpoints.filter(ep => ep.ready !== false);
+    if (!available.length) return "";
+    const assigned = available.filter(ep => s.links[ep.id]?.enabled);
+    const count = assigned.length, total = available.length;
+    const title = `已分配 ${count}/${total} 个 Agent` + (count ? " · " + assigned.map(ep => ep.label).join("、") : "");
+    return `<span class="skills-ep-count${count === total ? " full" : count ? " some" : ""}"
+      title="${esc(title)}">${count}/${total}</span>`;
+  }
+  function render(chooseFirst = false) {
     if (!endpoint(agent)) agent = data.endpoints[0]?.id || "";
-    ui("Agent").innerHTML = data.endpoints.map(ep => `<option value="${ep.id}">${esc(ep.label)}</option>`).join("");
+    ui("Agent").innerHTML = data.endpoints.map(ep => `<option value="${ep.id}">${esc(ep.label)}</option>`).join("") ||
+      '<option value="">暂无可用 Agent</option>';
+    ui("Agent").disabled = !agent;
     ui("Agent").value = agent;
+    ui("Agent").title = label(agent);
     ui("AgentRow").hidden = !agentMode;
     ui("Mode").querySelectorAll("button").forEach(b => {
       const on = (b.dataset.mcpMode === "agents") === agentMode;
@@ -57,27 +78,28 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     ui("Add").textContent = agentMode ? "添加已有" : "新增服务器";
     ui("Add").disabled = agentMode && (!agent || !!endpoint(agent)?.error);
     const rows = visible();
-    const ids = new Set(rows.map(s => s.id));
+    // Filtering can temporarily hide a selection. Only visible rows participate in batch actions.
+    const ids = new Set(data.servers.filter(s => !agentMode || s.links[agent]).map(s => s.id));
     for (const id of selected) if (!ids.has(id)) selected.delete(id);
     if (!selected.has(focus)) focus = [...selected].at(-1);
-    if (!focus) select(rows[0]?.id);
+    if (chooseFirst && !focus) select(rows[0]?.id);
     ui("Count").textContent = rows.length;
-    const mult = selected.size > 1;
+    const count = rows.filter(s => selected.has(s.id)).length;
+    const mult = count > 1;
     ui("Selection").hidden = !mult;
-    ui("Selection").innerHTML = mult ? `已选 ${selected.size} 项 ` + (agentMode
+    ui("Selection").innerHTML = mult ? `已选 ${count} 项 ` + (agentMode
       ? btn("disableMany", "批量停用", "btn-mini btn-warn")
       : btn("pauseMany", "停用", "btn-mini") + btn("resumeMany", "恢复", "btn-mini") + btn("removeMany", "删除", "btn-mini btn-danger")) : "";
     ui("List").innerHTML = rows.map(s => {
       const links = owned(s);
-      const count = links.filter(([, l]) => l.enabled).length;
       const problem = links.some(([id, l]) => linkError(id, l)) ? "配置异常"
         : links.some(([, l]) => l.conflict) ? "配置有差异" : "";
-      const info = !s.enabled ? badge("已停用") : agentMode
-        ? badge(s.links[agent].active ? "已配置" : "未启用", s.links[agent].active ? "ok" : "neutral")
-        : badge(count ? count + " 个 Agent" : "未分配", count ? "ok" : "neutral");
-      return `<button type="button" class="skills-list-row${selected.has(s.id) ? " selected" : ""}" data-id="${esc(s.id)}"
-        draggable="${!agentMode && !ui("Filter").value && !mult}" aria-pressed="${selected.has(s.id)}">
-        <span class="skills-list-line1"><span class="skills-list-name">${esc(s.name)}</span>
+      const info = agentMode
+        ? !s.enabled ? badge("已停用") : badge(s.links[agent].active ? "已配置" : "未启用", s.links[agent].active ? "ok" : "neutral")
+        : (s.enabled ? "" : badge("已停用")) + deploymentCount(s);
+      return `<button type="button" class="skills-list-row${selected.has(s.id) ? " selected" : ""}${s.enabled ? "" : " mcp-inactive"}" data-id="${esc(s.id)}"
+        draggable="${canDrag()}" aria-pressed="${selected.has(s.id)}">
+        <span class="skills-list-line1"><span class="skills-list-name" title="${esc(s.name)}">${esc(s.name)}</span>
           <span class="skills-ep-dots">${problem ? badge(problem, "warn") : ""}${info}</span></span>
         <span class="skills-list-desc">${esc([s.info.type, s.tags, s.description || s.info.address].filter(Boolean).join(" · "))}</span>
       </button>`;
@@ -95,6 +117,7 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
   }
   function renderDetail() {
     const s = current();
+    ui("DetailCard").hidden = !s;
     ui("Type").innerHTML = s ? badge(s.info.type === "http" ? "Streamable HTTP" : s.info.type) : "";
     if (!s) { ui("DetailBody").innerHTML = hint("选择服务器，查看连接配置和 Agent 分配"); return; }
     const buttons = agentMode ? "" : btn("edit", "编辑") + btn("pause", s.enabled ? "停用" : "恢复") + btn("remove", "删除", "btn-danger");
@@ -117,13 +140,17 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
         ${note(error || ep.path)}</div>${ctl}</div>`;
     }).join("");
     const result = results.get(s.id);
+    const disabled = !s.enabled ? 'disabled title="请先恢复服务器"' : busy || planning ? "disabled" : "";
+    const all = agentMode ? "" : `<span class="skills-batch-actions">
+      ${btn("deployAll", "全部部署", "btn-mini btn-accent", disabled)}
+      ${btn("withdrawAll", "全部解除", "btn-mini btn-warn", disabled)}</span>`;
     ui("DetailBody").innerHTML = `<div class="skills-detail-head"><div class="skills-detail-name">${esc(s.name)}</div>
       <div class="skills-detail-actions">${buttons}</div></div>
       <div class="skills-detail-desc">${esc([s.tags, s.description].filter(Boolean).join(" · "))}</div>
       <div class="mcp-summary">${note(s.info.type === "stdio" ? "启动命令" : "服务地址")}${esc(summary(s.info))}</div>
       <div class="skills-group-title-row">${result ? badge(status[result], result === "connected" ? "ok" : "warn") : note("尚未检测连接")}
         ${btn("test", "检测连接", "btn-mini", probeController ? "disabled" : "")}</div>
-      <div class="skills-group-title">配置到 Agent</div>${controls || hint("未检测到可用的 Agent")}
+      <div class="skills-group-title skills-group-title-row"><span>配置到 Agent</span>${all}</div>${controls || hint("未检测到可用的 Agent")}
       ${note(s.enabled ? "已配置表示已写入。运行中的客户端可能需要重新加载。" : "服务器已停用，恢复后按原分配重新写入。")}`;
   }
 
@@ -239,14 +266,42 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     const seq = ++epoch;
     try {
       const next = await api("GET", "/api/mcp/state");
-      if (seq === epoch) { data = next; render(); }
+      if (seq !== epoch) return;
+      data = next;
+      render(firstLoad);
+      firstLoad = false;
+      return true;
     } catch (e) { toast(message(e), true); }
   }
+  async function refreshList() {
+    const button = ui("Refresh"), list = ui("List");
+    if (busy || button.disabled) return;
+    const scrollTop = list.scrollTop;
+    button.disabled = true;
+    list.classList.add("is-blank");
+    try {
+      if (!await refresh()) return;
+      list.classList.remove("is-blank");
+      list.scrollTop = scrollTop;
+      if (!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches && visible().length) {
+        playSkillsListCascade(list, list.scrollTop);
+        await new Promise(resolve => setTimeout(resolve, cascadeDuration));
+      }
+    } finally {
+      list.classList.remove("is-blank");
+      button.disabled = false;
+    }
+  }
+
   async function change(action, payload) {
     if (busy) throw new Error("请等待当前操作完成");
     busy = true; epoch++;
     try {
-      data = await post(action, payload);
+      // Let the reordered DOM finish the same landing animation as presets.
+      const landed = action === "order" ? new Promise(resolve => setTimeout(resolve, 300)) : null;
+      const next = await post(action, payload);
+      if (landed) await landed;
+      data = next;
       if (data.focus) { ui("Filter").value = ""; select(data.focus); }
       if (action === "edit") results.delete(payload.id);
     } finally { busy = false; render(); }
@@ -271,6 +326,33 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     if (!enabled && ids.length === 1) return apply().catch(e => toast(message(e), true));
     dialog((enabled ? "配置到 " : "从以下 Agent 撤下 · ") + label(target),
       `<div>${esc(names.join("、"))}</div>${enabled ? esc(sensitive) : ""}`, enabled ? "写入配置" : "撤下", apply);
+  }
+  async function toggleAll(s, enabled) {
+    if (planning || agentMode || !s.enabled) return;
+    planning = true;
+    renderDetail();
+    try {
+      const request = { id: s.id, enabled };
+      const { targets, skipped, token } = await post("planAll", request);
+      if (current() !== s || agentMode || ui("View").hidden || $("skillsModal").classList.contains("show")) return;
+      const title = (enabled ? "全部部署" : "全部解除") + " · " + s.name;
+      const reasons = skipped.map(item => `<div class="skills-skill-row"><span>${esc(label(item.agent))}</span>
+        <span class="skills-detail-relpath">${esc(item.reason)}</span></div>`).join("");
+      const excluded = reasons ? `<div class="skills-group-title">跳过 ${skipped.length} 个 Agent</div>${reasons}` : "";
+      if (!targets.length) {
+        return showSkillsModal({ title, wide: true, hideCancel: true, confirmText: "关闭",
+          bodyHtml: note("没有需要更改的 Agent。") + excluded });
+      }
+      const action = enabled ? "部署" : "解除";
+      const description = enabled ? "将服务器部署到以下" : "将从以下";
+      dialog(title, `<div>${description} ${targets.length} 个 Agent${enabled ? "" : " 撤下服务器配置"}</div>
+        <div class="mcp-summary">${esc(targets.map(label).join("、"))}</div>
+        ${note(enabled ? sensitive : "仅撤下所列 Agent 的托管配置，保留服务器库中的定义。")}
+        ${excluded}`, "确认" + action, async () => {
+          await change("toggleAll", { ...request, token });
+          toast(enabled ? `已部署到 ${targets.length} 个 Agent` : `已从 ${targets.length} 个 Agent 撤下配置`);
+        });
+    } finally { planning = false; renderDetail(); }
   }
   function enable(ids, enabled) {
     dialog(enabled ? "恢复服务器" : "停用服务器", enabled ? esc(sensitive) : "从所有关联 Agent 撤下配置，保留分配关系。",
@@ -315,15 +397,41 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
   }
 
   function choose() {
-    const rows = data.servers.filter(s => !s.links[agent]?.enabled && s.enabled &&
-      !clientManaged(endpoint(agent), s.links[agent]?.key ?? s.name));
-    if (!rows.length) return toast("没有可添加的服务器");
-    dialog("添加到 " + label(agent), rows.map(s => `<label class="mcp-check"><input type="checkbox" name="mcpExisting" value="${esc(s.id)}">
-      ${esc(s.name)} · ${esc(summary(s.info))}</label>`).join("") + note(sensitive), "添加", () => {
-      const ids = [...document.querySelectorAll('[name="mcpExisting"]:checked')].map(b => b.value);
-      if (!ids.length) throw new Error("请至少选择一项");
-      return change("toggle", { ids, agent, enabled: true });
-    });
+    const target = agent;
+    const rows = data.servers.filter(s => !s.links[target]?.enabled && s.enabled &&
+      !clientManaged(endpoint(target), s.links[target]?.key ?? s.name));
+    const checked = new Set();
+    dialog("添加已有服务器", `<div>勾选要添加到「${esc(label(target))}」的服务器</div>
+      <input type="search" class="skills-path-input" id="mcpChooseFilter" placeholder="过滤名称 / 标签 / 描述…" aria-label="过滤已有服务器">
+      <div class="byok-import-groups" id="mcpChooseList"></div>${note(sensitive)}`,
+      "添加所选（0）", () => {
+        if (!checked.size) throw new Error("请至少选择一项");
+        return change("toggle", { ids: [...checked], agent: target, enabled: true });
+      });
+    const box = ui("ChooseList"), filter = ui("ChooseFilter");
+    const update = () => {
+      const button = $("skillsModalConfirmBtn");
+      button.textContent = `添加所选（${checked.size}）`;
+      button.disabled = !checked.size || busy;
+    };
+    function draw() {
+      const term = filter.value.trim().toLowerCase();
+      const shown = rows.filter(s => [s.name, s.tags, s.description].join(" ").toLowerCase().includes(term));
+      box.innerHTML = shown.map(s => `<label class="byok-import-row">
+        <input type="checkbox" value="${esc(s.id)}" ${checked.has(s.id) ? "checked" : ""}>
+        <span class="byok-import-row-main">${esc(s.name)} ${s.tags ? badge(s.tags) : ""}
+          <span class="skills-detail-relpath">${esc([s.description, summary(s.info)].filter(Boolean).join(" · "))}</span></span>
+        ${badge(s.info.type)}</label>`).join("") || hint(rows.length ? "没有匹配的服务器" : "没有可添加的服务器");
+      update();
+    }
+    box.onchange = e => {
+      const cb = e.target;
+      if (cb.checked) checked.add(cb.value);
+      else checked.delete(cb.value);
+      update();
+    };
+    filter.oninput = draw;
+    draw();
   }
   function importLocal(rows) {
     if (!rows.length) return toast("未发现可导入的本机配置");
@@ -487,17 +595,24 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
 
   ui("Mode").onclick = e => {
     const mode = e.target.closest("[data-mcp-mode]")?.dataset.mcpMode;
-    if (!mode) return;
-    agentMode = mode === "agents"; save("mode", mode); select(focus); render();
+    if (!mode || agentMode === (mode === "agents")) return;
+    agentMode = mode === "agents";
+    save("mode", mode);
+    render(!!focus);
   };
-  ui("Agent").onchange = e => { agent = e.target.value; save("agent", agent); select(null); render(); };
+  ui("Agent").onchange = e => {
+    agent = e.target.value;
+    save("agent", agent);
+    select(null);
+    render(true);
+  };
   ui("Fold").onclick = () => { expanded = !expanded; save("fold", expanded ? "open" : "closed"); renderIssues(); };
-  ui("Filter").oninput = render;
+  ui("Filter").oninput = () => render();
   ui("Add").onclick = () => agentMode ? choose() : editor();
-  ui("Refresh").onclick = refresh;
+  ui("Refresh").onclick = refreshList;
   ui("View").addEventListener("change", e => {
     const target = e.target.dataset.target;
-    if (target) toggle([focus], target, e.target.checked);
+    if (target) toggle([current().id], target, e.target.checked);
   });
   ui("View").addEventListener("click", e => {
     const b = e.target.closest("[data-act]");
@@ -506,11 +621,13 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     switch (b.dataset.act) {
       case "edit": return edit(s);
       case "remove": return remove([s.id]);
-      case "removeMany": return remove([...selected]);
+      case "removeMany": return remove(selectedIds());
       case "pause": return enable([s.id], !s.enabled);
-      case "pauseMany": return enable([...selected], false);
-      case "resumeMany": return enable([...selected], true);
-      case "disableMany": return toggle([...selected], agent, false);
+      case "pauseMany": return enable(selectedIds(), false);
+      case "resumeMany": return enable(selectedIds(), true);
+      case "disableMany": return toggle(selectedIds(), agent, false);
+      case "deployAll":
+      case "withdrawAll": return toggleAll(s, b.dataset.act === "deployAll").catch(err => toast(message(err), true));
       case "diff": return diff(s, b.dataset.ep).catch(err => toast(message(err), true));
       case "import": return importLocal(data.local.filter(r => r.agent === b.dataset.ep && r.name === s.name));
       case "test": return confirmTest(s).catch(err => toast(message(err), true));
@@ -519,23 +636,31 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
   const list = ui("List");
   list.onclick = e => {
     const id = e.target.closest("[data-id]")?.dataset.id;
-    if (!id) return;
-    if (e.ctrlKey || e.metaKey) {
-      if (selected.has(id)) selected.delete(id);
-      else selected.add(id);
-      focus = [...selected].at(-1);
-    } else select(id);
+    const multi = e.ctrlKey || e.metaKey;
+    if (!id) select(null);
+    else if (multi) {
+      if (selected.delete(id)) {
+        if (focus === id) focus = [...selected].at(-1);
+      } else {
+        selected.add(id);
+        focus = id;
+      }
+    } else select(selectedIds().length === 1 && selected.has(id) ? null : id);
     render();
-    list.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
-    if (selected.size === 1) revealStackedDetail("mcpDetailBody");
+    if (id) {
+      const clicked = [...list.querySelectorAll("[data-id]")].find(row => row.dataset.id === id);
+      clicked?.focus({ preventScroll: true });
+      if (!multi && focus === id) revealStackedDetail("mcpDetailBody");
+    }
   };
   list.oncontextmenu = e => {
+    hideSkillsContextMenu();
     const id = e.target.closest("[data-id]")?.dataset.id;
     if (!id) return;
     e.preventDefault();
     if (!selected.has(id)) select(id);
     focus = id; render();
-    const ids = [...selected], s = current();
+    const ids = selectedIds(), s = current();
     const actions = agentMode ? [
       { label: "启用", fn: () => toggle(ids, agent, true) },
       { label: "停用", fn: () => toggle(ids, agent, false) },
@@ -547,35 +672,22 @@ window.createMcpTab = function createMcpTab({ api, toast, escapeHtml: esc, showS
     ];
     popSkillsContextMenu(e.clientX, e.clientY, ids.length === 1 ? s.name : "已选 " + ids.length + " 项", actions);
   };
-  list.onkeydown = e => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-      e.preventDefault(); visible().forEach(s => selected.add(s.id)); render();
+  list.addEventListener("scroll", hideSkillsContextMenu);
+  document.addEventListener("keydown", e => {
+    if (ui("View").hidden || $("skillsModal").classList.contains("show")) return;
+    if (e.key === "Escape") {
+      if ($("skillsCtxMenu")) { hideSkillsContextMenu(); e.preventDefault(); }
+      else if (selected.size) { select(null); render(); }
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+      if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+      e.preventDefault();
+      selected.clear();
+      visible().forEach(s => selected.add(s.id));
+      render();
     }
-  };
-  const clearDrag = () => list.querySelectorAll("[data-id]").forEach(el => el.classList.remove("mcp-drop", "mcp-drop-after"));
-  list.ondragstart = e => {
-    const row = e.target.closest('[draggable="true"]');
-    if (!row) return e.preventDefault();
-    dragging = row.dataset.id;
-    e.dataTransfer.setData("text/plain", dragging);
-    e.dataTransfer.effectAllowed = "move";
-  };
-  const after = (e, row) => e.clientY > row.getBoundingClientRect().top + row.offsetHeight / 2;
-  list.ondragover = e => {
-    const row = e.target.closest("[data-id]");
-    if (!dragging || !row) return;
-    e.preventDefault(); clearDrag();
-    row.classList.add(after(e, row) ? "mcp-drop-after" : "mcp-drop");
-  };
-  list.ondragend = () => { dragging = null; clearDrag(); };
-  list.ondrop = e => {
-    const row = e.target.closest("[data-id]");
-    if (!dragging || !row || row.dataset.id === dragging) return;
-    e.preventDefault();
-    const ids = data.servers.map(s => s.id).filter(id => id !== dragging);
-    ids.splice(ids.indexOf(row.dataset.id) + Number(after(e, row)), 0, dragging);
-    select(dragging); dragging = null; clearDrag();
+  });
+  initManagementListDrag(list, "data-id", canDrag, ids => {
     change("order", { ids }).catch(err => toast(message(err), true));
-  };
-  return { refresh, leave() { probeController?.abort(); } };
+  });
+  return { refresh, leave() { probeController?.abort(); hideSkillsContextMenu(); } };
 };

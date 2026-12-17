@@ -2912,7 +2912,12 @@
   .skills-col .panel-card:has(> :is(#skillsDetailBody, #presetsDetailBody, #mcpDetailBody, #storeDetailBody)) { scroll-margin-top: 64px; }
   .mcp-seg { display: flex; width: 100%; }
   .mcp-seg .seg-switch-btn { flex: 1; }
-  #mcpAgentRow { margin-top: 10px; }
+  .mcp-list-head { gap: 8px; flex-wrap: wrap; }
+  #mcpAgentRow { flex: 1 1 120px; justify-content: flex-end; margin-right: 0; }
+  #mcpAgent { min-width: 0; max-width: 140px; }
+  #mcpDetailBody .skills-group-title-row { flex-wrap: wrap; gap: 6px; }
+  #mcpSelection { margin-bottom: 10px; }
+  #mcpChooseList .skills-detail-relpath { display: block; }
   #mcpFilter { margin: 10px 0; width: 100%; box-sizing: border-box; }
   #mcpList .skills-list-row {
     flex: 0 0 auto; width: 100%; appearance: none;
@@ -2920,14 +2925,14 @@
     border-right: 0; border-bottom: 0; border-radius: 0;
   }
   #mcpList .skills-list-row:not(.selected):hover { background-color: var(--surface-hover); }
-  #mcpList .mcp-drop { box-shadow: inset 0 2px var(--accent); }
-  #mcpList .mcp-drop-after { box-shadow: inset 0 -2px var(--accent); }
+  #mcpList .skills-list-desc { display: block; }
+  #mcpList .mcp-inactive:not(.preset-row-dragging) { opacity: 0.55; }
   #mcpView .skills-ep-dots { flex-wrap: wrap; justify-content: flex-end; }
   #mcpView .skills-detail-relpath { color: var(--text-3); }
   #mcpView .skills-skill-name { white-space: normal; overflow-wrap: anywhere; }
   .mcp-summary { padding: 10px 12px; margin: 12px 0; background: var(--surface-sunken); border: 1px solid var(--border); border-radius: 8px; font: 12px/1.6 var(--font-mono); overflow-wrap: anywhere; }
   .mcp-stack { display: grid; gap: 12px; }
-  .mcp-stack label { display: grid; gap: 5px; min-width: 0; }
+  .mcp-stack label:not(.byok-import-row, .mcp-check) { display: grid; gap: 5px; min-width: 0; }
   .mcp-stack :is(input:not([type=checkbox]), textarea, select) { width: 100%; box-sizing: border-box; min-width: 0; }
   .mcp-stack textarea { resize: vertical; min-height: 62px; white-space: pre; font: 12px/1.5 var(--font-mono); }
   .mcp-stack .mcp-check { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
@@ -3033,11 +3038,11 @@
 
   /* 列表拖拽重排（渠道列表 / 预设列表同款）：拖动中列表静止——被拖行原地做空位占位
      （accent 虚线内描边），指示线绝对定位、槽间瞬移；松手一次性 FLIP 重排，落位行描边闪烁 */
-  #storeList, #presetsList { position: relative; }
+  #mcpList, #storeList, #presetsList { position: relative; }
   .skills-list-row[draggable="true"] { cursor: grab; }
   .store-row-dragging, .preset-row-dragging {
     opacity: 0.3;
-    box-shadow: inset 0 0 0 1.5px dashed var(--store-drag-accent);
+    outline: 1.5px dashed var(--store-drag-accent); outline-offset: -2px;
   }
   .store-drop-indicator, .preset-drop-indicator {
     position: absolute; left: 6px; right: 6px; top: 0; z-index: 2;
