@@ -3650,14 +3650,12 @@
   .route-cand-col { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .mapping-caption { display: flex; gap: 6px; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 8px; }
   .mapping-caption span { font-weight: 400; color: var(--text-3); }
-  .mapping-remove, .mapping-pick {
+  .mapping-remove {
     color: var(--text-3); background: transparent; border: none; flex-shrink: 0; cursor: pointer;
     border-radius: 4px; font-size: 16px; line-height: 22px; width: 22px; padding: 0;
   }
   .mapping-remove { position: absolute; top: 50%; right: 6px; transform: translateY(-50%); }
   .mapping-remove:hover { color: var(--danger); background: var(--surface-hover); }
-  .mapping-pick { color: var(--accent); }
-  .mapping-pick:disabled { cursor: default; color: var(--text-3); }
   .mapping-missing { color: var(--danger); }
   .route-cand-row.is-added select { opacity: 1; }
   .route-cands-tip { font-size: 11.5px; color: var(--text-3); margin-bottom: 6px; }
@@ -3671,7 +3669,7 @@
   .route-cand-row.is-added:hover { background: transparent; }
   .route-cand-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text); }
   .route-cand-id { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); max-width: 20%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
-  .route-cand-row select.store-form-input { width: 41%; flex-shrink: 0; padding: 4px 8px; }
+  .route-cand-row select.store-form-input { width: 150px; flex-shrink: 0; padding: 4px 8px; }
   @media (max-width: 760px) {
     .route-modal-overlay .modal-card { padding: 14px; }
     .route-cand-id { display: none; }

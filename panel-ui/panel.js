@@ -22920,7 +22920,6 @@ async function api(method, path, body, signal) {
               ${models.map((m) => `<option value="${escapeHtml(m)}"${m === sel ? " selected" : ""}>${escapeHtml(m)}</option>`).join("")}
             </select>`
           : `<select class="store-form-input" disabled><option>无可选模型</option></select>`}
-        <button type="button" class="mapping-pick" aria-label="添加 ${escapeHtml(c.name)} ${escapeHtml(sel)}"${added || full || !models.length ? " disabled" : ""}>${added ? "✓" : "＋"}</button>
       </div>`;
     }).join("") : `<div class="route-cand-row" style="cursor:default;"><span class="route-cand-name" style="color:var(--text-4);">暂无渠道/号池，请先在「渠道管理」新增渠道</span></div>`;
     $("routeChainBody").innerHTML = `
