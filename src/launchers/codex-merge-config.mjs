@@ -48,18 +48,10 @@
 // whichever channel the selector happened to point at. The relay strips the
 // prefix at its entry and routes by it, so picking a model picks the channel.
 //
-// Credential channel & login flag: every managed table carries the relay token
-// twice — the http_headers.Authorization literal older codex builds read, and
-// the experimental_bearer_token field newer builds prefer; both carry the same
-// relay credential, so neither is ever "deduplicated" away. requires_openai_auth
-// is recomputed on every write from the SHAPE of auth.json next to config.toml
-// (hasOfficialLoginShape): codex 0.149+ treats the flag as its login-state
-// switch (false + a ChatGPT login on disk = logged out: account hidden, tokens
-// never refreshed) while it never decides request credentials — env_key /
-// experimental_bearer_token beat the auth.json fallback either way. The shape
-// probe is fail-open and strictly boolean: no token value is ever read out,
-// cached, compared or logged, and an unreadable file simply means the key is
-// not written.
+// Managed providers authenticate only to the relay. Leave requires_openai_auth
+// at its default (false): enabling it makes Codex wait for official workspace
+// discovery at startup even with a relay token. Native login remains in
+// Codex's own auth.json for direct mode; the writer never needs to read it.
 //
 // Official (direct) mode: when the live model_provider points at a codex
 // built-in provider id (openai/ollama/lmstudio/bedrock) or is absent while
@@ -134,44 +126,6 @@ function tomlString(value) {
 export function codexConfigPath(base = process.env) {
   base = guardedClientEnv(base);
   return join(base.USERPROFILE ?? "", ".codex", "config.toml");
-}
-
-// auth.json — codex's official-login credential file — always sits next to
-// config.toml in codex's own layout. Derived from the caller-injected
-// configPath (tests point it at temp dirs); the writer never resolves a home
-// of its own for this.
-export function codexAuthJsonPath(configPath) {
-  return join(dirname(configPath), "auth.json");
-}
-
-// Shape-only probe of the official login, recomputed on every write.
-// Fail-open by design: anything unreadable, unparseable or unshaped reads as
-// "no official login on disk", so a broken probe can never lock a real login
-// out of the login-state flag. Rules run in order and stop at the first hit:
-// missing file, read or parse error, or a null/array/non-object root → false;
-// auth_mode "chatgpt" → true; a non-empty OPENAI_API_KEY string → true; a
-// non-null tokens object carrying non-empty id_token, access_token and
-// refresh_token strings → true; everything else (tokens three-shy-of-a-set,
-// empty strings, non-object tokens, other auth_mode values) → false. Only the
-// boolean ever leaves this function: field values are never returned, cached,
-// compared or logged, and no JWT structure or expiry is inspected.
-export function hasOfficialLoginShape(authPath) {
-  let parsed;
-  try {
-    if (!existsSync(authPath)) return false;
-    parsed = JSON.parse(readFileSync(authPath, "utf8"));
-  } catch {
-    return false;
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  if (parsed.auth_mode === "chatgpt") return true;
-  if (typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0) return true;
-  const tokens = parsed.tokens;
-  if (tokens !== null && typeof tokens === "object") {
-    const loginKeys = ["id_token", "access_token", "refresh_token"];
-    if (loginKeys.every((key) => typeof tokens[key] === "string" && tokens[key].length > 0)) return true;
-  }
-  return false;
 }
 
 // Codex 聚合供应商的地址段固定为保留名 "auto"（relay 在 openai-path.mjs 认领
@@ -461,19 +415,11 @@ function anchorDefaultModelProvider(head, managed, aggregateKey) {
 // routing) name a different relay URL segment than their own id; real channels
 // never set baseUrlSegment.
 //
-// options ({ requiresOpenAIAuth = false, dormant = false }):
-//   - requiresOpenAIAuth adds `requires_openai_auth = true`, computed per
-//     write from the official login shape on disk (hasOfficialLoginShape);
-//     otherwise the key is not written at all, and a stale true from a
-//     previous block disappears with the wholesale regeneration.
-//   - dormant renders the credential-free form for official (direct) mode:
-//     no Authorization header, no experimental_bearer_token, no
-//     requires_openai_auth. The table itself stays — codex buckets sessions
-//     by provider id, so deleting it would break old sessions' resume.
+// In direct mode, dormant tables omit both relay credentials but keep the
+// provider ids Codex uses to resume old sessions.
 // An empty managedProviders set degenerates to the marker-only block in both
 // forms (the uninstall/clean-out shape).
-export function buildCodexManagedToml(managedProviders, port, token, options = {}) {
-  const { requiresOpenAIAuth = false, dormant = false } = options;
+export function buildCodexManagedToml(managedProviders, port, token, { dormant = false } = {}) {
   const lines = [MANAGED_BEGIN, "# OpenAI Responses API channels routed through the local Anyswitch relay.", ""];
   const managed = [];
 
@@ -491,7 +437,6 @@ export function buildCodexManagedToml(managedProviders, port, token, options = {
       // whichever wins, the credential points at the relay. Never
       // "deduplicate" one of the two away.
       lines.push(`experimental_bearer_token = ${tomlString(token)}`);
-      if (requiresOpenAIAuth) lines.push(`requires_openai_auth = true`);
     }
     lines.push(dormant
       ? `http_headers = { "x-agent-id" = ${tomlString(CODEX_AGENT_ID)} }`
@@ -670,7 +615,7 @@ function collapseTopLevelBlankRun(text) {
   return [...lines.slice(0, runStart), "", ...lines.slice(firstTable)].join("\n");
 }
 
-export function mergeCodexConfigToml(existingText, managedProviders, port, token, autoChannel = null, catalogTemplate = null, effortCatalog = null, officialLoginPresent = false) {
+export function mergeCodexConfigToml(existingText, managedProviders, port, token, autoChannel = null, catalogTemplate = null, effortCatalog = null) {
   // Official (direct) mode is judged on the raw text, before any strip — the
   // legacy openai_base_url residue must stay visible to the detector.
   const official = detectCodexOfficialMode(existingText ?? "");
@@ -681,11 +626,7 @@ export function mergeCodexConfigToml(existingText, managedProviders, port, token
   // it does not sit on "auto", and the anchor/protect passes below locate its
   // table by this key instead of assuming AUTO_CHANNEL_KEY.
   const aggregateKey = Object.keys(providers).find((key) => isAggregatePlaceholder(providers[key])) ?? null;
-  // Dormant tables in official mode; otherwise the bearer channel plus the
-  // per-write login-shape flag.
-  const { text: managedText, managed } = official
-    ? buildCodexManagedToml(providers, port, token, { dormant: true })
-    : buildCodexManagedToml(providers, port, token, { requiresOpenAIAuth: officialLoginPresent });
+  const { text: managedText, managed } = buildCodexManagedToml(providers, port, token, { dormant: official });
   // The catalog pointer is regenerated from the same channel view as the
   // provider tables. A null catalogTemplate (asset unreadable) keeps the
   // feature off: our stale pointer is stripped and no fresh one is written.
@@ -820,16 +761,9 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
   const effectiveCatalog = (effortsEnabled ?? effortSupplementEnabled(sidecarRoot))
     ? (catalog ?? catalogForRoot(sidecarRoot))
     : null;
-  // The login-state flag is recomputed from auth.json's shape on every write,
-  // and only when there is a managed channel to render: the no-op path above
-  // and the uninstall path (empty managed set, no auto channel) never touch
-  // auth.json. Shape-only and fail-open — see hasOfficialLoginShape.
-  const officialLoginPresent = (Object.keys(managedProviders).length > 0 || autoChannel)
-    ? hasOfficialLoginShape(codexAuthJsonPath(configPath))
-    : false;
   let merged;
   try {
-    merged = mergeCodexConfigToml(existing, managedProviders, port, token, autoChannel, catalogTemplate, effectiveCatalog, officialLoginPresent);
+    merged = mergeCodexConfigToml(existing, managedProviders, port, token, autoChannel, catalogTemplate, effectiveCatalog);
   } catch (error) {
     if (error?.code === "UNPARSEABLE_CODEX_CONFIG") {
       return { ok: false, unchanged: true, reason: error.message, catalog: untouchedCatalog() };
