@@ -308,8 +308,7 @@
   box-shadow: var(--accent-glow), inset 0 1px 0 var(--brand-hl);
 }
 
-/* 版本标签 / 头部信息 pill / 会话 tag：胶囊化 */
-:scope:scope .meta-pill,
+/* 会话 tag：胶囊化 */
 :scope:scope .tag-bubble {
   border-radius: 999px;
 }

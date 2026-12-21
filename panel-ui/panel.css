@@ -1599,6 +1599,10 @@
   /* 卡头留品牌与端点名，但徽标、折叠钮、实例计数都是数据位：visibility 而非 display，
      加载完不会因为标题换行而整屏跳一次。 */
   html[data-board="pending"] .agent-cards-container .agent-actions { visibility: hidden; }
+  /* 模型配置来自独立的状态请求。遥测尚未就绪时也能撤回接管，提交中保留按钮。 */
+  html[data-board="pending"] .agent-cards-container .agent-mode:is(:has(button:enabled), [aria-busy="true"]) {
+    visibility: visible;
+  }
 
   /* 运行日志区同帧纳入 pending。静态默认是零内容的空标题栏，加载那一帧整区读作
      「没有日志」；补三条 shimmer 卡作叠卡剪影，层位/缩放/左右让槽与真叠卡同一组

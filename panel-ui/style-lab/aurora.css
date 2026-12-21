@@ -7,7 +7,7 @@
 
    布局级覆盖清单（契约放宽项，全部 scoped 于本主题选择器下）：
    1. --radius-sm/md/lg 放大至 10/14/20（基座基准 6/8/12）；
-   2. .badge / .toast / .meta-pill / .tag-bubble
+   2. .badge / .toast / .tag-bubble
       胶囊化（border-radius: 999px）；
    3. 辉光阴影：--accent-glow、卡片 hover，
       box-shadow 偏移/扩散大于基座基准（不占布局空间）；
@@ -361,16 +361,9 @@
   box-shadow: var(--accent-glow), inset 0 1px 0 var(--brand-hl);
 }
 
-/* 版本标签 / 头部信息 pill / 会话 tag：胶囊化 + 玻璃底 */
-:scope:scope .meta-pill,
+/* 会话 tag：胶囊化 */
 :scope:scope .tag-bubble {
   border-radius: 999px;
-}
-:scope:scope .meta-pill {
-  background: var(--surface-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-xs), inset 0 1px 0 var(--hl-inset);
 }
 
 /* 卡片：玻璃面 + 顶部 1px 极光 hairline + 柔散阴影 */
