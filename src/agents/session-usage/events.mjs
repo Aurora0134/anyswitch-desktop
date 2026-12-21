@@ -40,7 +40,26 @@ function codexTokens(u) {
   return tokens(u.input_tokens, u.output_tokens, u.cached_input_tokens, u.cache_write_input_tokens, false, u.total_tokens);
 }
 
-function codex(record, state, put) {
+function millis(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function elapsed(start, end) {
+  return start && end ? millis(end - start) : null;
+}
+
+// A completed turn can span many tool calls. Attach its measurements to
+// the last usage record, never turn the whole interval into generation TPS.
+function finishTurn(state, annotate, id, duration, firstToken) {
+  const turn = state.turn;
+  state.turn = null;
+  if (!turn?.rid || (turn.id && turn.id !== id)) return;
+  const ttftMs = millis(firstToken);
+  const durationMs = millis(duration);
+  if (ttftMs != null || durationMs != null) annotate?.(turn.rid, { ttftMs, durationMs });
+}
+
+function codex(record, state, put, annotate) {
   const { type, payload: p, timestamp } = record;
   if (!p) return;
   const ts = parseTimestampMs(timestamp);
@@ -55,6 +74,11 @@ function codex(record, state, put) {
     return;
   }
   if (type === "turn_context") state.model = label(p.model) ?? state.model;
+  if (type === "event_msg" && p.type === "task_started") state.turn = { id: p.turn_id && digest(p.turn_id) };
+  if (type === "event_msg" && p.type === "task_complete") {
+    finishTurn(state, annotate, p.turn_id && digest(p.turn_id), p.duration_ms, p.time_to_first_token_ms);
+    return;
+  }
   if (type === "event_msg" && p.type === "thread_settings_applied") {
     const settings = p.thread_settings;
     if (settings?.model_provider_id) state.managed = managed(settings.model_provider_id);
@@ -66,7 +90,8 @@ function codex(record, state, put) {
     if (state.forkTime && ts < state.forkTime) return;
     const model = label(p.model) ?? state.model;
     if (state.managed || managed(model)) return;
-    put(p.response_id || [state.thread, ts, usage], ts, model, usage, p.thread_id);
+    const rid = put(p.response_id || [state.thread, ts, usage], ts, model, usage, p.thread_id);
+    state.turn = { rid, id: p.turn_id ? digest(p.turn_id) : state.turn?.id };
     return;
   }
   if (type !== "event_msg" || p.type !== "token_count" || !p.info) return;
@@ -88,7 +113,8 @@ function codex(record, state, put) {
       current.cached == null ? null : current.cached - (prev?.cached ?? 0), 0, false);
   }
   if (!usage || paired === digest(usage.prompt, usage.completion) || (state.forkTime && ts < state.forkTime) || state.managed) return;
-  put([state.thread, ts, signature], ts, p.info.model ?? state.model, usage);
+  const rid = put([state.thread, ts, signature], ts, p.info.model ?? state.model, usage);
+  state.turn = { rid, id: state.turn?.id };
 }
 
 function kimi(record, state, put) {
@@ -108,31 +134,55 @@ function kimi(record, state, put) {
   if (step) state.pending = null;
   if (!u) return;
   const model = meta.model?.model ?? meta.model ?? (pending?.key === digest(u) ? pending.model : null);
-  if (managedProvider(meta.model?.provider) || /^_[\w.-]+\//.test(model)) return;
-  put(meta.messageId || meta.uuid, time, model, tokens(u.inputOther, u.output, u.inputCacheRead, u.inputCacheCreation));
+  const id = meta.messageId || meta.uuid;
+  // A later message projection can lose its step's provider marker. Keep
+  // only the pending ID digests across scans, not the messages or providers.
+  if (managedProvider(meta.model?.provider) || /^_[\w.-]+\//.test(model)) {
+    if (step && id) (state.managedSteps ??= {})[digest(id)] = true;
+    return;
+  }
+  const key = projected && id && state.managedSteps ? digest(id) : null;
+  const managedProjection = key && state.managedSteps[key];
+  if (managedProjection) delete state.managedSteps[key];
+  // Kimi's stream duration excludes the wait for the first token.
+  const ttftMs = millis(meta.llmFirstTokenLatencyMs);
+  const genDurationMs = millis(meta.llmStreamDurationMs);
+  const durationMs = ttftMs != null && genDurationMs != null ? ttftMs + genDurationMs : null;
+  put(id, time, model, tokens(u.inputOther, u.output, u.inputCacheRead, u.inputCacheCreation),
+    null, { ttftMs, genDurationMs, durationMs }, managedProjection);
 }
 
 // State survives complete-line boundaries, including the gap between a usage
 // record and its token_count, or between a Kimi model announcement and step.end.
-export function parseUsage(agent, r, state, emit) {
+export function parseUsage(agent, r, state, emit, annotate) {
   if (!r || typeof r !== "object") return;
-  function put(id, time, model, usage, thread, group = false) {
+  function put(id, time, model, usage, thread, timing, managedProjection) {
     const ts = parseTimestampMs(time);
     if (!ts || managed(model) || !(usage.prompt + usage.completion > 0)) return;
     const session = thread ? digest(thread) : state.thread;
     const rid = digest(agent, id || [session, ts, model, usage]);
-    emit({ rid, agentId: agent, ts, model: label(model), ...usage, session, group });
+    const row = { rid, agentId: agent, ts, model: label(model), ...usage, session, group: agent === "grok" };
+    if (managedProjection) row.managedProjection = true;
+    if (timing && Object.values(timing).some(v => v != null)) row.timing = timing;
+    emit(row);
+    return rid;
   }
   switch (agent) {
-    case "codex": return codex(r, state, put);
+    case "codex": return codex(r, state, put, annotate);
     case "kimi": return kimi(r, state, put);
     case "claude":
     case "qoder": {
+      if (agent === "claude" && r.type === "system" && r.subtype === "turn_duration") {
+        finishTurn(state, annotate, r.sessionId && digest(r.sessionId), r.durationMs);
+        return;
+      }
+      if (agent === "claude" && r.type === "user") state.turn = null;
       const m = r.message;
       const u = m?.usage;
       if (r.type !== "assistant" || r.isApiErrorMessage || !u || m.model === "<synthetic>") return;
-      put(m.id || r.requestId || r.uuid, r.timestamp, m.model,
+      const rid = put(m.id || r.requestId || r.uuid, r.timestamp, m.model,
         tokens(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens), r.sessionId);
+      if (agent === "claude") state.turn = { rid, id: r.sessionId && digest(r.sessionId) };
       break;
     }
     case "pi": {
@@ -158,12 +208,24 @@ export function parseUsage(agent, r, state, emit) {
     }
     case "dsh": {
       const d = r.data;
+      if (r.type === "step/start" && Number.isInteger(d?.turn) && Number.isInteger(d.step)) {
+        state.step = { turn: d.turn, step: d.step, start: parseTimestampMs(r.time) };
+      }
+      if (r.type === "assistant/attempt" || r.type === "llm/retry") state.step = null;
       const u = d?.usage;
       if (!["assistant/message", "compaction/summary"].includes(r.type) || !u) return;
       const source = d.message?.source ?? d;
       if (managedProvider(source.provider)) return;
+      let timing;
+      if (r.type === "assistant/message" && Array.isArray(d.stream)) {
+        const start = state.step && state.step.turn === d.turn && state.step.step === d.step ? state.step.start : null;
+        const first = parseTimestampMs(d.stream[0]?.time);
+        const last = parseTimestampMs(d.stream.at(-1)?.time);
+        timing = { ttftMs: elapsed(start, first), genDurationMs: elapsed(first, last), durationMs: elapsed(start, last) };
+        state.step = null;
+      }
       put(d.message?.id || d.compactionId, r.time, source.model,
-        tokens(u.inputTokens, u.outputTokens, u.cacheReadTokens, u.cacheWriteTokens, true, u.totalTokens));
+        tokens(u.inputTokens, u.outputTokens, u.cacheReadTokens, u.cacheWriteTokens, true, u.totalTokens), null, timing);
       break;
     }
     case "grok": {
@@ -175,7 +237,7 @@ export function parseUsage(agent, r, state, emit) {
       for (const [model, item] of models) {
         if (!item) continue;
         put([state.thread, update.prompt_id || r.timestamp, model], r.timestamp, model,
-          tokens(item.inputTokens, item.outputTokens, item.cachedReadTokens, 0, false, item.totalTokens), null, true);
+          tokens(item.inputTokens, item.outputTokens, item.cachedReadTokens, 0, false, item.totalTokens));
       }
       break;
     }
@@ -186,14 +248,19 @@ export function parseUsage(agent, r, state, emit) {
       if (r.type === "compaction" ? !["completed", "failed"].includes(m.status)
         : (r.type ?? m.role) !== "assistant" || !m.time?.completed) return;
       put(r.id, m.time?.completed ?? m.time?.created ?? r.time_created, m.modelID ?? m.model?.id ?? m.model,
-        tokens(u.input, count(u.output) + count(u.reasoning), u.cache?.read, u.cache?.write), r.session_id);
+        tokens(u.input, count(u.output) + count(u.reasoning), u.cache?.read, u.cache?.write), r.session_id,
+        { durationMs: elapsed(parseTimestampMs(m.time?.created), parseTimestampMs(m.time?.completed)) });
       break;
     }
     case "zcode": {
       if (["running", "cancelled", "canceled"].includes(r.status) || r.cancelled_by_user || managedProvider(r.provider_id)) return;
       const started = parseTimestampMs(r.started_at);
+      const durationMs = millis(r.duration_ms) ?? elapsed(started, parseTimestampMs(r.completed_at));
+      const ttftMs = millis(r.time_to_first_token_ms) ?? elapsed(started, parseTimestampMs(r.first_token_at));
+      const genDurationMs = durationMs != null && ttftMs != null ? millis(durationMs - ttftMs) : null;
       put(r.id, r.completed_at || (started && started + count(r.duration_ms)), r.model_id,
-        tokens(r.input_tokens, r.output_tokens, r.cache_read_input_tokens, r.cache_creation_input_tokens, false), r.session_id);
+        tokens(r.input_tokens, r.output_tokens, r.cache_read_input_tokens, r.cache_creation_input_tokens, false), r.session_id,
+        { ttftMs, genDurationMs, durationMs });
       break;
     }
     case "mcode": {

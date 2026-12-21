@@ -8,10 +8,6 @@
   // 基础状态与工具
   // ═══════════════════════════════════════════════
   const API_BASE = window.location.origin + "/panel";
-  // 常驻 relay 的端口（后端唯一真源在 openai-server.mjs 的 DEFAULT_RELAY_PORT，
-  // 浏览器脚本无法 import，此镜像由 relay-port-consistency.test.mjs 互钉）。
-  const RELAY_PORT = 47921;
-  let activeRelayPort = RELAY_PORT;
   let agentsInFlight = false;
   // 在飞刷新共用的完成信号：展开补行要等这一帧落地，而不是被守卫吞掉。
   let agentsRefreshPromise = null;
@@ -378,7 +374,6 @@ async function api(method, path, body, signal) {
     if (typeof initTerminalHostControls === "function") initTerminalHostControls();
     if (typeof initRailCollapse === "function") initRailCollapse();
     if (typeof initTerminalRail === "function") initTerminalRail();
-    initModelTakeover();
     initPanelRecovery();
     if (typeof window.createMcpTab === "function") {
       mcpTab = window.createMcpTab({
@@ -625,52 +620,6 @@ async function api(method, path, body, signal) {
   // 分发与去抖共用上面那一个口。
   window.addEventListener("focus", refreshDockedView);
 
-  // relay 状态 → 顶栏与侧栏的呈现。抽成纯函数是为了这段判断能在测试里真跑一遍，
-  // 而不是只对源码做正则断言。
-  //
-  // 进程在运行时，仍可因连续转发失败显示「服务异常」。
-  function relayStatusPresentation(relay, defaultPort) {
-    const port = relay.port || defaultPort;
-    if (relay.status === "running" && relay.degraded === true) {
-      return {
-        dotClass: "pulse-dot stopped",
-        statusText: `Relay 服务异常 (${port})`,
-        badgeClass: "badge badge-warn",
-        badgeText: "服务异常",
-      };
-    }
-    if (relay.status === "running") {
-      return {
-        dotClass: "pulse-dot running",
-        statusText: `Relay 运行中 (${port})`,
-        badgeClass: "badge badge-ok",
-        badgeText: "运行正常",
-      };
-    }
-    if (relay.status === "starting") {
-      return {
-        dotClass: "pulse-dot starting",
-        statusText: "Relay 启动中...",
-        badgeClass: "badge badge-warn",
-        badgeText: "启动中",
-      };
-    }
-    if (relay.status === "stopped") {
-      return {
-        dotClass: "pulse-dot stopped",
-        statusText: "Relay 已停止",
-        badgeClass: "badge badge-danger",
-        badgeText: "已停止",
-      };
-    }
-    return {
-      dotClass: "pulse-dot",
-      statusText: "Relay 状态未知",
-      badgeClass: "badge badge-neutral",
-      badgeText: "状态未知",
-    };
-  }
-
   const RELAY_STATUS_GRACE_MS = 5_000;
   const PANEL_STATUS_TIMEOUT_MS = 8_000;
   let statusRequestId = 0;
@@ -703,103 +652,13 @@ async function api(method, path, body, signal) {
       : { status: "unknown" });
     const now = Date.now();
     const confirmed = ["running", "starting", "stopped"].includes(relay.status);
-    updateModelTakeover(res, requestId);
     if (confirmed) lastConfirmedRelayAt = now;
     else if (lastConfirmedRelayAt !== null && now - lastConfirmedRelayAt < RELAY_STATUS_GRACE_MS) return;
 
-    activeRelayPort = relay.port || res?.port || RELAY_PORT;
-    const presentation = relayStatusPresentation(relay, activeRelayPort);
-    $("topDot").className = presentation.dotClass;
-    $("topRelayStatus").textContent = presentation.statusText;
-    $("sbStateBadge").className = presentation.badgeClass;
-    $("sbStateBadge").textContent = presentation.badgeText;
-    if (res) $("sbHost").textContent = `127.0.0.1:${relay.port || activeRelayPort}`;
-    $("serviceCard").removeAttribute("data-pending");
-    const startedAt = relay.startTime ?? res?.startTime;
-    $("sbUptime").textContent = relay.status === "running" && startedAt
-      ? formatDurationSeconds(now - startedAt) : "-";
+    agentBoard.updateStatus(res, relay, requestId);
   }
 
-  // 端点卡排序语义：三段分层——「生成中」的卡在顶层；待命超过 STANDBY_SINK_MS
-  // 的已启动卡掉到待命层（生成中卡下方、未启动卡之上），刚生成完（待命 ≤ 宽
-  // 限期）的卡留在顶层防请求间隙抖动；恢复生成中立即回顶；未启动的卡垫底。
-  // 层内保持基准顺序。「生成中」判定与卡片状态徽标同口径
-  // （聚合卡看 metrics.activeRequests，claude 看任一 session 在途）。
-  // 待命时长锚定端点最近活动时间（聚合卡=全局汇总 lastSeen，claude=各
-  // session lastSeen 最大值）而非面板观测起点——页签隐藏后回看板，长待命卡
-  // 立即就位，不用再等一个宽限期；从未有过活动的卡（锚点缺失）按启动状态
-  // 归层（已启动入待命层，未启动垫底）。
-  // 顺序没变就不动 DOM，避免每秒轮询重排抖动、打断点击。
-  // 这套分层只有取到 /api/agents 才算得出来，晚于首绘；刷新后取数落地前的那一帧
-  // 由 panel.html 的 panelCardOrderPrepaint 按「上一次重排出来的卡序」画，真重排
-  // 那一刻交棒回 DOM 顺序（见下方 reorderAgentCards 末段）。
   const AGENT_CARD_ORDER = ["zcode", "claude", "dsh", "pi", "kimi", "opencode", "qoder", "codex", "grok", "workbuddy", "mcode"];
-  const STANDBY_SINK_MS = 5000;
-
-  // 每卡历史最大活动锚点：claude 会话整行退出后 payload 锚点会消失（relay
-  // 重启同理归零），记住见过的最大值让待命计时连续、不因锚点回退而提前下沉。
-  const cardActivityAnchor = {};
-  let lastCardOrderKey = "";
-  function cardIsGenerating(a) {
-    if (!a) return false;
-    if (a.id === "claude") {
-      return Array.isArray(a.sessions) && a.sessions.some((s) => s && (s.activeRequests > 0 || s.status === "active"));
-    }
-    return (a.metrics && a.metrics.activeRequests > 0) || a.activeRequests > 0;
-  }
-  function cardStandbyAnchor(a) {
-    let latest = 0;
-    const bump = (v) => { if (typeof v === "number" && v > latest) latest = v; };
-    if (a.id === "claude") {
-      (a.sessions || []).forEach((s) => bump(s && s.lastSeen));
-    } else {
-      const s0 = a.sessions && a.sessions[0];
-      bump(s0 && s0.lastSeen);
-    }
-    if (latest > (cardActivityAnchor[a.id] || 0)) cardActivityAnchor[a.id] = latest;
-    return cardActivityAnchor[a.id] || 0;
-  }
-  function reorderAgentCards(agents) {
-    const container = document.querySelector(".agent-cards-container");
-    if (!container || !Array.isArray(agents)) return;
-    const byId = {};
-    agents.forEach(a => { if (a && a.id) byId[a.id] = a; });
-    const isCardTop = (id) => {
-      const a = byId[id];
-      if (!a) return false;
-      if (cardIsGenerating(a)) return true;
-      const anchor = cardStandbyAnchor(a);
-      return anchor > 0 && (Date.now() - anchor) <= STANDBY_SINK_MS;
-    };
-    const top = [];
-    const standby = [];
-    const bottom = [];
-    for (const id of AGENT_CARD_ORDER) {
-      if (isCardTop(id)) top.push(id);
-      else if (byId[id] && byId[id].status === "running") standby.push(id);
-      else bottom.push(id);
-    }
-    const targetOrder = top.concat(standby, bottom);
-    const key = targetOrder.join(",");
-    if (key === lastCardOrderKey) return;
-    const cards = [];
-    targetOrder.forEach(id => {
-      const card = container.querySelector('[data-agent-id="' + id + '"]');
-      if (card) cards.push(card);
-    });
-    lastCardOrderKey = key;
-    // 交棒给运行时，两步都紧跟下面的重排、同处一个同步块（中间不产帧）：
-    // ① 摘掉 <html> 上的首帧属性——那一帧的卡序由 CSS order 撑着，DOM 一旦重排完
-    //    就该回到「DOM 顺序即视觉顺序」，否则 order 会压过真卡序把画面锁在存档上；
-    // ② 把这份卡序写进存档，供下次刷新时 panel.html 的 panelCardOrderPrepaint
-    //    直接画在首帧（只在这里写，等于「用户上一次真正看到的卡序」）。
-    // 摘属性不放 try：它抛错就是 DOM 坏了，兜住只会把跳帧留成静默故障；
-    // 写存档兜住，存储不可用时顶多首帧接管失效、行为回到没有接管之前。
-    document.documentElement.removeAttribute("data-prepaint-card-order");
-    try { localStorage.setItem("agent-card-order", key); } catch {}
-    container.append(...cards);
-  }
-
   // ── 已安装 Agent 可见性（各展示面共用的唯一口径）──────────────────────
   // 「Agent 装在本机」由环境检测判定（与关于页、终端「+」菜单同一真值源）：
   // 任一形态（CLI/桌面）检测到即算在，全部形态都未找到才算不在，任一形态检测
@@ -823,186 +682,6 @@ async function api(method, path, body, signal) {
   function writeInstalledAgentsSnapshot(ids) {
     try { localStorage.setItem(INSTALLED_AGENTS_LS_KEY, JSON.stringify([...ids])); } catch {}
   }
-  // ── 看板排布（设置→显示，本机浏览器偏好）───────────────────────────────
-  // 三档：全部 = 所有已安装端点以完整卡片纵向铺开；图标行 = 运行中的保持完整卡片，
-  // 未运行的收进底部图标行（横向滚动）；仅运行中 = 只留运行中的完整卡片。
-  // 与「未安装」过滤共用一个出口：两条件任一成立即 hidden（见 applyAgentCardVisibility）。
-  // 不合并会互相盖掉——装着的死卡被这里藏掉后，环境检测那一轮若只按「未安装」重算，
-  // 又会把死卡放出来。
-  // 存档两份：排布 panel-board-layout（"all" / "compact" / "live-only"，缺省即 "all"）；
-  // 最近一帧里 status==="running" 的端点 id 集 anyswitch.board-live-agents，供 panel.html
-  // 的 panelBoardLayoutPrepaint 画首帧。
-  const BOARD_LAYOUT_LS_KEY = "panel-board-layout";
-  const BOARD_LIVE_AGENTS_LS_KEY = "anyswitch.board-live-agents";
-  let boardLayoutMode = readBoardLayoutMode();
-  // null = 还不知道谁在跑 → 不按活卡过滤（fail-open：宁可多显示一张占位卡，
-  // 也不把在跑的卡藏掉，与环境检测同口径）
-  let boardLiveAgentIds = readBoardLiveAgentsSnapshot();
-  function readBoardLayoutMode() {
-    try {
-      const v = localStorage.getItem(BOARD_LAYOUT_LS_KEY);
-      if (v === "all" || v === "compact" || v === "live-only") return v;
-      return "all";
-    } catch { return "all"; }
-  }
-  function readBoardLiveAgentsSnapshot() {
-    try {
-      const raw = localStorage.getItem(BOARD_LIVE_AGENTS_LS_KEY);
-      if (typeof raw !== "string" || !raw) return null;
-      const parsed = JSON.parse(raw);
-      // 空数组是合法状态（一个都没在跑），不是「未知」——前者该出空看板，后者该全显示
-      return Array.isArray(parsed) && parsed.every((x) => typeof x === "string") ? new Set(parsed) : null;
-    } catch { return null; }
-  }
-  // 每帧对齐一次运行中集合：变了才重算卡面显隐、才写存档（每秒轮询不空转）。
-  function applyBoardLiveAgentIds(ids) {
-    const prev = boardLiveAgentIds;
-    const same = prev instanceof Set && prev.size === ids.size && [...ids].every((id) => prev.has(id));
-    if (same) return;
-    boardLiveAgentIds = ids;
-    try { localStorage.setItem(BOARD_LIVE_AGENTS_LS_KEY, JSON.stringify([...ids])); } catch {}
-    if (boardLayoutMode !== "all") applyAgentCardVisibility(installedAgentIds);
-  }
-  // ── 图标行 ──
-  // 未运行的已安装端点收进底部图标行（32px 图标横排，一行放不下就换行；不做横滚）。
-  // 空行整行隐藏；运行中的端点不进此行（去重：此行+上屏=全部已安装）。
-  function syncBoardIconStrip() {
-    const strip = $("boardIconStrip");
-    if (!strip) return;
-    const container = document.querySelector(".agent-cards-container");
-    if (!container) { strip.hidden = true; return; }
-    // 图标行是容器外的兄弟节点（panel.html 有注释）：卡序重排搬的是容器的孩子，
-    // 搬不到它头上。曾在这里「补画前钉回容器末位」，那是错的——一是只覆盖可见性
-    // 重算这一条路径，二是一旦结构变了它会反把图标行塞进容器。此处不再动 DOM。
-    // 收集未运行的已安装端点（按容器里卡片当前 DOM 顺序，即跟随卡序）
-    const ids = [];
-    for (const card of container.querySelectorAll(".panel-card[data-agent-id]")) {
-      const id = card.getAttribute("data-agent-id");
-      const hiddenByInstall = installedAgentIds !== null && !installedAgentIds.has(id);
-      const running = boardLiveAgentIds !== null && boardLiveAgentIds.has(id);
-      if (!hiddenByInstall && !running) ids.push(id);
-    }
-    // 按卡序（AGENT_CARD_ORDER）排序，与看板卡顺序一致
-    ids.sort((a, b) => {
-      const ia = AGENT_CARD_ORDER.indexOf(a);
-      const ib = AGENT_CARD_ORDER.indexOf(b);
-      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
-    });
-    if (ids.length === 0) { strip.hidden = true; strip.innerHTML = ""; return; }
-    // 填充图标：克隆看板卡的 .agent-avatar（各家自带底衬/描边/圆角整体带过来）
-    strip.innerHTML = "";
-    for (const id of ids) {
-      const src = container.querySelector('.panel-card[data-agent-id="' + id + '"] .agent-avatar');
-      if (!src) continue;
-      const slot = document.createElement("div");
-      slot.className = "board-icon-slot";
-      slot.setAttribute("data-agent-id", id);
-      // 读屏：格子本体只有一枚品牌图形，名字全靠克隆体自带（img 的 alt / svg 的
-      // <title>）——qoder 那枚是 alt=""，这一格彻底无声；其余也只报得出品牌名
-      // （claude 报 "Claude"、dsh 报 "DeepSeek"，与卡片标题还不一致），「未运行」
-      // 这层语义和「这是一组未运行的端点」的分组语义全丢。名字取卡片自己的标题，
-      // 不引 STATS_ENDPOINT_LABELS：它声明在文件后段，而本函数在首绘就可能被调用，
-      // 跨进 TDZ 会抛，整段初始化停摆。
-      const heading = container.querySelector('.panel-card[data-agent-id="' + id + '"] .agent-headings h3');
-      const label = ((heading && heading.textContent) || "").trim() || id;
-      slot.setAttribute("role", "listitem");
-      slot.setAttribute("aria-label", label + "：未运行");
-      slot.title = label + "：未运行";
-      const clone = src.cloneNode(true);
-      clone.setAttribute("aria-hidden", "true");
-      slot.appendChild(clone);
-      strip.appendChild(slot);
-    }
-    strip.hidden = strip.children.length === 0;
-  }
-  function applyAgentCardVisibility(ids) {
-    const container = document.querySelector(".agent-cards-container");
-    if (!container) return;
-    const released = [];
-    for (const card of container.querySelectorAll(".panel-card[data-agent-id]")) {
-      // hidden=true 才是隐藏：只有「ids 非 null 且不在册」才藏；ids 为 null
-      // （检测未知/失败）按 fail-open 全显示。首版把布尔写反（null→全藏、
-      // 已装→藏、未装→显），全装机器看板卡全数消失且取数救不回——此行为
-      // 测试所钉，勿再翻回。只看活卡同口径：运行中集合未知（null）不参与过滤。
-      const id = card.getAttribute("data-agent-id");
-      const hiddenByInstall = ids !== null && !ids.has(id);
-      let hiddenByLayout = false;
-      if (boardLayoutMode === "live-only") {
-        hiddenByLayout = boardLiveAgentIds !== null && !boardLiveAgentIds.has(id);
-      } else if (boardLayoutMode === "compact") {
-        // 图标行档：未运行的卡整卡藏掉，由图标行收编
-        hiddenByLayout = boardLiveAgentIds !== null && !boardLiveAgentIds.has(id);
-      }
-      const wasHidden = card.hidden;
-      const nextHidden = hiddenByInstall || hiddenByLayout;
-      // 隐藏卡不该携带动画类：display:none 会 cancel 动画、不触发 animationend，类会
-      // 永久留在卡上——既骗过 boardEnterInFlight()（之后任意卡放出都被补一段淡入），
-      // 也会让「藏了再放」带着过期类原样回来。
-      if (!wasHidden && nextHidden) card.classList.remove("board-card-enter", "board-card-enter-scale");
-      card.hidden = nextHidden;
-      // 由藏转显 = 这张卡在揭示动画之后才进名单，回头按可见序位补台阶
-      if (wasHidden && !card.hidden) released.push(card);
-    }
-    if (released.length && boardEnterInFlight()) armReleasedBoardCards(released);
-    // 图标行：只在图标行档且运行中集合已知时才填充/显示
-    const strip = $("boardIconStrip");
-    if (strip) {
-      if (boardLayoutMode === "compact" && boardLiveAgentIds !== null) {
-        syncBoardIconStrip();
-        // syncBoardIconStrip 每次都清空整行重铺：playBoardEnter 取样时拿到的 .board-icon-slot
-        // 已成弃子，新格子一个入场类都没有——揭示第一拍后 44–94ms 的这次重建会把逐枚淡入
-        // 整段丢掉（行原本隐藏时连行上浮也一起丢，整行硬出现）。揭示仍在播就按同一套参数
-        // 补一拍。卡数取同一套取样（含侧栏卡与运行日志区），与 playBoardEnter 的
-        // cards.length 同口径；改用容器里的端点卡会少算侧栏卡、早起拍。
-        if (!strip.hidden && boardEnterInFlight()) {
-          const view = document.querySelector(".telemetry-view");
-          armBoardIconStrip(strip, view ? boardEnterItems(view).length : 0);
-        }
-      } else {
-        strip.hidden = true;
-      }
-    }
-    // 运行时接管即摘首帧属性，prepaint CSS 层整体失效（与 panelCardOrderPrepaint
-    // 的交棒同款手法）。无条件摘：null（fail-open 全显示）时若不摘，过期快照
-    // 画的 CSS 层会压住本该显示的卡——首帧属性只在「首绘到本脚本执行之间」
-    // 有意义，此后运行时是唯一真值源。
-    document.documentElement.removeAttribute("data-prepaint-hidden-agents");
-    // 排布首帧属性多一道门：运行中集合还未知时不摘——这一刻摘掉，预画藏好的
-    // 占位卡会原样弹回来闪一下，等下一帧知道谁在跑再交棒。
-    if (boardLayoutMode === "all" || boardLiveAgentIds !== null) {
-      document.documentElement.removeAttribute("data-prepaint-board-layout");
-    }
-  }
-  // 入场阶梯的取样口径：可见的 .panel-card 与运行日志区。运行日志无框化后不再是
-  // .panel-card，缺席取样会让它在揭幕第一拍孤立地亮着；复合选择器按文档序返回，
-  // 这块自然占左栏那一格，后续卡与图标行整体顺延一格。记录开关关掉时整块 hidden，
-  // 与隐藏卡一样不占位。四处取样共用它，序位才不会各算各的。
-  function boardEnterItems(view) {
-    return [...view.querySelectorAll(".panel-card, .live-log-region")].filter((el) => !el.hidden);
-  }
-  // 揭示是否仍在进行：阶梯里的可见项还挂着 entry 类，这些类各自在 animationend 才摘，
-  // 天然覆盖整段阶梯（约 700ms）。补挂只在这个窗口内生效——判定挂在「现役动画」上、不靠
-  // 跨调用的标记，就不会出现揭示早已结束而标记仍挂着、随后任意一张卡被放出来都凭空补一段
-  // 淡入（首拍取数失败、pending 补播、开屏这些路径也因此不需要额外的清标记动作）。
-  // 只认未隐藏的项：隐藏节点上的残留类不算「还在播」，否则一次中途藏卡就能把闸门焊死。
-  function boardEnterInFlight() {
-    if (!boardVisible()) return false;
-    const view = document.querySelector(".telemetry-view");
-    if (!view) return false;
-    return boardEnterItems(view).some((el) =>
-      el.classList.contains("board-card-enter") || el.classList.contains("board-card-enter-scale"));
-  }
-  // 补挂台阶：序位口径与 playBoardEnter 一致（boardEnterItems 的文档序，含侧栏卡与
-  // 运行日志区）。只在揭示现役期间、看板可见时调用，此时重排已落地，取的即是最终卡序。
-  function armReleasedBoardCards(released) {
-    const view = document.querySelector(".telemetry-view");
-    if (!view) return;
-    const cards = boardEnterItems(view);
-    for (const card of released) {
-      const index = cards.indexOf(card);
-      if (index >= 0) armBoardCardEnter(card, index);
-    }
-  }
   // 可见集变化时由 initSettingsView 注册重建入口：buildKeepAliveEndpoints 嵌在
   // 它的闭包里，IIFE 层不能直引（跨作用域 ReferenceError），走回调解耦。
   let rebuildKeepAliveButtons = null;
@@ -1013,15 +692,14 @@ async function api(method, path, body, signal) {
     installedAgentIds = ids;
     installedAgentIdsAt = Date.now();
     if (ids === null) {
-      renderModelTakeover();
+      agentBoard.setInstalled(ids);
       renderSessErrBanner(); // 检测未知＝按「全部可见」重画（fail-open）
       return;
     }
     const same = prev instanceof Set && ids.size === prev.size && [...ids].every((id) => prev.has(id));
     if (same) return;
-    renderModelTakeover();
     writeInstalledAgentsSnapshot(ids);
-    applyAgentCardVisibility(ids);
+    agentBoard.setInstalled(ids);
     if (rebuildKeepAliveButtons) rebuildKeepAliveButtons(); // 设置-抗截断端点钮（幂等重建）
     sessEpOptionsKey = "";              // 会话筛选下拉按新可见集重算
     refreshSessEndpointOptions();
@@ -1046,11 +724,11 @@ async function api(method, path, body, signal) {
       })
       .catch(() => null); // 失败不进缓存：期间沿用快照，下次取数再试
   }
-  // 首帧先用上次快照隐藏（panel.html 的 prepaint 已把 CSS 画好，这里同步挂
-  // [hidden] 接棒），再取一次环境检测对齐真值。放在 reorderAgentCards 之后：
-  // panel.test.mjs 的卡序沙箱从 AGENT_CARD_ORDER 切到本函数结尾，中间这段
-  // 属于它，可见性 helper 不得插进那个切片。
-  applyAgentCardVisibility(installedAgentIds);
+  const agentBoard = window.createAgentBoard({
+    $, order: AGENT_CARD_ORDER, api, toast, panelError, boardVisible, refreshStatus,
+    statusSequence: () => statusRequestId, endpointRetrying, renderTelemetry: renderAgentTelemetry,
+  });
+  agentBoard.setInstalled(installedAgentIds);
   loadInstalledAgentIds();
 
   // ── B1 卡片渲染指纹：数据没变就整卡跳过，不碰 DOM ──
@@ -1068,24 +746,6 @@ async function api(method, path, body, signal) {
 
   // 端点 id ↔ 卡内折叠前缀：zc/cc 是历史简称，其余端点同 id。
   const BOARD_AGENT_ID = { zc: "zcode", cc: "claude" };
-  // 看板各端点的整卡渲染器：boardActivityApplyFrame 命中后按 id 调对应渲染器重渲，
-  // 展开补行也走同一张表。渲染器是函数声明（已提升），所以这张表放在轮询链之前，
-  // 首刷同步折叠态时就能用，不会踩 const 的暂时性死区。覆盖全部端点；
-  // 表外端点的帧照样改数据，只是不即时重渲（等下一拍轮询）。
-  const BOARD_RENDERERS = {
-    zcode: (a) => renderZcode(a),
-    claude: (a) => renderClaude(a),
-    dsh: (a) => renderDsh(a),
-    pi: (a) => renderPi(a),
-    kimi: (a) => renderKimi(a),
-    qoder: (a) => renderQoder(a),
-    opencode: (a) => renderOpencode(a),
-    codex: (a) => renderCodex(a),
-    grok: (a) => renderGrok(a),
-    workbuddy: (a) => renderWorkbuddy(a),
-    mcode: (a) => renderMcode(a),
-  };
-
   function syncRouteChainsVer() {
     const chains = boardMappings();
     if (chains !== lastBoardChainsRef) { lastBoardChainsRef = chains; routeChainsVer += 1; }
@@ -1147,12 +807,13 @@ async function api(method, path, body, signal) {
     return 0;
   }
 
-  function renderIfChanged(id, agent, render) {
+  function renderIfChanged(agent) {
+    const { id } = agent;
     const fp = routeChainsVer + "/" + msModelsCacheVer
       + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "|" + JSON.stringify(agent);
     if (agentRenderFp[id] === fp) return;
+    agentBoard.renderCard(agent);
     agentRenderFp[id] = fp;
-    render(agent);
   }
 
   // 看板首帧闸：pending → live 的唯一翻转点。
@@ -1161,8 +822,6 @@ async function api(method, path, body, signal) {
   // 面板跨进程拉取超时又手里没有可续的陈旧快照时，回来的是一帧结构完整但空有其形的东西，
   // 渲染它就把「还没取到数」画成「什么都没跑」（2026-10-07 报的那段中间态）。此时什么都不画，
   // 画面继续停在 HTML 静态带的 data-board="pending" 上——卡内只有骨架条（见 panel.css 同名段）。
-  // 判定抽成纯函数是为了让这段逻辑能在测试里真跑一遍（与 relayStatusPresentation 同因），
-  // 而不是只对源码做正则断言。
   function boardFrameVerdict(res) {
     const agents = res && Array.isArray(res.agents) ? res.agents : null;
     if (!agents || agents.length === 0) return false;
@@ -1209,55 +868,25 @@ async function api(method, path, body, signal) {
     try {
       const res = await api("GET", "/api/agents");
       const boardWasPending = !boardLive;
-      if (!boardFrameVerdict(res)) return;
-      markBoardLive();
-      if (res && res.agents) {
-        lastBoardAgents = res.agents;
-        syncRouteChainsVer();
-        // 「隐藏未运行的 Agent 卡」用的运行中集合：status 是端点级真值（生成中与待命都算
-        // running），与卡面徽标、reorderAgentCards 的分层同一口径。先重排再落定：重排只读
-        // DOM 与 res.agents，显隐只读运行中集合，互不依赖；而显隐若放出揭示动画之后才进
-        // 名单的卡，补挂台阶取的序位必须是重排后的最终卡序。
-        reorderAgentCards(res.agents);
-        applyBoardLiveAgentIds(new Set(res.agents.filter((a) => a && a.status === "running").map((a) => a.id)));
-        syncAgentEditionsSnapshot(res.agents);
-        // 端点换代清暂存先于各卡渲染：本帧就要用清过账的暂存重攒折线。
-        trackAgentRunReset(res.agents);
-        const zc = res.agents.find(a => a.id === "zcode");
-        const cc = res.agents.find(a => a.id === "claude");
-        const dsh = res.agents.find(a => a.id === "dsh");
-        const pi = res.agents.find(a => a.id === "pi");
-        const kimi = res.agents.find(a => a.id === "kimi");
-        const qoder = res.agents.find(a => a.id === "qoder");
-        const opencode = res.agents.find(a => a.id === "opencode");
-        const codex = res.agents.find(a => a.id === "codex");
-        const grok = res.agents.find(a => a.id === "grok");
-        const workbuddy = res.agents.find(a => a.id === "workbuddy");
-        const mcode = res.agents.find(a => a.id === "mcode");
-        if (zc) renderIfChanged("zcode", zc, () => renderZcode(zc));
-        if (cc) renderIfChanged("claude", cc, () => renderClaude(cc));
-        if (dsh) renderIfChanged("dsh", dsh, () => renderDsh(dsh));
-        if (pi) renderIfChanged("pi", pi, () => renderPi(pi));
-        if (qoder) renderIfChanged("qoder", qoder, () => renderQoder(qoder));
-        if (kimi) renderIfChanged("kimi", kimi, () => renderKimi(kimi));
-        if (opencode) renderIfChanged("opencode", opencode, (agent) => renderOpencode(opencode));
-        if (codex) renderIfChanged("codex", codex, () => renderCodex(codex));
-        if (grok) renderIfChanged("grok", grok, () => renderGrok(grok));
-        if (workbuddy) renderIfChanged("workbuddy", workbuddy, () => renderWorkbuddy(workbuddy));
-        if (mcode) renderIfChanged("mcode", mcode, () => renderMcode(mcode));
-        // 看板内容已真实：通知设置页主题镜像补拍恢复路径下那张空壳快照（一次性）
-        notifyBoardRendered();
-        // 落数据重播入屏揭示：无开屏层遮挡时（普通刷新、关开屏、开屏兜底超时已退场）
-        // 加载态骨架一直露在屏上，拿到可信帧这一刻把看板阶梯入场补播一遍，「骨架→真容」
-        // 有个落位交代而不是硬切。开屏层还在时不播：首开/重启窗口内的那次入场已挂在
-        // 开屏淡出起点（onLeave），这里再播只会在遮挡层底下空放一遍；落在别的视图也
-        // 不播，那一屏的入场归 switchView 管。时点放在整卡渲染完之后：动画首帧看到的
-        // 就是真内容，且 reorderAgentCards 已摘掉首帧卡序属性，阶梯按真卡序发延迟。
-        if (boardWasPending && boardVisible() && !document.documentElement.hasAttribute("data-startup")) {
-          playBoardEnter(document.querySelector(".telemetry-view"));
-        }
+      if (!boardFrameVerdict(res)) {
+        agentBoard.setUnavailable(true);
+        return;
       }
-    } catch {}
+      lastBoardAgents = res.agents;
+      syncRouteChainsVer();
+      syncAgentEditionsSnapshot(res.agents);
+      trackAgentRunReset(res.agents);
+      res.agents.forEach(renderIfChanged);
+      agentBoard.setUnavailable(res.frame.source === "relay-stale");
+      agentBoard.applyFrame(res.agents);
+      markBoardLive();
+      notifyBoardRendered();
+      if (boardWasPending && boardVisible() && !document.documentElement.hasAttribute("data-startup")) {
+        agentBoard.playBoardEnter(document.querySelector(".telemetry-view"));
+      }
+    } catch {
+      agentBoard.setUnavailable(true);
+    }
     finally {
       agentsInFlight = false;
       release();
@@ -1279,7 +908,7 @@ async function api(method, path, body, signal) {
     if (!endpoint || typeof endpoint !== "object") return false;
     if (rowRetryingCount(endpoint.metrics) > 0) return true;
     const rows = Array.isArray(endpoint.sessions) ? endpoint.sessions : [];
-    return rows.some((s) => rowRetryingCount(s) > 0);
+    return rows.some((s) => rowRetryingCount(s) > 0) || (endpoint.instances ?? []).some(row => rowRetryingCount(row) > 0);
   }
 
   // 状态徽标三件套：类名 + 文案按（是否重试中, 是否生成中）一步取齐，
@@ -1477,12 +1106,10 @@ async function api(method, path, body, signal) {
   function ensureFoldInstanceRows(prefix) {
     if (foldRowsState.inFlight || cardHasInstanceRows(prefix)) return false;
     const id = BOARD_AGENT_ID[prefix] || prefix;
-    const render = BOARD_RENDERERS[id];
-    if (!render) return false;
     const agent = lastBoardAgents.find((a) => a && a.id === id);
     if (!agent || agent.status !== "running" || !Array.isArray(agent.instances) || agent.instances.length === 0) return true;
     foldRowsState.inFlight = true;
-    try { render(agent); } finally { foldRowsState.inFlight = false; }
+    try { agentBoard.renderCard(agent); } finally { foldRowsState.inFlight = false; }
     return false;
   }
 
@@ -1665,7 +1292,7 @@ async function api(method, path, body, signal) {
       const surfaceBadge = !isAggregate && showSurface && inst.surface
         ? `<span class="badge badge-neutral">${escapeHtml(String(inst.surface))}</span>`
         : "";
-      const stateBadge = isAggregate ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
+      const stateBadge = isAggregate || list.length === 1 ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
         // 行级三态：退避重试中的行转黄（retryingRequests 由 relay 在
         // recordRetry 置位、真内容落地清零）；其余两态维持原口径。
         retryingBadgeState(rowRetryingCount(inst) > 0, isAct)
@@ -1953,13 +1580,17 @@ async function api(method, path, body, signal) {
     refreshRouteChainsCache(); // 顺带维持映射缓存（TTL 闸控实际请求，fire-and-forget）
     try {
       const res = await api("GET", "/api/model-stability");
-      const models = res && Array.isArray(res.models) ? res.models : [];
+      if (res.unavailable || !Array.isArray(res.models)) throw new Error();
+      const models = res.models;
+      $("msPeriod").textContent = res.stale ? "上次记录 · 近 8 小时" : "近 8 小时";
+      emptyEl.textContent = res.stale ? "暂时无法获取中继数据" : "暂无中继请求";
       msModelsCacheVer += 1; // B1：灯色数据源变了，卡片指纹须失配
-      renderModelStability(models, res && res.generatedAt);
+      renderModelStability(models, res.generatedAt);
     } catch {
-      if (!list.childElementCount) {
-        if (emptyEl) { emptyEl.hidden = false; emptyEl.textContent = "近 8h 暂无调用记录"; }
-      }
+      $("msPeriod").textContent = "近 8 小时";
+      emptyEl.hidden = false;
+      emptyEl.textContent = "暂时无法获取中继数据";
+      list.replaceChildren();
     }
   }
 
@@ -2120,68 +1751,38 @@ async function api(method, path, body, signal) {
     timeEl.textContent = latest.time ? new Date(latest.time).toLocaleTimeString() : "刚刚";
   }
 
-  // 与 WorkBuddy / Codex / Claude 等会话级端点逐字同构：卡内只有实例行列表 +
-  // 展开态「全局汇总」行，共用同一 wrapper；没有端点级简要栏/四宫格/卡头状态
-  // 徽标。端点读数由活会话行 + 退役账派生（deriveZcodeDisplayState），因此
-  // 「全局汇总」行与展开的实例行同源，不再另起一套端点账。
-  function renderZcode(z) {
-    const modelBadgesList = $("zcModelBadgesList");
-    const errorBanner = $("zcErrorBanner");
-    const empty = $("zcEmpty");
-    const metricsBlock = $("zcMetricsBlock");
+  // 共用实例行和汇总。Claude 从会话合账，Qoder 有端点级指标，沿用各自的渲染。
+  function renderAgentTelemetry(agent) {
+    if (agent.id === "claude") return renderClaude(agent);
+    if (agent.id === "qoder") return renderQoder(agent);
+    const prefix = agent.id === "zcode" ? "zc" : agent.id;
+    const el = key => $(prefix + key);
+    const running = agent.status === "running";
+    const instances = running && Array.isArray(agent.instances) ? agent.instances : [];
+    const showSurface = !!el("SurfaceSummary");
+    renderModelBadges(el("ModelBadgesList"), agent.id, agent);
+    applyFaultBanner(agent, el("ErrorBanner"), el("ErrorMsg"), el("ErrorTime"));
+    el("Empty").hidden = running;
+    el("MetricsBlock").hidden = !running;
+    setInstanceCount(prefix, instances.length);
+    if (showSurface) renderSurfaceSummary(prefix, running ? agent.surfaces : []);
+    if (prefix === "dsh") el("InstancesWrapper").hidden = !instances.length;
+    if (!running) return;
 
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "zcode", z);
-
-    applyFaultBanner(z, errorBanner, $("zcErrorMsg"), $("zcErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", z.status !== "running");
-
-    if (z.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (z.metrics && z.metrics.activeRequests > 0) || (z.activeRequests > 0);
-
-      const m = z.metrics || {};
-      const sess = (z.sessions && z.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：会话粒度行（zcode-sess-<会话 id>，relay 按 x-session-id
-      // 铸行；workflow / subagent 子会话已并入母行）。showSurface 让每一行贴
-      // 自己的面徽标（Desktop / TUI，由会话扫描的 surface 正源定档，与
-      // claude/kimi/workbuddy 同一渲染位、同一 token）；判不出面的行不贴徽标。
-      // 无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空。
-      const instances = Array.isArray(z.instances) ? z.instances : [];
-      setInstanceCount("zc", instances.length);
-      renderInstanceRows({ prefix: "zc", listEl: $("zcInstancesList"), instances, showSurface: true, aggregateFallback: buildAggregateFallback(m, z, isGenerating) });
-      renderSurfaceSummary("zc", z.surfaces);
-      $("zcSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("zcSessionReqs").textContent = `${m.totalRequests || z.totalRequests || 0} 次请求`;
-
-      const activeTag = $("zcActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = z.activeModels || (z.currentModel ? [z.currentModel] : []);
-      const lastModelTag = $("zcLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (z.lastModel) {
-        lastModelTag.textContent = "模型: " + z.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-      applyDetailFold("zc");
-      gateAggregateRow("zc", $("zcSessionRow"), instances.length);
-    } else {
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-      setInstanceCount("zc", 0);
-      // 停止态必须显式清掉副行：卡收起时 CSS 不藏徽标，脏值会一直挂到下一轮
-      // running 刷新（WorkBuddy / Claude / Kimi 同一处置）。
-      renderSurfaceSummary("zc", []);
-    }
+    const metrics = agent.metrics || {};
+    const active = metrics.activeRequests > 0 || agent.activeRequests > 0;
+    const tokens = metrics.tokens || agent.sessions?.[0]?.tokens || {};
+    renderInstanceRows({
+      prefix, listEl: el("InstancesList"), instances, showSurface,
+      aggregateFallback: prefix === "dsh" ? null : buildAggregateFallback(metrics, agent, active),
+    });
+    el("SessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
+    el("SessionReqs").textContent = `${metrics.totalRequests || agent.totalRequests || 0} 次请求`;
+    el("ActiveTag").hidden = !active;
+    const models = agent.activeModels || (agent.currentModel ? [agent.currentModel] : []);
+    el("LastModelTag").textContent = "模型: " + (models.join(", ") || agent.lastModel || "待命");
+    applyDetailFold(prefix);
+    gateAggregateRow(prefix, el("SessionRow"), instances.length);
   }
 
   function renderClaude(c) {
@@ -2206,8 +1807,6 @@ async function api(method, path, body, signal) {
       $("ccErrorMsg"),
       $("ccErrorTime"),
     );
-
-    empty.closest(".panel-card").classList.toggle("card-collapsed", c.status !== "running");
 
     if (c.status === "running") {
       setInstanceCount("cc", sessions.length);
@@ -2269,130 +1868,7 @@ async function api(method, path, body, signal) {
     el.textContent = rows.map((s) => `${s.label ?? s.profile ?? "未知"} ×${s.count}`).join(" · ");
   }
 
-  function renderDsh(d) {
-    const stateBadge = $("dshStateBadge");
-    const modelBadgesList = $("dshModelBadgesList");
-    const errorBanner = $("dshErrorBanner");
-    const empty = $("dshEmpty");
-    const metricsBlock = $("dshMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "dsh", d);
-
-    applyFaultBanner(d, errorBanner, $("dshErrorMsg"), $("dshErrorTime"));
-    stateBadge.closest(".panel-card").classList.toggle("card-collapsed", d.status !== "running");
-
-    if (d.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (d.metrics && d.metrics.activeRequests > 0) || (d.activeRequests > 0);
-      const dshBadge = retryingBadgeState(endpointRetrying(d), isGenerating);
-      stateBadge.className = dshBadge.cls;
-      stateBadge.textContent = dshBadge.text;
-
-      const m = d.metrics || {};
-      const sess = (d.sessions && d.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例行：一行 = 一个 DSH 进程（一个 web 进程一行、每个 TUI 终端一行），
-      // 行上的面徽标取后端从该进程命令行读出的 profile 名。
-      // 不传 aggregateFallback：running 必有引擎占位行，零实例只在 stopped
-      // 时整块 metricsBlock 隐藏。端点遥测由实例行与展开态「全局汇总」行
-      // 承担——DSH 卡与其余多实例卡同构（端点四宫格/简要栏已摘除）。
-      const instances = Array.isArray(d.instances) ? d.instances : [];
-      const instancesWrap = $("dshInstancesWrapper");
-      setInstanceCount("dsh", instances.length);
-      if (instancesWrap) instancesWrap.hidden = instances.length === 0;
-      renderInstanceRows({ prefix: "dsh", listEl: $("dshInstancesList"), instances, showSurface: true });
-      renderSurfaceSummary("dsh", d.surfaces);
-      applyDetailFold("dsh");
-      gateAggregateRow("dsh", $("dshSessionRow"), instances.length);
-
-      $("dshSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("dshSessionReqs").textContent = `${m.totalRequests || d.totalRequests || 0} 次请求`;
-
-      const activeTag = $("dshActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = d.activeModels || (d.currentModel ? [d.currentModel] : []);
-      const lastModelTag = $("dshLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (d.lastModel) {
-        lastModelTag.textContent = "模型: " + d.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-    } else {
-      stateBadge.className = "badge badge-neutral";
-      stateBadge.textContent = "未运行";
-      setInstanceCount("dsh", 0);
-      const instancesWrap = $("dshInstancesWrapper");
-      if (instancesWrap) instancesWrap.hidden = true;
-      renderSurfaceSummary("dsh", []);
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-    }
-  }
-
-  function renderPi(p) {
-    const modelBadgesList = $("piModelBadgesList");
-    const errorBanner = $("piErrorBanner");
-    const empty = $("piEmpty");
-    const metricsBlock = $("piMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "pi", p);
-
-    applyFaultBanner(p, errorBanner, $("piErrorMsg"), $("piErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("pi", instances.length);
-      renderInstanceRows({ prefix: "pi", listEl: $("piInstancesList"), instances, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      applyDetailFold("pi");
-      gateAggregateRow("pi", $("piSessionRow"), instances.length);
-
-      $("piSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("piSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("piActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("piLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-    } else {
-      setInstanceCount("pi", 0);
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-    }
-  }
-
   function renderQoder(p) {
-    const stateBadge = $("qoderStateBadge");
     const modelBadgesList = $("qoderModelBadgesList");
     const errorBanner = $("qoderErrorBanner");
     const empty = $("qoderEmpty");
@@ -2410,15 +1886,11 @@ async function api(method, path, body, signal) {
     if (modelBadgesList) renderModelBadges(modelBadgesList, "qoder", p);
 
     applyFaultBanner(p, errorBanner, $("qoderErrorMsg"), $("qoderErrorTime"));
-    stateBadge.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
 
     if (p.status === "running") {
       empty.hidden = true;
       metricsBlock.hidden = false;
       const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-      const qoderBadge = retryingBadgeState(endpointRetrying(p), isGenerating);
-      stateBadge.className = qoderBadge.cls;
-      stateBadge.textContent = qoderBadge.text;
 
       const m = p.metrics || {};
       const sess = (p.sessions && p.sessions[0]) || {};
@@ -2488,339 +1960,6 @@ async function api(method, path, body, signal) {
         lastModelTag.textContent = "模型: 待命";
       }
     } else {
-      stateBadge.className = "badge badge-neutral";
-      stateBadge.textContent = "未运行";
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-    }
-  }
-
-  function renderCodex(p) {
-    const modelBadgesList = $("codexModelBadgesList");
-    const errorBanner = $("codexErrorBanner");
-    const empty = $("codexEmpty");
-    const metricsBlock = $("codexMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "codex", p);
-
-    applyFaultBanner(p, errorBanner, $("codexErrorMsg"), $("codexErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("codex", instances.length);
-      renderInstanceRows({ prefix: "codex", listEl: $("codexInstancesList"), instances, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      applyDetailFold("codex");
-      gateAggregateRow("codex", $("codexSessionRow"), instances.length);
-
-      $("codexSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("codexSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("codexActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("codexLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-    } else {
-      setInstanceCount("codex", 0);
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-    }
-  }
-
-  function renderKimi(p) {
-    const modelBadgesList = $("kimiModelBadgesList");
-    const errorBanner = $("kimiErrorBanner");
-    const empty = $("kimiEmpty");
-    const metricsBlock = $("kimiMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "kimi", p);
-
-    applyFaultBanner(p, errorBanner, $("kimiErrorMsg"), $("kimiErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      // showSurface：与 DSH 同口径，行上贴这一进程所属界面的徽标（TUI / Web /
-      // Desktop），徽标名由后端下发；聚合伪行不贴。
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("kimi", instances.length);
-      renderInstanceRows({ prefix: "kimi", listEl: $("kimiInstancesList"), instances, showSurface: true, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      renderSurfaceSummary("kimi", p.surfaces);
-      $("kimiSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("kimiSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("kimiActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList2 = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("kimiLastModelTag");
-      if (activeList2.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList2.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-      applyDetailFold("kimi");
-      gateAggregateRow("kimi", $("kimiSessionRow"), instances.length);
-    } else {
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-      setInstanceCount("kimi", 0);
-      // 停止态必须显式清掉副行：卡收起时 CSS 不藏徽标，脏值会一直挂到下一轮
-      // running 刷新（DSH 同一处置，见 renderDsh 的 else 分支）。
-      renderSurfaceSummary("kimi", []);
-    }
-  }
-
-  function renderGrok(p) {
-    const modelBadgesList = $("grokModelBadgesList");
-    const errorBanner = $("grokErrorBanner");
-    const empty = $("grokEmpty");
-    const metricsBlock = $("grokMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "grok", p);
-
-    applyFaultBanner(p, errorBanner, $("grokErrorMsg"), $("grokErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("grok", instances.length);
-      renderInstanceRows({ prefix: "grok", listEl: $("grokInstancesList"), instances, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      applyDetailFold("grok");
-      gateAggregateRow("grok", $("grokSessionRow"), instances.length);
-
-      $("grokSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("grokSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("grokActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("grokLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-    } else {
-      setInstanceCount("grok", 0);
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-    }
-  }
-
-  // MiniMax Code：本接入面仅桌面形态（无终端启动入口），卡片形态与 Grok 同型
-  //（无分面副行）——渲染器逐行取 renderGrok 的骨架，只换 id 前缀。
-  function renderMcode(p) {
-    const modelBadgesList = $("mcodeModelBadgesList");
-    const errorBanner = $("mcodeErrorBanner");
-    const empty = $("mcodeEmpty");
-    const metricsBlock = $("mcodeMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "mcode", p);
-
-    applyFaultBanner(p, errorBanner, $("mcodeErrorMsg"), $("mcodeErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("mcode", instances.length);
-      renderInstanceRows({ prefix: "mcode", listEl: $("mcodeInstancesList"), instances, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      applyDetailFold("mcode");
-      gateAggregateRow("mcode", $("mcodeSessionRow"), instances.length);
-
-      $("mcodeSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("mcodeSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("mcodeActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("mcodeLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-    } else {
-      setInstanceCount("mcode", 0);
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-    }
-  }
-
-  // WorkBuddy：桌面壳 + 内置 CLI 两个入口共用一条 workbuddy 归属（身份走 URL 前缀），
-  // 面徽章（Desktop / CLI）与 DSH / Kimi 同口径由后端从进程命令行读、由
-  // renderInstanceRows 的 showSurface 贴到实例行。分面副行取 p.surfaces，指标侧
-  // 尚未补这个字段时按空数组渲染：副行隐藏，绝不自造汇总。
-  function renderWorkbuddy(p) {
-    const modelBadgesList = $("workbuddyModelBadgesList");
-    const errorBanner = $("workbuddyErrorBanner");
-    const empty = $("workbuddyEmpty");
-    const metricsBlock = $("workbuddyMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "workbuddy", p);
-
-    applyFaultBanner(p, errorBanner, $("workbuddyErrorMsg"), $("workbuddyErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("workbuddy", instances.length);
-      renderInstanceRows({ prefix: "workbuddy", listEl: $("workbuddyInstancesList"), instances, showSurface: true, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      renderSurfaceSummary("workbuddy", p.surfaces);
-      $("workbuddySessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("workbuddySessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("workbuddyActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("workbuddyLastModelTag");
-      if (activeList.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-      applyDetailFold("workbuddy");
-      gateAggregateRow("workbuddy", $("workbuddySessionRow"), instances.length);
-    } else {
-      empty.hidden = false;
-      metricsBlock.hidden = true;
-      setInstanceCount("workbuddy", 0);
-      // 停止态必须显式清掉副行：卡收起时 CSS 不藏徽标，脏值会一直挂到下一轮
-      // running 刷新（DSH / Kimi 同一处置）。
-      renderSurfaceSummary("workbuddy", []);
-    }
-  }
-
-  function renderOpencode(p) {
-    const modelBadgesList = $("opencodeModelBadgesList");
-    const errorBanner = $("opencodeErrorBanner");
-    const empty = $("opencodeEmpty");
-    const metricsBlock = $("opencodeMetricsBlock");
-
-    if (modelBadgesList) renderModelBadges(modelBadgesList, "opencode", p);
-
-    applyFaultBanner(p, errorBanner, $("opencodeErrorMsg"), $("opencodeErrorTime"));
-    empty.closest(".panel-card").classList.toggle("card-collapsed", p.status !== "running");
-
-    if (p.status === "running") {
-      empty.hidden = true;
-      metricsBlock.hidden = false;
-      const isGenerating = (p.metrics && p.metrics.activeRequests > 0) || (p.activeRequests > 0);
-
-      const m = p.metrics || {};
-      const sess = (p.sessions && p.sessions[0]) || {};
-      const tokens = m.tokens || sess.tokens || {};
-      $("opencodeSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-      $("opencodeSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
-
-      const activeTag = $("opencodeActiveTag");
-      if (isGenerating) {
-        activeTag.hidden = false;
-      } else {
-        activeTag.hidden = true;
-      }
-
-      const activeList2 = p.activeModels || (p.currentModel ? [p.currentModel] : []);
-      const lastModelTag = $("opencodeLastModelTag");
-      if (activeList2.length > 0) {
-        lastModelTag.textContent = "模型: " + activeList2.join(", ");
-      } else if (p.lastModel) {
-        lastModelTag.textContent = "模型: " + p.lastModel;
-      } else {
-        lastModelTag.textContent = "模型: 待命";
-      }
-
-      // 实例按行排列：无实例时用端点聚合量渲染一行「全局汇总」伪实例行，收起态不为空
-      const instances = Array.isArray(p.instances) ? p.instances : [];
-      setInstanceCount("opencode", instances.length);
-      renderInstanceRows({ prefix: "opencode", listEl: $("opencodeInstancesList"), instances, aggregateFallback: buildAggregateFallback(m, p, isGenerating) });
-      applyDetailFold("opencode");
-      gateAggregateRow("opencode", $("opencodeSessionRow"), instances.length);
-    } else {
-      setInstanceCount("opencode", 0);
       empty.hidden = false;
       metricsBlock.hidden = true;
     }
@@ -4756,7 +3895,7 @@ async function api(method, path, body, signal) {
     const SELF_UPDATE_PHASES = {
       staging: (target) => `正在下载 ${target}…`,
       installing: () => "正在应用更新…",
-      "ready-to-restart": () => "正在重启 Relay…",
+      "ready-to-restart": () => "正在重启 Anyswitch…",
       "waiting-panel": () => "正在重启面板，页面即将自动恢复…",
     };
     let selfUpdateRun = null; // { runId, poll } 进行中的任务（下载或应用），全局单飞；一键任务由服务端 autoApply 跑完两步
@@ -4924,15 +4063,8 @@ async function api(method, path, body, signal) {
     async function startSelfUpdateApply() {
       if (selfUpdateRun || !selfUpdateStaged) return;
       const staged = selfUpdateStaged;
-      // 应用这一步才打断服务：与客户端更新同一层确认。重启提示是底线，有在跑
-      // Agent 时把中断警示叠加上去——两条都要让用户看到，不能互相顶替。
-      let warning = "应用期间面板与 Relay 会自动重启，服务中断几秒钟。";
-      try {
-        const data = await fetchOnce("/api/agents");
-        const running = (data?.agents ?? []).filter((agent) => agent?.id && agent.status === "running");
-        if (running.length) warning += `当前有正在运行的 Agent（${running.map((agent) => agent.name || agent.id).join("、")}），其进行中的请求会被中断。`;
-      } catch { /* agents 读取失败不阻塞确认，交给更新流程自身的报错兜底 */ }
-      const confirmed = await confirmSelfUpdate(`应用更新 ${staged.targetVersion || ""}`, `${warning}确认现在应用？`, "立即应用");
+      const warning = "更新将重启 Anyswitch，结束内置终端中的进程。请先保存工作。";
+      const confirmed = await confirmSelfUpdate(`应用更新 ${staged.targetVersion || ""}`, warning, "立即应用");
       if (!confirmed) return;
       if (selfUpdateRun || selfUpdateStaged !== staged) return;
       await applySelfUpdateRun(staged);
@@ -5498,6 +4630,9 @@ async function api(method, path, body, signal) {
     const mirrorRailW = railClone.offsetWidth;
     // 只克隆主头行，保留 .site-head 外壳以继承皮肤材质。
     const headClone = $("mainHeadInner").cloneNode(true);
+    headClone.querySelector("#pageTitle").textContent = "看板";
+    headClone.querySelector("#boardSummary").hidden = false;
+    headClone.querySelector("#boardLayoutSeg").hidden = false;
     stripIds(headClone);
     headClone.removeAttribute("hidden");
     const headWrap = document.createElement("header");
@@ -5553,8 +4688,6 @@ async function api(method, path, body, signal) {
     const keepAliveTitle = $("keepAliveTitle");
     const keepAliveDesc = $("keepAliveDesc");
     const startupAnimationToggle = $("startupAnimationToggle");
-    const boardLayoutSeg = $("boardLayoutSeg");
-    const boardLayoutDesc = $("boardLayoutDesc");
     const injectEffortToggle = $("injectEffortToggle");
     const credentialCacheToggle = $("credentialCacheToggle");
     const autoDownloadUpdatesToggle = $("autoDownloadUpdatesToggle");
@@ -5996,11 +5129,7 @@ async function api(method, path, body, signal) {
     }
 
     // ── Claude Code 档位映射 ────────────────────────────────────────────
-    // 四行「不接管」下拉：值 = anyswitch 托管模型的完整模型名，「不接管」= 该档位
-    // 不接管。逐行独立「即改即存 + 失败回滚」，与本页其余设置项同一语义；中继侧
-    // 每次请求都重读设置，所以保存即生效，不需要重启任何端点。四行的显隐由
-    // 「接管默认模型」总开关驱动：关 = 收起且映射暂停生效（服务端返回空映射），
-    // 已填的值保留。
+    // 各档位独立保存，失败时回滚。暂停映射不会清空已选的模型。
     const claudeTierInputs = {
       sonnet: $("claudeTierSonnetInput"),
       opus: $("claudeTierOpusInput"),
@@ -6027,7 +5156,7 @@ async function api(method, path, body, signal) {
     // 目录与中继使用相同的映射名称。已失效的档位仍显示原选择。
     function renderClaudeTierOptions() {
       const seen = new Set();
-      const base = [`<option value="">不接管</option>`];
+      const base = [`<option value="">不映射</option>`];
       for (const vm of storeMappings()) {
         const name = vm && typeof vm.name === "string" ? vm.name : "";
         if (!name) continue;
@@ -6091,7 +5220,7 @@ async function api(method, path, body, signal) {
         }
         // 服务端写回的是归一化结果（空行即删键、未知档位名即丢），以它为准。
         claudeTierMappings = { ...(d.settings?.claudeTierMappings ?? optimistic) };
-        toast(next ? "档位映射已保存" : "该档位已改为不接管");
+        toast(next ? "档位映射已保存" : "已取消该档位的映射");
       } catch (e) {
         delete claudeTierMappings[tier];
         if (previous) claudeTierMappings[tier] = previous;
@@ -6156,45 +5285,6 @@ async function api(method, path, body, signal) {
           localStorage.setItem("panel-startup-animation", startupAnimationToggle.checked ? "1" : "0");
         } catch {}
       };
-    }
-
-    if (boardLayoutSeg) {
-      // 与开屏动画同口径的本机浏览器偏好：点选即时写存档、不 POST（看板卡的显隐
-      // 只发生在这一页，没有服务端要知道它）。不同处是即时生效——写档的同时把看板
-      // 卡的显隐按新排布重算一遍，不必等下一帧轮询。
-      // 差分文案：行说明随选中档切换，各档描述各自布局方式。
-      const BOARD_LAYOUT_DESCS = {
-        "all": "全部已安装端点以完整卡片纵向铺开。",
-        "compact": "运行中的端点保持完整卡片；未运行的端点收为一行图标，横向滚动浏览。",
-        "live-only": "只保留检测到运行中客户端的 Agent 卡。",
-      };
-      const BOARD_LAYOUT_TOASTS = {
-        "all": "已恢复显示全部 Agent 卡",
-        "compact": "已切换为图标行排布",
-        "live-only": "已隐藏未运行的 Agent 卡",
-      };
-      const segBtns = Array.from(boardLayoutSeg.querySelectorAll("[data-board-layout-choice]"));
-      const reflectBoardLayout = () => {
-        for (const b of segBtns) {
-          b.setAttribute("aria-checked", String(b.dataset.boardLayoutChoice === boardLayoutMode));
-        }
-        if (boardLayoutDesc) boardLayoutDesc.textContent = BOARD_LAYOUT_DESCS[boardLayoutMode] || BOARD_LAYOUT_DESCS["all"];
-      };
-      for (const b of segBtns) {
-        b.onclick = () => {
-          const next = b.dataset.boardLayoutChoice;
-          if (next === boardLayoutMode) return;
-          boardLayoutMode = next;
-          try {
-            if (next === "all") localStorage.removeItem(BOARD_LAYOUT_LS_KEY);
-            else localStorage.setItem(BOARD_LAYOUT_LS_KEY, next);
-          } catch {}
-          reflectBoardLayout();
-          applyAgentCardVisibility(installedAgentIds);
-          toast(BOARD_LAYOUT_TOASTS[next] || "");
-        };
-      }
-      reflectBoardLayout();
     }
 
     if (injectEffortToggle) {
@@ -6519,7 +5609,7 @@ async function api(method, path, body, signal) {
       };
     }
 
-    // 接管默认模型总开关：关 = 四行收起 + 映射暂停生效（服务端 loadSettings
+    // 默认模型映射总开关：关 = 四行收起 + 映射暂停生效（服务端 loadSettings
     // 直接返回空映射），已填的值保留不清；开 = 四行展开、按已存值显示。
     if (claudeTierEnabledToggle) {
       claudeTierEnabledToggle.onchange = async () => {
@@ -6541,7 +5631,7 @@ async function api(method, path, body, signal) {
             if (typeof saved === "boolean") claudeTierEnabledToggle.checked = saved;
             claudeTierEnabled = saved !== false;
             applyClaudeTierUi();
-            toast(next ? "已开启默认模型接管" : "已暂停默认模型接管");
+            toast(next ? "已开启默认模型映射" : "已暂停默认模型映射");
           }
         } catch (e) {
           claudeTierEnabledToggle.checked = !next;
@@ -7780,8 +6870,7 @@ async function api(method, path, body, signal) {
   }
 
   // ---- 归属后展示口径 ----
-  // 终端页的指标 / 路由 / 请求全部按看板同一数据口径取数：面板 agents 负载
-  // 里按 instanceId 找实例行（聚合端点的行挂在 sessions 下）。
+  // 中继指标和请求按看板同一口径取数：面板 agents 负载里按 instanceId 找实例行。
   function terminalInstanceRow(agentsPayload, agent) {
     if (!agent || !agent.instanceId || !Array.isArray(agentsPayload)) return null;
     const endpoint = agentsPayload.find((item) => item && item.id === agent.endpointId);
@@ -7799,6 +6888,7 @@ async function api(method, path, body, signal) {
   // 已工作时间并轨其他三格的「数字 + 小单位」排印：取最大单位整数截断
   //（秒/分钟/小时/天），不再把「12分10秒」式长中文串塞进 16px 等宽数值位。
   function terminalWorkTime(ms) {
+    if (ms === null) return { workTime: "—", workTimeUnit: "" };
     const s = Math.floor((typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0) / 1000);
     if (s < 60) return { workTime: String(s), workTimeUnit: "秒" };
     const m = Math.floor(s / 60);
@@ -7811,7 +6901,7 @@ async function api(method, path, body, signal) {
   function terminalMetricsFromInstance(inst) {
     if (!inst) return null;
     const tokens = inst.tokens || {};
-    const fmt = (n) => (typeof n === "number" && Number.isFinite(n) ? n.toLocaleString("en-US") : "0");
+    const fmt = (n) => (typeof n === "number" && Number.isFinite(n) ? n.toLocaleString("en-US") : n === null ? "—" : "0");
     return {
       activeRequests: typeof inst.activeRequests === "number" ? inst.activeRequests : 0,
       // 在途退避重试瞬态（「重试中」实况态）：与看板行同键，relay 在
@@ -7839,6 +6929,20 @@ async function api(method, path, body, signal) {
       sparkTtft: Array.isArray(inst.sparkHistory?.ttft) ? inst.sparkHistory.ttft : [],
       sparkTps: Array.isArray(inst.sparkHistory?.tps) ? inst.sparkHistory.tps : [],
       sparkCache: Array.isArray(inst.sparkHistory?.cache) ? inst.sparkHistory.cache : [],
+    };
+  }
+
+  function terminalMetricsFromConversation(data) {
+    return {
+      ...terminalMetricsFromInstance({
+        ...data,
+        lastTtftMs: data.ttftMs,
+        ttftColor: terminalTtftColor(data.ttftMs),
+        activeDurationMs: data.workMs,
+      }),
+      fromConversation: true,
+      turn: data.turn,
+      requestCount: data.requestCount,
     };
   }
 
@@ -8336,7 +7440,11 @@ async function api(method, path, body, signal) {
   }
 
   function rebuildTerminalBackendSessions(items) {
-    terminalBackendSessions = Object.fromEntries((Array.isArray(items) ? items : []).map((item) => [item.id, terminalBackendSession(item)]));
+    terminalBackendSessions = Object.fromEntries((Array.isArray(items) ? items : []).map((item) => {
+      // 列表轮询可能晚于内切响应返回，旧进程的快照不能覆盖刚切入的对话。
+      const current = terminalBackendSessions[item.id];
+      return [item.id, current?.backendState?.spawnedAt > item.spawnedAt ? current : terminalBackendSession(item)];
+    }));
     pruneTerminalHollowStreak();
     pruneTerminalDoneState();
     // 空壳拍计数在这张表重建时推进：每次重建（1s 轮询、连接）都是一轮
@@ -8345,7 +7453,7 @@ async function api(method, path, body, signal) {
     // SessionData），那些渲染不带新归属数据，若计数随渲染递增，多开时他端一活跃，
     // 3 拍在亚秒内凑满，防抖窗口名存实亡。
     for (const session of Object.values(terminalBackendSessions)) {
-      if (session.agent) terminalHollowStreak.delete(session.id);
+      if (session.agent || session.backendState.directMetrics) terminalHollowStreak.delete(session.id);
       else terminalHollowStreak.set(session.id, (terminalHollowStreak.get(session.id) || 0) + 1);
     }
     // 会话表降级为「宿主快照库」：它不再等于页签表，也不决定活跃指针——视口表的增删
@@ -11010,14 +10118,19 @@ async function api(method, path, body, signal) {
       // 算完过 noteTerminalWorkingStatus（done 未读标记的翻转观测，同 SSE 写点）。
       // 状态只认真实例行：聚合端点的 <endpoint>-global 汇总数（如 zcode-global 恒挂
       // 的在途数）是整机合计，不是这条终端的在途量——让它进 status 就把「别的实例
-      // 在干活」画成「这条终端在转圈」。读数侧不受影响（下面 metricsSource 仍可兜底），
+      // 在干活」画成「这条终端在转圈」。读数侧仍可用汇总行兜底，
       // 端点卡合计来自 endpoint.metrics，与本行无关。
       const instance = terminalInstanceRow(agentsPayload, agent);
       const activeRequests = instance && Number(instance.activeRequests) > 0 ? Math.trunc(instance.activeRequests) : 0;
       session.status = terminalSessionBusyFromSignals(session, activeRequests) ? "working" : "idle";
       noteTerminalWorkingStatus(session, session.status);
-      const metricsSource = instance || aggregateSource?.row || null;
-      session.metrics = metricsSource ? terminalMetricsFromInstance(metricsSource) : null;
+      // 会话存档只补读数，不推断在途、重试或进程忙闲。实例有更新的流量时仍走实况。
+      const direct = session.backendState?.directMetrics;
+      const useDirect = direct && (!agent || agent.endpointId === session.agentId)
+        && !activeRequests && !rowRetryingCount(instance) && (!instance?.requests || direct.lastAt > instance.lastSeen);
+      session.metrics = useDirect
+        ? terminalMetricsFromConversation(direct)
+        : terminalMetricsFromInstance(instance || aggregateSource?.row);
       // 折叠行（claude 会话行）的成员实例键：journal 账目是逐进程的，「最近
       // 请求」按成员键集合过滤才不漏行。非折叠行没有 memberPids，维持单键。
       session.memberInstanceIds = instance && agent && Array.isArray(instance.memberPids) && instance.memberPids.length > 0
@@ -11035,7 +10148,7 @@ async function api(method, path, body, signal) {
     const aggregate = !agent && typeof session.aggregateSource?.endpointId === "string"
       ? session.aggregateSource
       : null;
-    if (!agent?.instanceId && !aggregate) {
+    if (session.metrics?.fromConversation || (!agent?.instanceId && !aggregate)) {
       session.requests = [];
       return;
     }
@@ -11101,6 +10214,33 @@ async function api(method, path, body, signal) {
     }
   }
 
+  function renderTerminalMetrics(metrics, agentId) {
+    const setMetric = (key, value, history, label) => {
+      const target = $(`terminal${key}Val`);
+      const cell = target.closest(".terminal-metric");
+      const missing = Boolean(metrics.fromConversation && value === "—");
+      target.textContent = value;
+      if (label) cell.querySelector(".terminal-metric-label").textContent = label;
+      cell.querySelector(".terminal-metric-unit").hidden = missing;
+      if (history) {
+        const spark = `terminalSpark${key}`;
+        $(spark).hidden = missing;
+        if (!missing) updateSparkline(spark, history, undefined, undefined, TERMINAL_SPARK_SIZE);
+      }
+    };
+    setMetric("Ttft", metrics.ttft, metrics.sparkTtft, metrics.turn && agentId === "codex" ? "本轮首字" : "首字响应时间");
+    setMetric("Tps", metrics.tps, metrics.sparkTps);
+    setMetric("Cache", metrics.cache, metrics.sparkCache);
+    setMetric("WorkTime", metrics.workTime, null, metrics.turn ? "本轮耗时" : "已工作时间");
+    $("terminalTtftLamp").hidden = Boolean(metrics.fromConversation && metrics.ttft === "—");
+    $("terminalTtftLamp").className = `lamp lamp-${metrics.ttftLamp}`;
+    $("terminalWorkTimeUnit").textContent = metrics.workTimeUnit;
+    $("terminalFootRequests").hidden = metrics.requestCount == null;
+    $("terminalFootRequests").textContent = metrics.requestCount == null ? "" : `${metrics.requestCount} 次请求`;
+    $("terminalFootTokens").textContent = metrics.tokens;
+    $("terminalFootTokensTip").textContent = metrics.tokens;
+  }
+
   function renderTerminalSessionData() {
     const session = terminalSessionFor(activeTerminalPreviewId);
     if (!session) return;
@@ -11117,7 +10257,7 @@ async function api(method, path, body, signal) {
     const inspector = $("terminalInspector");
     const workspace = $("terminalWorkspace");
     if (inspector && workspace) {
-      const hollow = !session.agent && !session.aggregateSource;
+      const hollow = !session.agent && !session.aggregateSource && !session.backendState?.directMetrics;
       const hollowStreak = terminalHollowStreak.get(session.id) || 0;
       const wasBootPending = terminalInspectorBootPendingId === session.id;
       const bootPending = (wasBootPending || !terminalInspectorBootRendered)
@@ -11172,44 +10312,32 @@ async function api(method, path, body, signal) {
       workspace.classList.remove("is-empty");
       if (wasEmpty || wasCollapsed !== collapsed || (wasBootPending && !bootPending)) scheduleTerminalFit();
     }
-    // 实况行同时答「忙不忙 + 谁在服务」：归属段实例身份优先、路由当前跳后备，
-    // 没有可说的服务方（普通终端/身份未上报）就不出模型段。
+    // 输出或子进程也会让终端进入工作态。只有实际在途请求才显示计数。
     // 第三态「重试中」（黄）：本会话归属行上有请求卡在退避重试里——标题换态、
     // 详情行展开关键重试信息（服务方 · 重试进度 · 断流原因），单行收口。
     const serving = terminalServingLabel(session);
     const metrics = session.metrics || null;
     const retrying = Boolean(metrics && metrics.retryingRequests > 0);
     $("terminalLiveTitle").textContent = retrying ? "重试中" : (session.status === "working" ? "进行中" : "空闲");
-    $("terminalLiveDetail").textContent = retrying
-      ? terminalRetryDetail(serving, metrics.retrySample)
-      : session.status === "working" && metrics
-        ? [serving, `${metrics.activeRequests} 个请求进行中`].filter(Boolean).join(" · ")
-        : serving
-          ? `最近由 ${serving} 服务`
-          : "当前没有进行中的请求";
+    const detail = $("terminalLiveDetail");
+    if (retrying) detail.textContent = terminalRetryDetail(serving, metrics.retrySample);
+    else if (session.status === "working" && metrics?.activeRequests > 0) {
+      detail.textContent = [serving, `${metrics.activeRequests} 个请求进行中`].filter(Boolean).join(" · ");
+    } else if (serving) detail.textContent = `最近由 ${serving} 服务`;
+    else detail.textContent = session.status === "working" || metrics?.fromConversation ? "" : "当前没有进行中的请求";
+    detail.hidden = !detail.textContent;
     $("terminalLiveStatus").classList.toggle("is-retrying", retrying);
     $("terminalLiveStatus").classList.toggle("is-idle", !retrying && session.status !== "working");
     const metricsSection = $("terminalMetricsSection");
     metricsSection.hidden = !metrics;
     $("terminalFootStats").hidden = !metrics;
-    if (metrics) {
-      $("terminalTtftVal").textContent = metrics.ttft;
-      $("terminalTtftLamp").className = `lamp lamp-${metrics.ttftLamp}`;
-      $("terminalTpsVal").textContent = metrics.tps;
-      $("terminalCacheVal").textContent = metrics.cache;
-      $("terminalWorkTimeVal").textContent = metrics.workTime;
-      $("terminalWorkTimeUnit").textContent = metrics.workTimeUnit;
-      $("terminalFootRequests").textContent = `${metrics.requestCount} 次请求`;
-      $("terminalFootTokens").textContent = metrics.tokens;
-      $("terminalFootTokensTip").textContent = metrics.tokens;
-      updateSparkline("terminalSparkTtft", metrics.sparkTtft, undefined, undefined, TERMINAL_SPARK_SIZE);
-      updateSparkline("terminalSparkTps", metrics.sparkTps, undefined, undefined, TERMINAL_SPARK_SIZE);
-      updateSparkline("terminalSparkCache", metrics.sparkCache, undefined, undefined, TERMINAL_SPARK_SIZE);
-    }
+    if (metrics) renderTerminalMetrics(metrics, session.agentId);
+    $("terminalRequestList").closest(".terminal-inspector-section").hidden = Boolean(metrics?.fromConversation && !session.requests.length);
     // 「最近请求」标题行右侧的缓存命中率：与监测区四宫格同源（metrics.cache，
     // 最近一次成功请求口径），无指标或零请求时隐藏——普通终端没有命中率可说。
-    $("terminalRequestCount").hidden = !metrics || metrics.requestCount === 0;
-    $("terminalRequestCount").textContent = metrics ? `缓存命中 ${metrics.cache}%` : "";
+    const showCache = metrics?.requestCount > 0 && metrics.cache !== "—";
+    $("terminalRequestCount").hidden = !showCache;
+    $("terminalRequestCount").textContent = showCache ? `缓存命中 ${metrics.cache}%` : "";
     // 来源显示名走 routeNodeName 口径（未命中回落原始 id）；失败行展开态按行键
     // 跨轮询保留（与请求日志大板 logsExpanded 同模式）。
     // 请求行同款指纹门控（缓存声明处的注释）：整串与上次写入相同即跳过赋值，
@@ -12315,8 +11443,7 @@ async function api(method, path, body, signal) {
           // 由 1s 轮询单独承载，这是刻意保留（宁可不加速，不把不可比的值写上卡）。
           for (const id of boardActivityApplyFrame(frame, lastBoardAgents)) {
             const target = lastBoardAgents.find((a) => a && a.id === id);
-            const render = BOARD_RENDERERS[id];
-            if (target && render) render(target);
+            if (target) renderIfChanged(target);
           }
           return;
         }
@@ -12647,133 +11774,7 @@ async function api(method, path, body, signal) {
     });
   }
 
-  // 服务状态只管接管选择。行序固定，不跟随右侧卡片的活跃度、折叠或显隐。
-  let takeoverLoaded = false;
-  let takeoverChoices = null;
-  let takeoverAvailable = false;
-  let takeoverRunning = false;
-  let takeoverAfterRequest = 0;
-  const takeoverPending = new Map();
-
-  function initModelTakeover() {
-    const disclosure = $("takeoverDisclosure");
-    const body = $("takeoverBody");
-    const key = "panel-model-takeover-collapsed";
-    function collapse(value) {
-      body.hidden = value;
-      disclosure.setAttribute("aria-expanded", String(!value));
-    }
-    try { collapse(localStorage.getItem(key) === "1"); } catch {}
-    disclosure.onclick = () => {
-      collapse(!body.hidden);
-      try { localStorage.setItem(key, body.hidden ? "1" : "0"); } catch {}
-    };
-    renderModelTakeover();
-  }
-
-  function updateModelTakeover(res, requestId) {
-    if (!res || requestId <= takeoverAfterRequest) return;
-    const next = res.modelTakeover ?? null;
-    const running = res.relay?.status === "running";
-    const available = res.canManageModels === true;
-    if (takeoverLoaded && takeoverAvailable === available && takeoverRunning === running
-        && AGENT_CARD_ORDER.every(id => next?.[id] === takeoverChoices?.[id])) return;
-    takeoverLoaded = true;
-    takeoverAvailable = available;
-    takeoverRunning = running;
-    takeoverChoices = next;
-    renderModelTakeover();
-  }
-
-  async function switchModelTakeover(agentId, enabled, name) {
-    if (takeoverPending.has(agentId)) return;
-    takeoverPending.set(agentId, enabled);
-    renderModelTakeover();
-    try {
-      const data = await api("POST", "/api/model-takeover", { agentId, enabled });
-      if (data.modelTakeover?.[agentId] !== enabled) throw new Error();
-      // Concurrent switches may finish in a different order. Only commit this row.
-      takeoverChoices = { ...takeoverChoices, [agentId]: enabled };
-      const reload = boardLiveAgentIds?.has(agentId) ? "，请重启该客户端使配置生效" : "";
-      toast(name + (enabled ? " 已接管" : " 已切换为直连") + reload);
-    } catch (error) {
-      toast(panelError(error, name + " 切换失败，请重试"), true);
-    } finally {
-      takeoverAfterRequest = statusRequestId;
-      takeoverPending.delete(agentId);
-      renderModelTakeover();
-      void refreshStatus();
-    }
-  }
-
-  function renderModelTakeover() {
-    const list = $("takeoverList");
-    const ids = AGENT_CARD_ORDER.filter(id => installedAgentIds?.has(id));
-    const count = ids.filter(id => takeoverChoices?.[id]).length;
-    $("takeoverCount").textContent = installedAgentIds && takeoverChoices ? count + " / " + ids.length + " 个 Agent" : "";
-    const hint = $("takeoverHint");
-    hint.textContent = !installedAgentIds ? "正在检测 Agent…"
-      : !ids.length ? "未检测到已安装的 Agent。"
-      : !takeoverLoaded ? "正在读取接管设置…"
-      : !takeoverChoices ? "暂时无法读取接管设置。"
-      : !takeoverAvailable ? "当前环境无法修改客户端配置。"
-      : !takeoverRunning ? "Relay 尚未就绪，暂时无法开启接管。"
-      : !count && !takeoverPending.size ? "全部 Agent 直连，Relay 仍在运行。" : "";
-    hint.hidden = !hint.textContent;
-
-    // Preserve keyboard focus while status polls or a switch is in flight.
-    for (const row of [...list.children]) {
-      if (!ids.includes(row.dataset.endpoint) || !takeoverChoices) row.remove();
-    }
-    for (const id of AGENT_CARD_ORDER) {
-      const card = document.querySelector('.agent-cards-container .panel-card[data-agent-id="' + id + '"]');
-      const heading = card?.querySelector(".agent-headings h3");
-      if (!heading) continue;
-      let badge = heading.parentElement.querySelector(".takeover-direct");
-      const direct = takeoverChoices?.[id] === false;
-      if (direct && !badge) {
-        badge = document.createElement("span");
-        badge.className = "badge badge-neutral takeover-direct";
-        badge.textContent = "直连";
-        heading.after(badge);
-        const note = document.createElement("div");
-        note.className = "takeover-direct-note";
-        note.textContent = "使用客户端原生配置。直连用量可在「使用统计」查看，下方仅显示中继请求。";
-        card.querySelector(".agent-top-bar").after(note);
-      } else if (!direct && badge) {
-        badge.remove();
-        card.querySelector(".takeover-direct-note")?.remove();
-      }
-      if (!ids.includes(id) || !takeoverChoices) continue;
-      let row = list.querySelector('[data-endpoint="' + id + '"]');
-      if (!row) {
-        row = document.createElement("label");
-        row.className = "takeover-row";
-        row.dataset.endpoint = id;
-        row.innerHTML = '<span class="takeover-icon" aria-hidden="true"></span><span class="takeover-name"></span>'
-          + '<span class="takeover-state"></span><span class="toggle"><input type="checkbox" role="switch"><span class="slider"></span></span>';
-        const avatar = card.querySelector(".agent-avatar");
-        if (avatar) row.firstElementChild.append(avatar.cloneNode(true));
-        const name = heading.textContent.trim();
-        row.querySelector(".takeover-name").textContent = name;
-        const input = row.querySelector("input");
-        input.setAttribute("aria-label", "接管 " + name + " 的模型配置");
-        input.onchange = () => switchModelTakeover(id, input.checked, name);
-        list.insertBefore(row, list.children[ids.indexOf(id)] ?? null);
-      }
-      const pending = takeoverPending.has(id);
-      const input = row.querySelector("input");
-      input.checked = takeoverPending.get(id) ?? takeoverChoices[id];
-      input.disabled = pending || !takeoverAvailable || (!takeoverRunning && !input.checked);
-      row.dataset.managed = String(input.checked);
-      row.querySelector(".takeover-state").textContent = pending ? "切换中…" : input.checked ? "接管" : "直连";
-      row.title = input.checked ? "关闭后使用客户端原生配置" : "开启后使用 Anyswitch 的模型配置";
-    }
-  }
-
-  // 面板服务（panel-host, 47920）自身的重启窗口：true = 已请求它退出、正在等新
-  // 进程接管 47920。这个窗口里页面的服务端整个没了，徽标和按钮的每秒重算全部
-  // 来自失败请求，不显式压住就会把「面板重启中」误报成「Relay 已停止」。
+  // 等待新进程接管时，暂停状态轮询。
   let panelRestarting = false;
   // 上一次成功 /api/status 看到的进程身份；pid 或 startTime 变了 = 新进程已接管。
   let lastPanelIdentity = { pid: null, startTime: null };
@@ -12846,13 +11847,6 @@ async function api(method, path, body, signal) {
       panelRestarting = true;
       appliedStatusRequestId = statusRequestId;
       const before = { ...lastPanelIdentity };
-      const dot = $("topDot");
-      const statusText = $("topRelayStatus");
-      const sbState = $("sbStateBadge");
-      if (dot) dot.className = "pulse-dot starting";
-      if (statusText) statusText.textContent = "面板服务重启中…";
-      if (sbState) { sbState.className = "badge badge-warn"; sbState.textContent = "重启中"; }
-
       const deadline = Date.now() + PANEL_RESTART_RECOVERY_TIMEOUT_MS;
       let aliveIdentity = null; // 窗口内最后一次「仍在应答」的身份，用于超时时说清是哪种失败
       const timer = setInterval(async () => {
@@ -12887,7 +11881,7 @@ async function api(method, path, body, signal) {
           } else {
             toast("面板服务未能自动恢复，请用桌面快捷方式重新打开 Anyswitch 面板", true);
           }
-          refreshStatus(); // 徽标与按钮回到真实状态
+          refreshStatus();
           dropStartupSplash();
         }
       }, PANEL_RESTART_POLL_MS);
@@ -17139,7 +16133,7 @@ async function api(method, path, body, signal) {
 
   function playViewEnter(name) {
     if (name === "board") {
-      playBoardEnter(document.querySelector(".telemetry-view"));
+      agentBoard.playBoardEnter(document.querySelector(".telemetry-view"));
       return;
     }
     const id = VIEW_ENTER_TARGETS[name];
@@ -17174,6 +16168,8 @@ async function api(method, path, body, signal) {
     resetPageScroll();
     currentView = name;
     document.querySelector(".telemetry-view").hidden = !board;
+    $("boardLayoutSeg").hidden = !board;
+    $("boardSummary").hidden = !board;
     $("skillsView").hidden = !(name === "skills");
     $("presetsView").hidden = !presets;
     $("mcpView").hidden = name !== "mcp";
@@ -17280,88 +16276,6 @@ async function api(method, path, body, signal) {
       resumeTerminalDataStream();
     }
     if (window.panelStartupController) startupViewReady = entryReady;
-  }
-
-  // 单张卡的入场装配：延迟（首卡 100ms、其余 150ms+序位×40ms）、冲样式、挂类、播完清类。
-  // 抽出来是为了让揭示第一拍之后才被放出来的卡也能按同一套曲线补一台阶——它们不在
-  // playBoardEnter 的取样名单里，只能在这之后单独装配（见 armReleasedBoardCards）。
-  function armBoardCardEnter(card, index) {
-    const hero = index === 0;
-    card.style.setProperty("--board-delay", hero ? "100ms" : `${150 + (index - 1) * 40}ms`);
-    card.classList.remove("board-card-enter", "board-card-enter-scale");
-    void getComputedStyle(card).animationName; // 同上：只冲样式，卡片不逐张重排
-    card.classList.add(hero ? "board-card-enter-scale" : "board-card-enter");
-    // 运行日志区是容器，内部日志卡的动画结束会冒泡上来；只认自己那一次，否则整块
-    // 还没浮完就被摘掉入场类，boardEnterInFlight() 也会提前判成收场。
-    const onEnd = (e) => {
-      if (e?.target && e.target !== card) return;
-      card.removeEventListener("animationend", onEnd);
-      card.classList.remove("board-card-enter", "board-card-enter-scale");
-    };
-    card.addEventListener("animationend", onEnd);
-  }
-
-  // 图标行装配：整行接在最后一张可见卡之后 40ms（与卡间距同一格）上浮，行内逐枚图标
-  // 再各错 20ms 淡入——合起来是卡阶梯的下一级，而不是另起一段。位移只做在行这一层
-  // （10px 与卡片同深），图标逐枚只淡入：两层位移叠起来会让人看着发飘，阶梯感交给
-  // 延迟就够。cardCount 与 playBoardEnter 的 cards.length 同口径（.telemetry-view 下
-  // 可见的 .panel-card，含侧栏卡）。
-  // 抽出来还为了另一条路径：揭示第一拍之后 syncBoardIconStrip 会清空整行重铺，新格子
-  // 不在任何取样名单里，只能按同一套参数单独补拍（见 applyAgentCardVisibility）。
-  function armBoardIconStrip(strip, cardCount) {
-    const base = 150 + Math.max(cardCount - 1, 0) * 40;
-    strip.style.setProperty("--board-delay", `${base}ms`);
-    strip.classList.remove("board-strip-enter");
-    void getComputedStyle(strip).animationName; // 同上：只冲样式
-    strip.classList.add("board-strip-enter");
-    // animationend 会从图标冒泡上来：只认行自己那一次，否则行会在第一枚图标播完时
-    // 就被摘掉类名，行自己的上浮半途收场。
-    const onStripEnd = (e) => {
-      if (e.target !== strip) return;
-      strip.removeEventListener("animationend", onStripEnd);
-      strip.classList.remove("board-strip-enter");
-    };
-    strip.addEventListener("animationend", onStripEnd);
-    [...strip.querySelectorAll(".board-icon-slot")].forEach((slot, i) => {
-      slot.style.setProperty("--board-delay", `${base + i * 20}ms`);
-      slot.classList.remove("board-icon-enter");
-      void getComputedStyle(slot).animationName; // 同上：只冲样式
-      slot.classList.add("board-icon-enter");
-      slot.addEventListener("animationend", () => slot.classList.remove("board-icon-enter"), { once: true });
-    });
-  }
-
-  // 看板变体入场：容器整体淡入
-  // 上浮 10px 立即开始；可见 .panel-card 按视觉顺序逐张阶梯——首卡（服务状态）用 scale
-  // 变奏、延迟 100ms，其余淡入+上浮、延迟 150ms+i×40ms。隐藏卡
-  // 跳过不占延迟位；播完即清，1s 轮询只更新卡片内容不重建节点，不会打断动画。
-  function playBoardEnter(view) {
-    view.classList.remove("board-enter");
-    // 只冲样式不冲布局：连切时让动画从 0 重播，代价不该是整块看板重排一遍
-    void getComputedStyle(view).animationName;
-    view.classList.add("board-enter");
-    view.addEventListener("animationend", () => view.classList.remove("board-enter"), { once: true });
-    const cards = boardEnterItems(view);
-    // 首帧卡序接管（panel.html 的 data-prepaint-card-order）生效期间，端点卡的视觉序是
-    // 存档序而非 DOM 序——CSS order 只改绘制不改文档。可信首帧落地前（reorderAgentCards
-    // 尚未摘属性重排）播这段阶梯，按 DOM 序发延迟会把浮入次序画乱（2026-10-08 报障：
-    // 加载态窗口期切回看板，卡片浮出顺序与屏上卡序对不上）。这里把端点卡占的槽位按
-    // 存档序填回；侧栏卡不携 data-agent-id，槽位与延迟天然不动。
-    const prepaintOrder = document.documentElement.getAttribute("data-prepaint-card-order");
-    if (prepaintOrder) {
-      const rank = new Map(prepaintOrder.split(",").map((id, idx) => [id, idx]));
-      const agentCards = cards
-        .filter((el) => rank.has(el.getAttribute("data-agent-id")))
-        .sort((a, b) => rank.get(a.getAttribute("data-agent-id")) - rank.get(b.getAttribute("data-agent-id")));
-      let nextAgent = 0;
-      for (let i = 0; i < cards.length; i++) {
-        if (rank.has(cards[i].getAttribute("data-agent-id"))) cards[i] = agentCards[nextAgent++];
-      }
-    }
-    cards.forEach((el, i) => armBoardCardEnter(el, i));
-    // 图标行不是 .panel-card，上面那圈取样取不到它，只能单独装配（见 armBoardIconStrip）。
-    const strip = view.querySelector(".board-icon-strip");
-    if (strip && !strip.hidden) armBoardIconStrip(strip, cards.length);
   }
 
   // 视图进入工作的让位调度：把目标视图的首次渲染排到「点击已画出高亮」之后。
@@ -21838,18 +20752,23 @@ async function api(method, path, body, signal) {
     toast(toastText, isErr);
   }
 
-  function byokImportSelectedKeys() {
+  function byokImportSelection() {
     const box = $("byokImportGroups");
     if (!box) return [];
     return [...box.querySelectorAll('input[type="checkbox"][data-byok-idx]:checked')]
-      .map((cb) => (byokImportEntries[Number(cb.dataset.byokIdx)] || {}).key)
+      .map((cb) => byokImportEntries[Number(cb.dataset.byokIdx)])
       .filter(Boolean);
   }
 
   function updateByokImportConfirm() {
     const btn = $("skillsModalConfirmBtn");
     if (!btn) return;
-    const n = byokImportSelectedKeys().length;
+    const entries = byokImportSelection();
+    const n = entries.length;
+    const warning = $("byokImportWarning");
+    const agents = new Set(entries.map(entry => entry.agentId).filter(id => agentBoard.isDirect(id)));
+    warning.hidden = !$("byokImportDeleteLocal").checked || !agents.size;
+    warning.textContent = warning.hidden ? "" : "移除后，" + [...agents].map(statsEndpointLabel).join("、") + " 可能无法继续使用所选渠道。";
     btn.textContent = `导入所选（${n}）`;
     btn.disabled = n === 0;
   }
@@ -21868,7 +20787,7 @@ async function api(method, path, body, signal) {
     box.innerHTML = groups.map((g) => {
       const rows = (g.entries || []).map((entry) => {
         const idx = byokImportEntries.length;
-        byokImportEntries.push(entry);
+        byokImportEntries.push({ key: entry.key, agentId: g.agentId });
         return byokImportRowHtml(entry, idx);
       }).join("");
       return `<div class="byok-import-group">` +
@@ -21901,19 +20820,21 @@ async function api(method, path, body, signal) {
       wide: true,
       confirmText: "导入所选（0）",
       bodyHtml: `
-        <div class="byok-import-lead">以下是各端点本地配置中检出、尚未入库的渠道。勾选后导入中央库，并随同步分发到所有端点。</div>
+        <div class="byok-import-lead">选择要导入的本地渠道。</div>
         <div class="byok-import-groups" id="byokImportGroups"><div class="byok-import-empty">加载中…</div></div>
         <label class="byok-import-delete"><input type="checkbox" id="byokImportDeleteLocal" checked>导入后移除端点本地的原始配置</label>
-        <div class="byok-import-note">移除前自动备份原文件；取消勾选则仅入库，本地原样保留。</div>
+        <div class="byok-import-note">移除前自动备份原文件。取消勾选可保留本地配置。</div>
+        <div class="byok-import-note" role="status" id="byokImportWarning" hidden></div>
         <div class="byok-import-footnote">Claude Code 没有可读取的本地渠道配置，不在其列</div>`,
       onConfirm: applyByokImportSelection,
     });
     $("skillsModalConfirmBtn").disabled = true; // 扫描回话且确有勾选前不给确认
+    $("byokImportDeleteLocal").onchange = updateByokImportConfirm;
     runByokImportScan();
   }
 
   async function applyByokImportSelection() {
-    const keys = byokImportSelectedKeys();
+    const keys = byokImportSelection().map(entry => entry.key);
     if (!keys.length || !byokImportTicket) return;
     const deleteLocal = !!$("byokImportDeleteLocal")?.checked;
     try {
@@ -23479,7 +22400,12 @@ async function api(method, path, body, signal) {
       logsLastSig = null;
       Object.assign(logsState, { page: 1, provider: "", status: "all", seq: logsState.seq + 1 });
       $("logStatusFilter").value = "all";
-      $("logStatusFilter").disabled = statsSource === "direct";
+      const direct = statsSource === "direct";
+      $("logStatusFilter").disabled = direct;
+      $("statsOvTtft").closest(".stats-ov-row").hidden = direct;
+      $("statsOvSuccess").closest(".stats-ov-row").hidden = direct;
+      $("statsTtftChart").closest(".stats-quad").hidden = direct;
+      $("statsWorkTitle").hidden = direct;
       showStatsSync();
       if (statsSubTab === "logs") loadLogs();
       else refreshStatsState({ replay: true });
@@ -24778,11 +23704,11 @@ async function api(method, path, body, signal) {
       `<td>${statsFmtInt(r.requests)}</td>` +
       `<td>入 ${formatTokensCn(r.prompt)} / 出 ${formatTokensCn(r.completion)}</td>` +
       `<td>${statsFmtInt(r.sessions)}</td>` +
-      `<td>${statsFmtHours(r.workMs)}</td>` +
+      (statsSource === "direct" ? "" : `<td>${statsFmtHours(r.workMs)}</td>`) +
       `</tr>`).join("");
     el.innerHTML =
       `<div class="stats-table-wrap"><table class="stats-table">` +
-      `<thead><tr><th>端点</th><th>请求数</th><th>Tokens（入/出）</th><th>会话数</th><th>活跃工时</th></tr></thead>` +
+      `<thead><tr><th>端点</th><th>请求数</th><th>Tokens（入/出）</th><th>会话数</th>${statsSource === "direct" ? "" : "<th>活跃工时</th>"}</tr></thead>` +
       `<tbody>${body}</tbody></table></div>`;
   }
 

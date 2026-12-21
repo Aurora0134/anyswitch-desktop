@@ -173,7 +173,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
 <script id="panelCardOrderPrepaint">
 (function () {
   // 看板端点卡的首帧卡序落位——与上面「首帧视图落位」同一形状的病、同一种解法。
-  // 端点卡的真实卡序按「生成中 / 长待命 / 未启动」三段分层（语义见 panel.js
+  // 端点卡的真实卡序按「生成中 / 长待命 / 未启动」三段分层（语义见 board.js
   // reorderAgentCards 的注释），而这个判定只有主脚本取回 /api/agents 才算得出来；
   // 主脚本是 defer 外链，首绘必然早于那次取数，于是普通刷新的首帧只能画出
   // panel.html 里的静态基准序（ZCode 打头），取数落地后再整屏跳一次。让 JS 更早跑
@@ -212,7 +212,7 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
   // /api/environment 才算得出来（panel.js loadInstalledAgentIds），主脚本 defer，
   // 首绘必然早于取数；不预画的话每次刷新都会先闪出全部卡再收掉没装的。
   // 与上面 panelCardOrderPrepaint 同一形状的病、同一种解法：绘制前脚本读上次
-  // 快照把那一帧直接画对，主脚本 applyAgentCardVisibility 挂 [hidden] 接棒后
+  // 快照把那一帧直接画对，board.js 的 layout 挂 [hidden] 接棒后
   // 摘掉 <html> 属性，这层样式整体失效。
   // 快照只存「已安装」清单：非字符串数组、空集、含未登记 id 一律不画——
   // 宁可闪一次，也不把在装的卡藏掉（fail-open，与运行时同口径）。
@@ -241,11 +241,11 @@ if (window.anyswitchDesktop) document.documentElement.setAttribute("data-desktop
 </script>
 <script id="panelBoardLayoutPrepaint">
 (function () {
-  // 看板排布（设置→显示，本机浏览器偏好）的首帧落位——与上面两张首帧脚本同一形状的病、
+  // 看板排布（本机浏览器偏好）的首帧落位——与上面两张首帧脚本同一形状的病、
   // 同一种解法：某张卡该不该上屏、以什么形态上屏，只有主脚本取回 /api/agents 才算得出来，
   // 主脚本 defer，首绘必然早于取数；不预画的话每次刷新都会先闪出全部占位卡再收掉。
   // 存档两份：排布 panel-board-layout（"all" / "compact" / "live-only"，缺省即 "all"）与
-  // 上一帧运行中的端点 id 集 anyswitch.board-live-agents（由 refreshAgents 写）。
+  // 上一帧运行中的端点 id 集 anyswitch.board-live-agents（由 board.js 的 applyFrame 写）。
   // 清单缺失、非数组、含未登记 id 或重复一律不画——宁可闪一次，也不把在跑的卡藏掉；
   // 空数组是合法状态（一个都没在跑），照画：那正是开着「仅运行中」时的空看板。
   // 「图标行」档的首帧：把「不在运行中集合」的卡整卡藏掉，由运行时补画图标行——
@@ -544,9 +544,11 @@ if (window.panelStartupController) panelStartupPlay();
 <header class="site-head">
   <div class="layout-container head-inner" id="mainHeadInner">
     <h1 class="page-title" id="pageTitle">看板</h1>
-    <div class="meta-pill">
-      <span class="pulse-dot running" id="topDot"></span>
-      <span id="topRelayStatus">Relay 运行中 (47921)</span>
+    <span class="board-summary" id="boardSummary" aria-live="polite"></span>
+    <div class="seg-switch board-layout-seg" id="boardLayoutSeg" role="radiogroup" aria-label="看板排布">
+      <button type="button" class="seg-switch-btn" data-board-layout-choice="all" role="radio" aria-checked="true">全部</button>
+      <button type="button" class="seg-switch-btn" data-board-layout-choice="compact" role="radio" aria-checked="false">图标行</button>
+      <button type="button" class="seg-switch-btn" data-board-layout-choice="live-only" role="radio" aria-checked="false">仅运行中</button>
     </div>
   </div>
   <div class="layout-container head-inner" id="settingsHeadInner" hidden>
@@ -687,96 +689,9 @@ if (window.panelStartupController) panelStartupPlay();
 <main class="layout-container">
 
   <section class="telemetry-view">
+    <div class="board-notice" id="boardNotice" role="status" hidden></div>
     <div class="telemetry-layout-grid">
-      
-      <!-- 左侧：服务状态控制与实时日志 (Sidebar) -->
-      <aside class="sidebar-col">
-        <!-- 运行概览 -->
-        <div class="panel-card" id="serviceCard" data-pending>
-          <div class="card-header">
-            <h2 class="card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-              服务状态
-            </h2>
-            <span class="badge badge-ok" id="sbStateBadge">运行正常</span>
-          </div>
-          <div class="card-body">
-            <div class="prop-list">
-              <div class="prop-row">
-                <span class="prop-name">监听地址</span>
-                <span class="prop-val" id="sbHost">127.0.0.1:47921</span>
-                <span class="sessions-skel board-side-skel" aria-hidden="true"></span>
-              </div>
-              <div class="prop-row">
-                <span class="prop-name">已连续运行</span>
-                <span class="prop-val" id="sbUptime">-</span>
-              </div>
-            </div>
-            <div class="model-takeover">
-              <button type="button" id="takeoverDisclosure" aria-controls="takeoverBody" aria-expanded="true">
-                模型接管
-                <span id="takeoverCount"></span>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-              </button>
-              <div id="takeoverBody">
-                <div id="takeoverList"></div>
-                <div id="takeoverHint" role="status">正在检测 Agent…</div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="panel-card" id="msCard">
-          <div class="card-header">
-            <h2 class="card-title">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6"/><rect x="12" y="8" width="3" height="10"/><rect x="17" y="4" width="3" height="14"/></svg>
-              状态检测
-            </h2>
-          </div>
-          <div class="card-body" style="padding:14px 18px;">
-            <div class="ms-list" id="msList"></div>
-            <p class="ms-empty" id="msEmpty">近 8h 暂无调用记录</p>
-          </div>
-        </div>
-
-        <!-- 运行日志消息流（无框）。整区显隐由设置→通用的「记录运行日志」开关驱动
-             （panel.js#applyLoggingEnabled）：记录停掉后这块一并隐藏。消息卡自身即框，
-             外面不再套 panel-card；连接状态不上屏，活着由新消息到达证明。 -->
-        <div class="live-log-region" id="liveLogCard">
-          <div class="live-log" id="liveLog" data-state="collapsed" aria-labelledby="liveLogTitle">
-            <div class="live-log-bar">
-              <h2 class="live-log-title" id="liveLogTitle">运行日志</h2>
-              <span class="live-log-actions">
-                <button class="log-clear-btn" id="clearLog" type="button">清空</button>
-                <button class="live-log-toggle" id="logToggle" type="button" aria-expanded="false" aria-controls="logBody">
-                  <span class="live-log-toggle-text">展开</span>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-                </button>
-              </span>
-            </div>
-            <div class="live-log-stage" id="liveLogStage">
-              <div class="live-log-stack" id="logStack" aria-hidden="true"></div>
-              <!-- logLimitNote：超出保留上限被裁掉的更早日志的留痕行，初始 hidden，
-                   有裁掉才由 panel.js#syncLogLimitNote 填字揭开；常驻视口最旧端。
-                   logEmpty：展开态零条目时的空态行，与消息卡同皮的一行「暂无内容」，
-                   初始 hidden，显隐只由 panel.js#syncLogEmpty 切；有日志即退场。 -->
-              <div class="live-log-viewport" id="logBody" role="log" tabindex="-1" inert><div class="live-log-empty" id="logEmpty" hidden>暂无内容</div><div class="live-log-limit" id="logLimitNote" hidden></div></div>
-              <div class="live-log-motion" id="logMotion" aria-hidden="true" inert></div>
-              <!-- 加载骨架：只在 <html data-board="pending"> 期上屏（见 panel.css 同
-                   名段），三条 shimmer 卡取叠卡槽位的层位与缩放，剪影即真叠卡。恒
-                   aria-hidden、无文字；翻 live 后整段样式失效，JS 不跑时停在加载态。 -->
-              <div class="live-log-skel" aria-hidden="true">
-                <div class="live-log-skel-card sessions-skel" data-slot="0"></div>
-                <div class="live-log-skel-card sessions-skel" data-slot="1"></div>
-                <div class="live-log-skel-card sessions-skel" data-slot="2"></div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <!-- 右侧：Agent 观测主网格 (Main Content) -->
-      <section class="main-col">
+      <section class="main-col" aria-label="Agent">
         <div class="agent-cards-container">
           <!-- 1. ZCode 模块 -->
           <div class="panel-card" data-agent-id="zcode">
@@ -923,7 +838,6 @@ if (window.panelStartupController) panelStartupPlay();
                 </div>
                 <div class="agent-actions">
                   <div id="dshModelBadgesList" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></div>
-                  <span class="badge badge-neutral" id="dshStateBadge">未运行</span>
                   <button type="button" class="agent-detail-fold" data-prefix="dsh" aria-expanded="false" title="展开/收起详细遥测">展开 ▾</button>
                 </div>
               </div>
@@ -1164,7 +1078,6 @@ if (window.panelStartupController) panelStartupPlay();
                 </div>
                 <div class="agent-actions">
                   <div id="qoderModelBadgesList" style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;"></div>
-                  <span class="badge badge-neutral" id="qoderStateBadge">未运行</span>
                   <button type="button" class="agent-detail-fold" id="qoderDetailFoldBtn" aria-expanded="false" title="展开/收起详细遥测">展开 ▾</button>
                 </div>
               </div>
@@ -1517,18 +1430,64 @@ if (window.panelStartupController) panelStartupPlay();
             </div>
           </div>
 
+          <h2 class="board-idle-title" id="boardIdleTitle" hidden></h2>
         </div>
 
-        <!-- 看板「图标行」排布的图标行：未运行的已安装端点收进这里（32px 图标横排，
-             宽了就换行，不做横滚）。运行中的端点保持完整卡片在上，此行只收未运行的；
-             空行整行隐藏。由 panel.js 的 applyAgentCardVisibility 填充与显隐。
-
-             刻意放在 .agent-cards-container **之外**（同属 .main-col，作它的后一个兄弟）：
-             卡序重排是 container.append(...cards) 整批搬卡，把节点搬进容器末位；只要本行
-             不是容器的孩子，结构上就不可能被搬到卡列前面去。2026-11-01 两次尝试把「钉回
-             末位」写进补画逻辑都失效（只覆盖可见性重算那条路径），故改由结构保证。 -->
-        <div class="board-icon-strip" id="boardIconStrip" role="list" aria-label="未运行的 Agent" hidden></div>
+        <!-- 图标行保留在卡列外，重排 Agent 卡时不受影响。 -->
+        <div class="board-icon-strip" id="boardIconStrip" role="group" aria-label="未运行的 Agent" hidden></div>
+        <div class="panel-card board-icon-control" id="boardIconControl" hidden></div>
       </section>
+
+      <aside class="sidebar-col">
+        <div class="panel-card" id="msCard">
+          <div class="card-header">
+            <h2 class="card-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6"/><rect x="12" y="8" width="3" height="10"/><rect x="17" y="4" width="3" height="14"/></svg>
+              中继表现
+            </h2>
+            <span id="msPeriod" class="ms-period">近 8 小时</span>
+          </div>
+          <div class="card-body" style="padding:14px 18px;">
+            <div class="ms-list" id="msList"></div>
+            <p class="ms-empty" id="msEmpty">正在加载…</p>
+          </div>
+        </div>
+
+        <!-- 运行日志消息流（无框）。整区显隐由设置→通用的「记录运行日志」开关驱动
+             （panel.js#applyLoggingEnabled）：记录停掉后这块一并隐藏。消息卡自身即框，
+             外面不再套 panel-card；连接状态不上屏，活着由新消息到达证明。 -->
+        <div class="live-log-region" id="liveLogCard">
+          <div class="live-log" id="liveLog" data-state="collapsed" aria-labelledby="liveLogTitle">
+            <div class="live-log-bar">
+              <h2 class="live-log-title" id="liveLogTitle">运行日志</h2>
+              <span class="live-log-actions">
+                <button class="log-clear-btn" id="clearLog" type="button">清空</button>
+                <button class="live-log-toggle" id="logToggle" type="button" aria-expanded="false" aria-controls="logBody">
+                  <span class="live-log-toggle-text">展开</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+              </span>
+            </div>
+            <div class="live-log-stage" id="liveLogStage">
+              <div class="live-log-stack" id="logStack" aria-hidden="true"></div>
+              <!-- logLimitNote：超出保留上限被裁掉的更早日志的留痕行，初始 hidden，
+                   有裁掉才由 panel.js#syncLogLimitNote 填字揭开；常驻视口最旧端。
+                   logEmpty：展开态零条目时的空态行，与消息卡同皮的一行「暂无内容」，
+                   初始 hidden，显隐只由 panel.js#syncLogEmpty 切；有日志即退场。 -->
+              <div class="live-log-viewport" id="logBody" role="log" tabindex="-1" inert><div class="live-log-empty" id="logEmpty" hidden>暂无内容</div><div class="live-log-limit" id="logLimitNote" hidden></div></div>
+              <div class="live-log-motion" id="logMotion" aria-hidden="true" inert></div>
+              <!-- 加载骨架：只在 <html data-board="pending"> 期上屏（见 panel.css 同
+                   名段），三条 shimmer 卡取叠卡槽位的层位与缩放，剪影即真叠卡。恒
+                   aria-hidden、无文字；翻 live 后整段样式失效，JS 不跑时停在加载态。 -->
+              <div class="live-log-skel" aria-hidden="true">
+                <div class="live-log-skel-card sessions-skel" data-slot="0"></div>
+                <div class="live-log-skel-card sessions-skel" data-slot="1"></div>
+                <div class="live-log-skel-card sessions-skel" data-slot="2"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
     </div>
   </section>
 
@@ -1972,7 +1931,7 @@ if (window.panelStartupController) panelStartupPlay();
       <div class="card-header">
         <h2 class="card-title">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-          端点会话 / 工时
+          端点会话<span id="statsWorkTitle"> / 工时</span>
         </h2>
       </div>
       <div class="card-body" id="statsEndpoints"></div>
@@ -2271,23 +2230,6 @@ if (window.panelStartupController) panelStartupPlay();
               <span class="slider"></span>
             </label>
           </div>
-          <!-- 看板排布：本机浏览器偏好，存档在 localStorage 的 panel-board-layout
-               （"all" / "compact" / "live-only"，缺省即 "all"），不 POST、不进 settingsSaving。
-               看板卡显隐由 panel.js 的 applyAgentCardVisibility 一处出口合并（与「未安装」过滤
-               同一把闸）；同一份存档还被 head 里的 panelBoardLayoutPrepaint 读去画首帧。
-               三档：全部 = 所有已安装 Agent 卡纵向铺开；图标行 = 运行中的保持完整卡片、未运行的
-               收进底部图标行（32px 图标横排，宽了就换行，不做横滚）；仅运行中 = 只留运行中的完整卡片。 -->
-          <div class="modal-item">
-            <div>
-              <div class="modal-item-title">看板排布</div>
-              <div class="modal-item-desc" id="boardLayoutDesc">全部已安装端点以完整卡片纵向铺开。</div>
-            </div>
-            <div class="seg-switch" id="boardLayoutSeg" role="radiogroup" aria-label="看板排布">
-              <button type="button" class="seg-switch-btn" data-board-layout-choice="all" role="radio" aria-checked="true">全部</button>
-              <button type="button" class="seg-switch-btn" data-board-layout-choice="compact" role="radio" aria-checked="false">图标行</button>
-              <button type="button" class="seg-switch-btn" data-board-layout-choice="live-only" role="radio" aria-checked="false">仅运行中</button>
-            </div>
-          </div>
           <div class="modal-item">
             <div>
               <div class="modal-item-title">折线视窗节点数</div>
@@ -2379,13 +2321,12 @@ if (window.panelStartupController) panelStartupPlay();
         </div>
       </div>
 
-      <!-- Claude Code 卡：一个启动开关 + 一个会话缓存开关 + 一组档位接管。bypassPermissions 开 =
+      <!-- Claude Code 卡：一个启动开关 + 一个会话缓存开关 + 一组档位映射。bypassPermissions 开 =
            一键启动 Claude Code 时跳过工具权限确认；「会话缓存优化」（midSystemRewrite，
            默认开）把对话中途的 system 提示改写成普通消息发送，保住渠道的前缀缓存；
-           「接管默认模型」是四档映射的
-           总开关，关时收起下方四行、映射暂停生效但已填的值保留。四行是下拉选择
+           「默认模型映射」是四档映射的总开关，关时收起下方四行、映射暂停生效但已填的值保留。四行是下拉选择
            （select），值 = anyswitch 托管模型的完整模型名（anthropic/渠道/模型），
-           首项「不接管」= 该档位不接管；卡面只显示「[渠道名] 模型显示名」与
+           首项「不映射」保留该档位的原生选择；卡面只显示「[渠道名] 模型显示名」与
            「[Anyswitch] 映射模型名」，wire
            前缀不进用户可读文本。选项由 panel.js 从 store
            state 生成：先是 Anyswitch 自建的映射模型（启用中且链非空），其后是
@@ -2426,8 +2367,8 @@ if (window.panelStartupController) panelStartupPlay();
           </div>
           <div class="modal-item">
             <div>
-              <div class="modal-item-title">接管默认模型</div>
-              <div class="modal-item-desc">开启后，Sonnet / Opus / Fable / Haiku 四个默认档位按下方指定模型应答；关闭后暂停接管，下方配置收起，已填写的映射保留。</div>
+              <div class="modal-item-title">默认模型映射</div>
+              <div class="modal-item-desc">为各默认档位指定响应模型。关闭后保留已有配置。</div>
             </div>
             <label class="toggle">
               <input type="checkbox" id="claudeTierEnabledToggle">
@@ -2463,7 +2404,7 @@ if (window.panelStartupController) panelStartupPlay();
         </div>
       </div>
 
-      <!-- 「运行日志」卡：主开关「记录运行日志」+ 从属项「日志级别」。关掉后左侧那块
+      <!-- 「运行日志」卡：主开关「记录运行日志」+ 从属项「日志级别」。关掉后看板的
            运行日志整区隐去——记录已经停了，留一块永远空着的窗只是噪声。默认开，
            升级上来的安装行为不变。级别只挑「窗里显示哪些行」，日志文件照旧全量。 -->
       <div class="panel-card">
@@ -2477,7 +2418,7 @@ if (window.panelStartupController) panelStartupPlay();
           <div class="modal-item">
             <div>
               <div class="modal-item-title">记录运行日志</div>
-              <div class="modal-item-desc">记录 Anyswitch 自身与各端点的运行日志，显示在左侧的运行日志中。关闭后停止记录，左侧的运行日志一并隐藏。</div>
+              <div class="modal-item-desc">记录 Anyswitch 和各 Agent 的运行日志。关闭后停止记录并隐藏日志区。</div>
             </div>
             <label class="toggle">
               <input type="checkbox" id="loggingEnabledToggle">
@@ -2520,7 +2461,7 @@ if (window.panelStartupController) panelStartupPlay();
           <button class="btn btn-primary" id="mappingAddBtn" disabled>＋ 新建映射</button>
         </div>
         <div class="card-body">
-          <div class="mapping-intro">启用后，可在客户端的 Anyswitch 分组中选择映射名称。</div>
+          <div class="mapping-intro">接管后可在客户端的 Anyswitch 分组选择已启用的映射。</div>
           <div id="mappingList"></div>
         </div>
       </div>
@@ -3252,6 +3193,7 @@ if (window.panelStartupController) panelStartupPlay();
 <script src="/panel/assets/xterm-webgl.js" defer></script>
 <script src="/panel/assets/wallpaper-theme.js" defer></script>
 <script src="/panel/assets/mcp.js" defer></script>
+<script src="/panel/assets/board.js" defer></script>
 <script src="/panel/assets/panel.js" defer></script>
 </body>
 </html>

@@ -1396,6 +1396,37 @@ export function createPanelRouter({
     return null;
   }
 
+  // 续接功能会从多个候选里挑最新存档。读数只用唯一命中或明确续接的对话，
+  // 标记跟随绑定对象，换绑即失效，不改变持久化格式或续接行为。
+  const ambiguousMetricBindings = new WeakSet();
+  function hasCompetingTerminal(sessions, session, conversationId) {
+    return sessions.some((other) => other !== session && other.status === "running" && other.agentId === session.agentId && (
+      other.boundConversation?.id === conversationId || other.resume?.id === conversationId
+      || (!session.resume && !other.resume && sameCwd(other.cwd, session.cwd))
+    ));
+  }
+
+  function attachTerminalMetrics(sessions, store) {
+    if (!sessionUsage?.terminalMetrics) return;
+    for (const session of sessions) {
+      const { agentId, spawnedAt } = session;
+      if (session.status !== "running" || !RESUMABLE_AGENTS.has(agentId)
+          || !Number.isFinite(spawnedAt) || spawnedAt <= 0) continue;
+      const binding = session.boundConversation && store.get(session.id);
+      const conversation = binding && binding.boundAt >= spawnedAt && !ambiguousMetricBindings.has(binding)
+        ? session.boundConversation : session.resume;
+      if (conversation?.endpoint !== agentId || typeof conversation.id !== "string" || !conversation.id
+          || hasCompetingTerminal(sessions, session, conversation.id)) continue;
+      // 内切和复活都复用终端 id，限制在本代进程的时间窗内。
+      try {
+        const metrics = sessionUsage.terminalMetrics(agentId, conversation.id, spawnedAt);
+        if (metrics && metrics.lastAt >= spawnedAt) session.directMetrics = metrics;
+      } catch {
+        // 读数缺失不能影响会话列表。
+      }
+    }
+  }
+
   async function handleTerminalSessionsList(res) {
     const list = await fetchTerminalSessionsList(relayRoot);
     if (list === null) return sendJson(res, 503, { ok: false, error: "terminal_host_unavailable" });
@@ -1419,6 +1450,7 @@ export function createPanelRouter({
       session.boundConversation = { endpoint: binding.agentId, id: binding.conversationId };
     }
     scheduleBindingCapture(sessions);
+    attachTerminalMetrics(sessions, store);
     // 空列表仍要清理失效绑定，但无需唤醒各客户端的会话扫描和保温定时器。
     const feed = sessions.length ? await pulledDetectedProcesses(terminalPullToken()) : null;
     const detected = feed ? feed.processes : null;
@@ -1704,7 +1736,11 @@ export function createPanelRouter({
           bindingCaptureMissStreak.delete(session.id);
           // 扫描期间可能已被兜底路径绑上：已有绑定不覆盖。
           if (!store.get(session.id)) {
-            store.set(session.id, bindingFromMeta(picked, { agentId: session.agentId, cwd: session.cwd }, "bound"));
+            const binding = store.set(session.id, bindingFromMeta(picked, captured, "bound"));
+            if (binding && sessionUsage?.terminalMetrics && (hasCompetingTerminal(sessions, session, picked.id)
+                || !pickRefreshedMeta(metas, { ...captured, sinceMs: session.spawnedAt }))) {
+              ambiguousMetricBindings.add(binding);
+            }
           }
         })
         .catch(() => {});
@@ -2972,8 +3008,8 @@ export function createPanelRouter({
       const snap = lastPulledStability.snap;
       return sendJson(res, 200, { ok: true, ...snap, stale: true, models: annotateStabilityModels(snap.models) });
     }
-    if (!metricsCollector?.getModelStability) {
-      sendJson(res, 200, { ok: true, window: "8h", buckets: 48, models: [] });
+    if (desktopMode || !metricsCollector?.getModelStability) {
+      sendJson(res, 200, { ok: true, unavailable: true, window: "8h", buckets: 48, models: [] });
       return;
     }
     try {
@@ -3209,6 +3245,9 @@ export function createPanelRouter({
       return servePanelFile(res, req, REPO_PANEL_CSS, "text/css; charset=utf-8");
     }
 
+    if (path === "/panel/assets/board.js" && (method === "GET" || method === "HEAD")) {
+      return servePanelFile(res, req, join(APP_DIR, "panel-ui", "board.js"), "text/javascript; charset=utf-8");
+    }
     if (path === "/panel/assets/mcp.js" && (method === "GET" || method === "HEAD")) {
       return servePanelFile(res, req, join(APP_DIR, "panel-ui", "mcp.js"), "text/javascript; charset=utf-8");
     }

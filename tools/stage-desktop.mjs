@@ -20,7 +20,7 @@ const serviceFiles = [
   'LICENSE', 'NOTICE', 'anyswitch.ico', 'dpapi.ps1', 'codex-model-catalog-template.json',
   'thinking-efforts-baseline.json', 'docs/assets/logo.png', 'skills/anyswitch-preset/SKILL.md',
   'desktop/runtime-host.mjs', 'desktop/desktop-dispatch.mjs', 'desktop/update-channel.cjs', 'panel-ui/panel.html', 'panel-ui/panel.css', 'panel-ui/panel.js',
-  'panel-ui/mcp.js', 'panel-ui/wallpaper-theme.js', 'panel-ui/style-lab/default.css', 'panel-ui/style-lab/cyan.css',
+  'panel-ui/board.js', 'panel-ui/mcp.js', 'panel-ui/wallpaper-theme.js', 'panel-ui/style-lab/default.css', 'panel-ui/style-lab/cyan.css',
   'panel-ui/style-lab/aurora.css', 'panel-ui/style-lab/sepia.css',
 ];
 const xterm = {

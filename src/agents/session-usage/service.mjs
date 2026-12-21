@@ -1,10 +1,52 @@
 import { Worker } from "node:worker_threads";
 import { trimRequestDetail } from "../../shared/usage-rollup.mjs";
+import { dayKey } from "../../shared/usage-journal.mjs";
+import { DEFAULT_SPARK_WINDOW_POINTS } from "../../relay/relay-settings.mjs";
+import { sampleCacheHitRate, sampleTps, windowTps } from "../agent-metrics.mjs";
+import { digest } from "./events.mjs";
 
-// Only the resident panel starts a worker. The relay, terminal attribution and
-// live health metrics continue to consume the unmodified relay journal.
+function cacheRate(sample) {
+  return sample.cached == null ? null : sampleCacheHitRate(sample);
+}
+
+function terminalSnapshot(samples, sinceMs) {
+  const last = samples.at(-1);
+  if (!last) return null;
+  const turn = last.agentId === "codex" || last.agentId === "claude";
+  const tokens = { prompt: 0, completion: 0, cached: 0 };
+  let workMs = null;
+  // Walk backwards by end time to count overlapping work just once.
+  let boundary = Infinity;
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const s = samples[i];
+    tokens.prompt += s.prompt;
+    tokens.completion += s.completion;
+    if (s.cached == null) tokens.cached = null;
+    else if (tokens.cached != null) tokens.cached += s.cached;
+    if (turn || s.durationMs == null) continue;
+    const start = Math.max(sinceMs, s.ts - s.durationMs);
+    workMs = (workMs ?? 0) + Math.max(0, Math.min(s.ts, boundary) - start);
+    boundary = Math.min(boundary, start);
+  }
+  const recent = samples.slice(-DEFAULT_SPARK_WINDOW_POINTS);
+  return {
+    lastAt: last.ts, model: last.model === "未知模型" ? null : last.model,
+    ttftMs: last.ttftMs, tps: windowTps(samples), cacheHitRate: cacheRate(last),
+    workMs: turn ? last.durationMs : workMs, turn, tokens,
+    requestCount: last.group ? null : samples.length,
+    sparkHistory: {
+      ttft: recent.filter(s => s.ttftMs != null).map(s => Number((s.ttftMs / 1000).toFixed(2))),
+      tps: recent.map(sampleTps).filter(n => n != null),
+      cache: recent.map(cacheRate).filter(n => n != null),
+    },
+  };
+}
+
+// Only the resident panel starts a worker. Terminal samples are a separate
+// view of its direct rows. They never feed the relay or the health metrics.
 export function createSessionUsage({ dir, roots, interval = 30_000 }) {
   const days = new Map();
+  const snapshots = new Map();
   let worker;
   let timer;
   let closed = false;
@@ -25,10 +67,11 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
       }
       let first = true;
       worker.on("message", ({ changed, errors, cutoff }) => {
+        if (first || changed.length) snapshots.clear();
         if (first) days.clear();
         first = false;
-        for (const { day, rows, fold } of changed) {
-          if (rows.length) days.set(day, { rows, fold });
+        for (const { day, rows, fold, sessions } of changed) {
+          if (rows.length) days.set(day, { rows, fold, sessions });
           else days.delete(day);
         }
         for (const [day, entry] of days) if (day < cutoff) trimRequestDetail(entry.fold);
@@ -61,6 +104,24 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
     },
     rows(from, to) {
       return [...days].filter(([day]) => day >= from && day <= to).map(([, entry]) => entry.rows);
+    },
+    terminalMetrics(agentId, conversationId, sinceMs) {
+      if (!agentId || !conversationId || !Number.isFinite(sinceMs)) return null;
+      const key = agentId + ":" + digest(conversationId);
+      const cached = snapshots.get(key);
+      if (cached?.sinceMs === sinceMs) return cached.value;
+      const from = dayKey(sinceMs);
+      const samples = [];
+      for (const day of [...days.keys()].filter(d => d >= from).sort()) {
+        const { rows, sessions } = days.get(day);
+        for (const ref of sessions.get(key) ?? []) {
+          const row = rows[ref.index];
+          if (row.ts >= sinceMs) samples.push({ ...row, ...ref });
+        }
+      }
+      const value = terminalSnapshot(samples, sinceMs);
+      snapshots.set(key, { sinceMs, value });
+      return value;
     },
     close() {
       closed = true;

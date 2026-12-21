@@ -358,9 +358,6 @@
   }
   @media (max-width: 640px) {
     :root[data-desktop-window] body > .site-head .head-inner { gap: 8px; padding-right: 12px; }
-    :root[data-desktop-window] .site-head .meta-pill { min-width: 0; }
-    :root[data-desktop-window] #topRelayStatus { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    :root[data-desktop-window] #topDot { flex-shrink: 0; }
   }
 
   /* 顶部导航条 */
@@ -383,11 +380,17 @@
   }
   .brand-text h1 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 
-  .meta-pill {
-    display: flex; align-items: center; gap: 8px;
-    background: var(--surface); border: 1px solid var(--border);
-    padding: 4px 10px; border-radius: var(--radius-sm, 6px); font-size: 12px;
-    font-family: var(--font-mono); color: var(--text-2);
+  .site-head .head-inner:has(.board-layout-seg) { container: board-head / inline-size; }
+  .page-title:has(+ .board-summary) { margin-right: 0; white-space: nowrap; }
+  .board-summary, .ms-period {
+    color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums;
+  }
+  .board-layout-seg { margin-left: auto; }
+  @container board-head (width < 440px) {
+    .board-summary { display: none; }
+  }
+  @container board-head (width < 250px) {
+    .board-layout-seg .seg-switch-btn { font-size: 12px; padding-inline: 5px; }
   }
 
   /* 常驻侧栏：窄档为 72px 图标栏，宽档为 216px。浮层显示在栏上方。 */
@@ -1154,25 +1157,6 @@
   #railCollapseBtn :is(#railIcoCollapse, #railIcoExpand) { width: 12.5px; height: 12.5px; }
   .icon-btn svg[hidden] { display: none !important; }
 
-  /* 呼吸指示灯 */
-  .pulse-dot {
-    width: 8px; height: 8px; border-radius: 50%; display: inline-block;
-    background: var(--text-4); transition: background 200ms ease;
-  }
-  .pulse-dot.running {
-    background: var(--ok);
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-    animation: pulseGlow 2s infinite cubic-bezier(0.66, 0, 0, 1);
-  }
-  .pulse-dot.stopped { background: var(--danger); }
-  .pulse-dot.starting { background: var(--warn); }
-
-  @keyframes pulseGlow {
-    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
-    70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-  }
-
   /* 页面主体布局 */
   main.layout-container {
     padding-top: 24px;
@@ -1180,58 +1164,34 @@
   }
 
   .telemetry-view { container: board / inline-size; }
-  /* 347px 给状态检测留足 48 根柱，双栏时端点区至少保留 523px。 */
+  .board-notice {
+    margin-bottom: 14px; padding: 10px 14px; border-radius: var(--radius-md, 8px);
+    color: var(--warn); background: var(--warn-soft); border: 1px solid var(--warn-border);
+    font-size: 12.5px; overflow-wrap: anywhere;
+  }
+  /* 右侧中继表现需容纳 48 根柱，双栏时 Agent 区至少保留 523px。 */
   .telemetry-layout-grid {
+    --board-gap: 20px;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 20px;
+    gap: var(--board-gap);
     align-items: start;
   }
   @container board (width >= 890px) {
-    .telemetry-layout-grid { grid-template-columns: 347px minmax(0, 1fr); }
+    .telemetry-layout-grid { grid-template-columns: minmax(0, 1fr) 347px; }
   }
   .sidebar-col, .main-col {
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: var(--board-gap);
     min-width: 0;
   }
   @container board (width < 890px) {
-    .telemetry-layout-grid, .sidebar-col, .main-col { gap: 12px; }
+    .telemetry-layout-grid { --board-gap: 12px; }
     .sidebar-col .card-body { padding-block: 10px; }
     .sidebar-col .card-header { padding-block: 8px; }
-    .sidebar-col .prop-list { gap: 6px; }
     .live-log-bar, .live-log-actions { flex-wrap: wrap; }
   }
-  @container board (660px <= width < 890px) {
-    .sidebar-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-    .sidebar-col .live-log-region, .sidebar-col #msCard { grid-column: 1 / -1; }
-  }
-
-  .model-takeover { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
-  #takeoverDisclosure {
-    display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 0; border: 0;
-    font: inherit; font-size: 13px; font-weight: 600; color: var(--text); background: transparent; cursor: pointer;
-  }
-  #takeoverDisclosure svg { color: var(--text-3); }
-  #takeoverDisclosure[aria-expanded="true"] svg { transform: rotate(180deg); }
-  #takeoverDisclosure:hover, #takeoverDisclosure:hover svg { color: var(--accent); }
-  #takeoverCount { margin-left: auto; color: var(--text-3); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
-  #takeoverList { margin-top: 6px; }
-  .takeover-row { display: flex; align-items: center; gap: 8px; min-height: 39px; font-size: 13px; color: var(--text); cursor: pointer; }
-  .takeover-icon { width: 21px; height: 21px; display: grid; place-content: center; flex: none; }
-  .takeover-icon .agent-avatar { transform: scale(.65625); }
-  .takeover-state { margin-left: auto; color: var(--text-3); font-size: 12px; white-space: nowrap; }
-  .takeover-row[data-managed="true"] .takeover-state { color: var(--accent); }
-  .takeover-row .toggle { transform: scale(.86); transform-origin: right center; margin-left: -3px; }
-  .takeover-row:has(input:disabled) { cursor: default; }
-  .takeover-row input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 3px; }
-  #takeoverHint { margin-top: 6px; font-size: 12px; line-height: 1.55; color: var(--text-3); }
-  .agent-headings .takeover-direct { flex: none; }
-  .takeover-direct-note { margin: -3px 0 12px; color: var(--text-3); font-size: 12px; line-height: 1.55; }
-  .card-collapsed .takeover-direct-note { display: none; }
-  .sidebar-col .prop-row { gap: 8px; }
-  .sidebar-col .prop-val { min-width: 0; overflow-wrap: anywhere; text-align: right; }
 
   /* 卡片通用组件 */
   .panel-card {
@@ -1244,18 +1204,40 @@
   }
   .panel-card:hover { border-color: var(--border-strong); }
 
-  /* 未运行卡片收起态：压缩留白、隐藏空态提示，只保留卡片头一行 */
-  .panel-card.card-collapsed .card-body { padding: 14px 18px; }
-  .panel-card.card-collapsed .empty-hint { display: none; }
-  .panel-card.card-collapsed .agent-top-bar { margin-bottom: 0; }
-  /* 端点详情折叠钮：zcode/dsh/qoder 走旧 id 接线，claude/kimi/opencode/pi/codex 走
-     data-prefix 事件委托；运行中默认收起，未运行（card-collapsed）时藏钮 */
+  /* 未运行的 Agent 仍用原卡节点，共用一组外框。 */
+  .board-idle-title {
+    margin: 0 2px calc(10px - var(--board-gap));
+    font-size: 12px; font-weight: 500; color: var(--text-3);
+  }
+  .agent-cards-container > .panel-card.card-collapsed {
+    box-shadow: none !important; background-image: none;
+  }
+  .main-col .agent-cards-container > .panel-card.card-collapsed:hover {
+    border-color: var(--border); transform: none;
+  }
+  .agent-cards-container > .panel-card.card-collapsed:not(.idle-first) {
+    margin-top: calc(-1 * var(--board-gap));
+    border-top-left-radius: 0; border-top-right-radius: 0;
+  }
+  .agent-cards-container > .panel-card.card-collapsed:not(.idle-last) {
+    border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+  }
+  .panel-card.card-collapsed .card-body { padding: 9px 16px; }
+  :is(.card-collapsed, .board-icon-control) .agent-brand { gap: 8px; }
+  :is(.card-collapsed, .board-icon-control) .agent-avatar { transform: scale(.75); margin: 0 -4px; }
+  :is(.card-collapsed, .board-icon-control) .agent-headings h3 { font-size: 13px; font-weight: 600; }
+
+  /* 暂无遥测时保留进程状态、切换按钮与错误信息。徽标容器有内联 display。 */
+  .agent-cards-container .panel-card:is(.card-collapsed, .no-telemetry) > div > :not(.agent-top-bar, .alert-box, .board-card-loading),
+  .agent-cards-container :is(.card-collapsed, .no-telemetry) .agent-headings > :not(h3, .agent-state),
+  .agent-cards-container :is(.card-collapsed, .no-telemetry) .agent-actions > :not(.agent-mode) { display: none !important; }
+  :is(.card-collapsed, .no-telemetry) .agent-top-bar { margin-bottom: 0; }
+  :is(.card-collapsed, .no-telemetry) .alert-box { margin: 12px 0 0; }
   .agent-detail-fold {
     border: none; background: transparent; color: var(--text-3); cursor: pointer;
     font-size: 12px; padding: 2px 6px;
   }
   .agent-detail-fold:hover { color: var(--accent); }
-  .panel-card.card-collapsed .agent-detail-fold { display: none; }
   /* 收起态简要信息栏：与下方全局汇总行保持四宫格原有的 14px 间距 */
   .agent-detail-brief { margin-bottom: 14px; }
   /* 旧折叠机制栏（zcode/dsh/qoder）里挂实例行时，实例盒与简要栏各自成盒，
@@ -1263,7 +1245,7 @@
   .instances-table-wrapper { margin-bottom: 14px; }
   /* 多实例栏（claude/kimi/opencode/pi）实例计数胶囊：与栏头 title 同行
      （同行布局由 .agent-headings 的 flex+gap 提供），复用 badge-ok 绿色调，
-     仅运行中由 setInstanceCount 显示；未运行（card-collapsed）兜底隐藏 */
+     仅运行中由 setInstanceCount 显示 */
   .instance-count-badge {
     display: inline-flex; align-items: center;
     font-size: 11px; font-weight: 600; font-family: var(--font-mono);
@@ -1272,7 +1254,6 @@
   }
   /* display:inline-flex 会盖掉 UA 的 [hidden] 规则（与 .telemetry-grid 同坑），显式兜底 */
   .instance-count-badge[hidden] { display: none; }
-  .panel-card.card-collapsed .instance-count-badge { display: none; }
 
   .card-header {
     display: flex; align-items: center; justify-content: space-between;
@@ -1285,7 +1266,7 @@
   }
   .card-body { padding: 18px; }
 
-  /* P4 状态检测：左栏 Top5，8h × 10min，默认收起柱图 */
+  /* 中继表现：Top5，8h × 10min，默认收起柱图 */
   .ms-list { display: flex; flex-direction: column; }
   .ms-item { padding: 10px 2px 8px; border-bottom: 1px dashed var(--divider); }
   .ms-item:first-child { padding-top: 2px; }
@@ -1314,10 +1295,8 @@
      涂色时对每根柱左右边缘各自取整到像素格，相邻柱可见宽会在两档间交替
      （2026-10-31 实测复现）。固定整数槽宽后，除不尽的余数由 space-between 摊进
      间隙——间隙是背景色，1px 之差不可见，柱子严格同宽且首尾柱贴行两端、整行
-     铺满。2026-11-02 比例重修：旧态左栏 320px 下槽位被钳到 2px、间隙 3px，缝比
-     柱宽近一倍；左栏放宽至 347px 后容器恰 309px，48 柱 ×4px + 47 间隙 ×2px
-     + 行 padding 4px + 缩进 19px 零余量——柱 4px 缝 2px（347/94 与左栏栅格、
-     panel.js syncMsBarSlot 常量同组约定，改一处须同步，塌折断点随左栏平移）。
+     铺满。侧栏宽 347px，卡身内容区 309px，48 柱 × 4px + 47 间隙 × 2px
+     + 行 padding 4px + 缩进 19px 零余量。修改时同步 panel.js syncMsBarSlot。
      shrink 保留 1：仅当槽位常量漂移导致总宽超出容器时兜底收缩，正常路径永不触发。 */
   .ms-cells { position: relative; display: flex; align-items: flex-end; justify-content: space-between; gap: 2px; height: 22px; margin: 8px 0 0 19px; contain: layout; }
   .ms-cells::before { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--border); pointer-events: none; }
@@ -1343,18 +1322,6 @@
   /* 映射标记复用号池紫系变量，便于和直连胶囊区分。 */
   .badge-auto { background: var(--pool-soft); color: var(--pool); border: 1px solid var(--pool-border); }
   .badge-auto-tag { font-size: 9px; font-style: normal; letter-spacing: 0.04em; opacity: 0.8; }
-
-  /* 属性展示列表 */
-  .prop-list { display: flex; flex-direction: column; gap: 10px; }
-  .prop-row {
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 12.5px;
-  }
-  .prop-name { color: var(--text-3); font-weight: 500; }
-  .prop-val { font-family: var(--font-mono); font-weight: 600; color: var(--text); }
-
-  /* 看板左栏的虚拟终端入口卡：纵向排——说明在上、按钮占满整行（左栏只有 347px，
-     横向两栏会把说明压成一竖条）。说明的字号与色档抄 .modal-item-desc。 */
 
   /* 按钮通用组件 */
   .btn {
@@ -1598,7 +1565,7 @@
   #logLevelSelect[data-level="warn"] { color: var(--console-warn); font-weight: 600; }
   #logLevelSelect[data-level="error"] { color: var(--console-error); font-weight: 600; }
   /* 收起态与左侧那串展示 token 逐字同宽：同一个级别词（INFO/WARN/ERROR）在本卡
-     「级别说明」图例和看板左侧的实时输出行里都是 --font-mono 11.5px/600；这枚下拉
+     「级别说明」图例和看板的实时输出行里都是 --font-mono 11.5px/600；这枚下拉
      却只从 .logs-sel 拿到 font-family: inherit，落在正文字体栈（Segoe UI）上，比例
      字体的字面宽度本就参差——WARN 8.6px/字符、ERROR 7.2px/字符，而等宽栈恒为
      6.32px/字符，整串 34.4 vs 25.3、36.0 vs 31.6（2026-11-02 两次报障）。所以差的
@@ -1610,13 +1577,8 @@
   #logLevelSelect { font-family: var(--font-mono); font-size: 11.5px; }
 
   /* ── 看板加载态（<html data-board="pending">）───────────────────────────────
-     看板各卡的静态默认是「数据态」：卡里都写着「未检测到运行中的 X 客户端」，带状态
-     徽标的那两张（dsh / qoder）还挂着「未运行」，qoder 那张另带一组四宫格读数。主脚本是 defer 外链，首绘必然早于
-     第一拍取数，于是从页面出现到拿到数据之间，画面把「还没取到数」说成「什么都没在跑」
-     （2026-10-07 报障）。解法与上面「首帧卡序落位」同一形状、同一成因：由 <html> 上
-     这一条静态属性把那一帧直接画对——卡内除品牌行与骨架条以外一律不出现。
-     panel.js 收到第一帧 frame.ready=true 就把属性改写成 live，这段样式整体失效，
-     不留 DOM 清理债；JS 不跑或被禁用时它停在加载态，而不是停在谎话态。
+     panel.js 收到第一帧 frame.ready=true 后切到 live。在此之前卡内仅显示品牌行与骨架，
+     避免把还未取到数据的 Agent 显示成未运行。
      骨架条复用会话页的 .sessions-skel（同一枚 shimmer），宽度在这里给，
      reduced-motion 下由文件末尾那条通配规则停成静帧。 */
   .board-card-loading { display: none; }
@@ -1636,20 +1598,13 @@
   /* 卡头留品牌与端点名，但徽标、折叠钮、实例计数都是数据位：visibility 而非 display，
      加载完不会因为标题换行而整屏跳一次。 */
   html[data-board="pending"] .agent-cards-container .agent-actions { visibility: hidden; }
-  /* 服务状态以自己的首帧为准，全部直连或无遥测数据时也能看见。 */
-  #serviceCard[data-pending] #sbStateBadge { visibility: hidden; }
-  /* 监听地址的写死默认值（127.0.0.1:47921）同理：pending 期压掉，值位立一条骨架——
-     复用 .sessions-skel 的 shimmer，行高由同行的 .prop-name 撑着，flip 不跳。 */
-  #serviceCard[data-pending] #sbHost { display: none; }
-  .board-side-skel { display: none; }
-  #serviceCard[data-pending] .board-side-skel { display: block; width: 104px; height: 11px; }
 
   /* 运行日志区同帧纳入 pending。静态默认是零内容的空标题栏，加载那一帧整区读作
      「没有日志」；补三条 shimmer 卡作叠卡剪影，层位/缩放/左右让槽与真叠卡同一组
      变量（--ll-step、--ll-scale-1/2、--ll-gutter），flip 到 live 换真卡不跳形。
      骨架层在 DOM 序最末、盖住整个舞台，pending 期的点击落在它上面而非叠卡层，
      展开入口随之封住——展开只见空态谎话。
-     「清空/展开」两个钮是数据位，与右列 .agent-actions 同款 visibility 藏法占位。
+     「清空/展开」两个钮是数据位，与主列 .agent-actions 同款 visibility 藏法占位。
      舞台高度 pending 期由本段给（80px＝slot2 底：36+48×0.9 取整），撤属性后落回
      --ll-collapsed-h 的内容真高，220ms 高度过渡把它收成实况。 */
   .live-log-skel { display: none; }
@@ -1662,7 +1617,7 @@
      透出（第三层文字底缘在内）。剪影当初按「pending 期叠卡恒空」设计，这前提
      被日志流的时序打破，遮盖路线不可修——收窄是「剪影即真叠卡」的视觉基础，给
      骨架层垫不透明底在壁纸/极光域又是色斑。改让真卡不参与绘制，骨架回归纯占位，
-     与右列八卡 pending「藏数据位」同一口径。取 visibility 而非 display：
+     与 Agent 卡 pending「藏数据位」同一口径。取 visibility 而非 display：
      syncLogCardHeight 对隐藏层仍实测真高，--ll-collapsed-h 在 pending 期照常维护，
      flip 后 220ms 高度过渡不跳；点击入口本就被骨架层封着，无行为变化。 */
   html[data-board="pending"] .live-log-stack { visibility: hidden; }
@@ -1678,23 +1633,20 @@
   html[data-board="pending"] .live-log-actions { visibility: hidden; }
 
   /* Agent 遥测网格布局 */
-  .agent-cards-container { display: flex; flex-direction: column; gap: 20px; }
-  /* 未安装的 Agent 卡整体不上屏：主脚本 applyAgentCardVisibility 挂 [hidden]；
+  .agent-cards-container { display: flex; flex-direction: column; gap: var(--board-gap); }
+  /* 未安装的 Agent 卡整体不上屏：board.js 的 layout 挂 [hidden]；
      显式写死 display 防任何卡片形态规则把它顶回可见（首帧由 panel.html 的
      panelHiddenAgentsPrepaint CSS 层负责，运行时归这条）。 */
   .agent-cards-container > .panel-card[hidden] { display: none; }
 
-  /* 看板「图标行」排布的图标行：未运行的已安装端点收进这里（32px 图标横排，一行放不下
-     就换行——不做横滚，也就没有视口和两侧虚化）。运行中的端点保持完整卡片在上，此行只收
-     未运行的；空行整行隐藏（panel.js applyAgentCardVisibility 管显隐与填充）。
-     本行是 .agent-cards-container 的后一个兄弟（见 panel.html 注释），与卡列之间
-     的 20px 间距由 .main-col 的 gap 给，故纵向 padding 只留底部 2px 托底阴影。 */
+  /* 图标行只收未运行的 Agent，选中后在下方显示对应的切换按钮。 */
   .board-icon-strip {
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
     padding: 0 0 2px;
   }
   .board-icon-strip[hidden] { display: none; }
   .board-icon-slot {
+    appearance: none; padding: 0; cursor: pointer;
     width: 32px; height: 32px; flex: none;
     display: flex; align-items: center; justify-content: center;
     border-radius: var(--radius-md, 8px);
@@ -1704,20 +1656,42 @@
     line-height: 0;
   }
   .board-icon-slot .agent-avatar { flex: none; transform: scale(0.875); transform-origin: center; }
+  .board-icon-slot:hover { border-color: var(--border-strong); }
+  .board-icon-slot[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  .board-icon-control {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    gap: 10px; padding: 10px 16px;
+  }
+
+  .agent-state {
+    display: inline-flex; align-items: center; gap: 5px;
+    color: var(--text-3); font-size: 12px; white-space: nowrap;
+  }
+  .agent-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .agent-state[data-state="active"] { color: var(--ok); }
+  .agent-state[data-state="retrying"] { color: var(--warn); }
+  .card-collapsed .agent-state { display: none; }
+  .agent-mode .seg-switch-btn { min-width: 43px; padding-inline: 7px; }
+  .agent-mode .seg-switch-btn[aria-pressed="true"] {
+    background: var(--surface); color: var(--text); box-shadow: var(--shadow-xs);
+  }
+  .agent-mode .seg-switch-btn:last-child[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+  .agent-mode .seg-switch-btn:disabled { cursor: not-allowed; opacity: .55; }
 
   .agent-top-bar {
     display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 14px; flex-wrap: wrap; gap: 10px;
+    margin-bottom: 14px; gap: 10px;
   }
-  .agent-brand { display: flex; align-items: center; gap: 10px; }
+  .agent-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .agent-avatar {
     width: 32px; height: 32px; border-radius: var(--radius-md, 8px);
     display: flex; align-items: center; justify-content: center;
   }
-  /* 标题与实例计数胶囊同行横排；仅 h3 时布局不变 */
-  .agent-headings { display: flex; align-items: center; gap: 10px; }
+  .agent-headings { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; min-width: 0; }
   .agent-headings h3 { margin: 0; font-size: 15px; font-weight: 700; color: var(--text); }
-  .agent-actions { display: flex; align-items: center; gap: 8px; }
+  .agent-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .agent-actions > div:not(.agent-mode) { min-width: 0; overflow-wrap: anywhere; }
+  .agent-mode, .agent-actions .agent-detail-fold, .agent-brand .agent-avatar { flex: none; }
 
   /* 4 宫格遥测数据 */
   .telemetry-grid {
@@ -1744,7 +1718,11 @@
   .main-col { container: endpoints / inline-size; }
   @container endpoints (width < 700px) {
     .telemetry-grid, .instance-telemetry-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .agent-brand, .agent-headings, .agent-actions { min-width: 0; flex-wrap: wrap; }
+    /* 窄卡的品牌和模式开关保留在首行，模型徽标与展开按钮另起一行。 */
+    .agent-top-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+    .agent-actions { display: contents; }
+    .agent-actions .agent-mode { grid-area: 1 / 2; }
+    .agent-actions .agent-detail-fold { justify-self: end; }
     .agent-headings h3 { overflow-wrap: anywhere; }
     .session-row { flex-wrap: wrap; }
     .session-main, .session-tags-line { width: 100%; min-width: 0; }
@@ -2009,11 +1987,7 @@
     transition: background 120ms var(--ease-out);
   }
   #settingsPanelGeneral .modal-item:hover { background: var(--surface-hover); }
-  /* 「显示」卡的分段钮：沿用 view-tabs 的胶囊语言（sunken 底 + 选中枚浮起带薄影），
-     尺寸收小到设置行内档位。选中态只认 aria-checked——JS 回显与点击都写这个属性，
-     不另设类名，免得两处状态源漂移。
-     档位宽按各自文字走（max-content），不按最宽那一档拉齐成等宽块：三档里最长的是
-     4 字，等分后每个钮都比设置行里任何控件都宽，整排看着像一堵墙。 */
+  /* 通用分段控件。单选组由 aria-checked 标记选中项。 */
   .seg-switch {
     display: inline-grid; grid-auto-flow: column; grid-auto-columns: max-content; gap: 2px;
     padding: 3px; align-items: center; box-sizing: border-box;
@@ -2316,12 +2290,8 @@
   :root[data-style="wallpaper"] #statsView .view-tabs.stats-subtabs {
     background: var(--surface-sunken); border-color: var(--border);
   }
-  /* 壁纸态运行日志卡：卡面不再单改不透明基色——与左半区另外两卡（服务状态/状态
-     检测）同一层玻璃底（基座 --ll-face 的 94%/6% 提亮配方直接作用于 --surface 的
-     滑杆 alpha，约 0.76 不透明，与两卡的 0.75 同档），照片从卡面透出，不再是实色
-     深块（2026-11-17 用户报障「信息卡太黑」；11-14 的实底化决议（字压照片）由此
-     推翻，对比度取舍转由用户承担）。展开态底缘条整根退场——透底下那条半透明卡顶缘
-     成了多余的一道。退层整卡 opacity 会把卡面带字跟壁纸混洗（实机实测退层小字对比
+  /* 壁纸态运行日志与中继表现卡共用玻璃底，展开态隐藏底缘条。
+     退层整卡 opacity 会把卡面带字跟壁纸混洗（实机实测退层小字对比
      掉到 3:1 上下），壁纸域两档归 1，退层感由缩放+错位+描边层叠继续表达。 */
   :root[data-style="wallpaper"] .live-log { --ll-lip-o: 0; }
   /* 标题行在壁纸域是无垫底的浅灰字压照片（实测 ~2:1）：补卡面同款垫底成条，
@@ -2904,7 +2874,7 @@
 
   /* 看板视图：变体入场——
      容器淡入+上浮 10px 立即开始；可见卡片按文档顺序逐张阶梯，延迟 150ms+i×40ms
-     经 --board-delay 注入；首卡（服务状态）用 scale 变奏、延迟 100ms。统一 300ms
+     经 --board-delay 注入；首卡用 scale 变奏、延迟 100ms。统一 300ms
      easeInOut；backwards 填充保证延迟期间保持初态；播完 JS 清类。 */
   @keyframes boardEnter { from { opacity: 0; transform: translateY(10px); } }
   @keyframes boardEnterScale { from { opacity: 0; transform: scale(0.98); } }
@@ -3955,7 +3925,7 @@
   }
   .stats-bars .empty-hint { grid-column: 1 / -1; }
   /* 行不进自己的盒子、成员直接成为容器 grid 的项（才共享列宽）。连带后果：序号复用看板
-     状态检测卡的 .ms-rank（10px mono 灰字，仅第 1 名 .top 走 accent，规则定义在 .ms-list
+     中继表现卡的 .ms-rank（10px mono 灰字，仅第 1 名 .top 走 accent，规则定义在 .ms-list
      一带），其 flex:none 在此语境被忽略，width:13px 照常生效。 */
   .stats-bar-row { display: contents; }
   .stats-bar-row > * { align-self: center; margin: 4px 0; }
@@ -4946,8 +4916,7 @@
   box-shadow: var(--accent-glow), inset 0 1px 0 var(--brand-hl);
 }
 
-/* 版本标签 / 头部信息 pill / 会话 tag：胶囊化 */
-:scope:scope .meta-pill,
+/* 会话 tag：胶囊化 */
 :scope:scope .tag-bubble {
   border-radius: 999px;
 }
@@ -5132,7 +5101,7 @@
 
    布局级覆盖清单（契约放宽项，全部 scoped 于本主题选择器下）：
    1. --radius-sm/md/lg 放大至 10/14/20（基座基准 6/8/12）；
-   2. .badge / .toast / .meta-pill / .tag-bubble
+   2. .badge / .toast / .tag-bubble
       胶囊化（border-radius: 999px）；
    3. 辉光阴影：--accent-glow、卡片 hover，
       box-shadow 偏移/扩散大于基座基准（不占布局空间）；
@@ -5486,16 +5455,9 @@
   box-shadow: var(--accent-glow), inset 0 1px 0 var(--brand-hl);
 }
 
-/* 版本标签 / 头部信息 pill / 会话 tag：胶囊化 + 玻璃底 */
-:scope:scope .meta-pill,
+/* 会话 tag：胶囊化 */
 :scope:scope .tag-bubble {
   border-radius: 999px;
-}
-:scope:scope .meta-pill {
-  background: var(--surface-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-xs), inset 0 1px 0 var(--hl-inset);
 }
 
 /* 卡片：玻璃面 + 顶部 1px 极光 hairline + 柔散阴影 */
@@ -6255,7 +6217,10 @@
      全局 [hidden]{display:none !important} 压住「把带 hidden 的容器显示出来」，
      故带 [hidden] 的显示侧规则用 !important：选择器含 ID，特异性已高于那条单属性
      规则，同为 !important 时胜出。不带 hidden 的那几条靠特异性即够。 */
-  html[data-prepaint-view] .telemetry-view { display: none; }
+  html[data-prepaint-board-layout] .board-layout-seg { visibility: hidden; }
+  html[data-prepaint-view] .telemetry-view,
+  html[data-prepaint-view] .board-summary,
+  html[data-prepaint-view] .board-layout-seg { display: none; }
   html[data-prepaint-view="settings"] #mainHeadInner { display: none; }
   html[data-prepaint-view="skills"] #skillsView[hidden],
   html[data-prepaint-view="presets"] #presetsView[hidden],

@@ -7,9 +7,9 @@
 
 ## 1. 数据口径（每卡的来源 / 时间窗 / 单位）
 
-统计页合并中继日志与客户端会话用量。两者都保存在用户数据目录的 `usage/` 下，查询范围为含今天的 90 个本地自然日。中继继续按日写入 `requests-YYYY-MM-DD.jsonl` 和 `sessions-YYYY-MM-DD.jsonl`。面板在独立工作线程中维护 `session-usage.sqlite`，只向统计页提供去重后的会话用量。看板实时指标、终端归属与中继健康监测沿用中继记录。
+统计页合并中继日志与客户端会话用量。两者都保存在用户数据目录的 `usage/` 下，查询范围为含今天的 90 个本地自然日。中继继续按日写入 `requests-YYYY-MM-DD.jsonl` 和 `sessions-YYYY-MM-DD.jsonl`。面板在独立工作线程中维护 `session-usage.sqlite`，为统计页提供去重后的会话用量。虚拟终端可按当前会话补充本地指标。看板的请求指标与中继表现仅使用中继数据。
 
-桌面应用启动后首次扫描，随后每轮结束约 30 秒后再次扫描。刷新按钮读取已同步的数据。总览和请求日志共用页头筛选，两条接口都接受 `source=all|direct|relay`，缺省或非法值回落到 `all`。直连渠道键为 `@direct`，显示「直连」。后台同步尚未完成或出现错误时，页头显示提示。单个客户端暂时不可读时保留已有数据，后续自动重试。
+桌面应用启动后首次扫描，随后每轮结束约 30 秒后再次扫描。刷新按钮读取已同步的数据。总览和请求日志共用页头筛选，两条接口都接受 `source=all|direct|relay`，缺省或非法值回落到 `all`。选择「仅直连」时，`panel-ui/panel.js` 的 `initStatsTab` 隐藏今日概览的平均 TTFT 和成功率，以及 TTFT 和 TPS 图表，`renderStatsEndpoints` 只显示端点、请求数、Tokens 和会话数。直连渠道键为 `@direct`，显示「直连」。后台同步尚未完成或出现错误时，页头显示提示。单个客户端暂时不可读时保留已有数据，后续自动重试。
 
 | 客户端 | 本地来源与计数单位 |
 |---|---|
@@ -117,7 +117,7 @@ journal/统计按渠道或号池 id 分键（wire 身份，永不随改名变）
 - 钉住：usage-stats.test.mjs「drops TPS rows with < 10 samples」（9 样本剔除 / 10 样本出榜边界）
 
 ### R-18 统计页手动刷新：变暗反馈 + 重播生长动画
-页头刷新键点击后走 `.btn:disabled` 45% 变暗（与看板「重启」键、skills 刷新键同源，暗着即「还没好」，连点被挡），数据落地那次渲染**重播所有栏目的生长动画**——趋势图重置 `statsTrendPrev` 走 reveal 清屏左至右生长、模型用量重置 `statsUsageRevealed` 重播环+柱状图一笔画生长（与进 tab 首渲同款）；按钮亮串在动画播完之后（STATS_MORPH_MS=1500 覆盖环 1400ms）。30s 轮询保持静默 morph 不受影响；TTFT 小图/横条/表格无生长动画，随当次重渲自然刷新。
+页头刷新键点击后走 `.btn:disabled` 45% 变暗（与 Skills 刷新键同源，暗着即「还没好」，连点被挡），数据落地那次渲染**重播所有栏目的生长动画**——趋势图重置 `statsTrendPrev` 走 reveal 清屏左至右生长、模型用量重置 `statsUsageRevealed` 重播环+柱状图一笔画生长（与进 tab 首渲同款）；按钮亮串在动画播完之后（STATS_MORPH_MS=1500 覆盖环 1400ms）。30s 轮询保持静默 morph 不受影响；TTFT 小图/横条/表格无生长动画，随当次重渲自然刷新。
 - 锚点：panel.js `runStatsRefreshWithFeedback` + `refreshStatsState(opts.replay)`（重置标记在 renderStatsAll 之前）
 - 钉住：panel.test.mjs「今日概览卡头有手动刷新键：disabled 变暗反馈…」+「手动刷新重播生长动画」
 
@@ -186,7 +186,7 @@ TTFT 卡内榜按模型 `avg` **升序**（越快越前），并列按 key 字�
 | 趋势 Top N=5 | usage-stats.mjs `TOP_N` | usage-stats.test.mjs（R-02） |
 | TTFT 卡内 Top5（按 avg 升序，越快越前） | panel.js `STATS_TTFT_TOP_N` + `statsTtftRankedAll` | panel.test.mjs（R-27） |
 | TPS 卡内 Top10（avgTps 降序） | panel.js `STATS_TPS_TOP_N` + `statsTpsRankedAll` | panel.test.mjs（R-27） |
-| 排名序号复用 .ms-rank/.top（仅第 1 名 accent 色） | panel.js `statsRankEl`（复用看板状态检测卡类） | panel.test.mjs（R-27） |
+| 排名序号复用 .ms-rank/.top（仅第 1 名 accent 色） | panel.js `statsRankEl`（复用看板中继表现卡类） | panel.test.mjs（R-27） |
 | 双卡等高 + 占位行（空态例外） | panel.css `.skills-grid.stats-quad` 等高块 + `.stats-bar-placeholder` | panel.test.mjs（R-28） |
 | 首载加载文案展示闸 200ms | panel.js `STATS_LOADING_HINT_DELAY_MS` | panel.test.mjs（R-29） |
 | 全量弹窗 720px / 内容区 52vh 内部滚动 | panel.js `openStatsRankModal` + panel.css `.stats-rank-modal-overlay` | panel.test.mjs（R-28） |

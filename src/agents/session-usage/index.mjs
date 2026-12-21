@@ -130,6 +130,8 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
         row.model ??= old.model;
         row.prompt = Math.max(row.prompt, old.prompt);
         row.completion = Math.max(row.completion, old.completion);
+        if (old.managedProjection) row.managedProjection = true;
+        row.timing ??= old.timing;
         if (old.cached != null) row.cached = Math.max(row.cached ?? 0, old.cached);
         if (JSON.stringify(row) === stored.value) return;
         dirty.add(dayKey(old.ts));
@@ -141,6 +143,18 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       stats.updated++;
     }
 
+    // A turn can finish in a later scan than its last usage event. Amend
+    // that event in the same transaction as the cursor, without billing it.
+    function annotate(rid, timing) {
+      const stored = previous.get(rid);
+      if (!stored) return;
+      const row = JSON.parse(stored.value);
+      const value = JSON.stringify({ ...row, timing });
+      if (stored.value === value) return;
+      write.run(rid, row.ts, value);
+      dirty.add(dayKey(row.ts));
+    }
+
     db.prepare("DELETE FROM events WHERE ts<?").run(cutoff);
     for (const source of sources(roots, cutoff, failed)) {
       const cursor = cursors.get(source.key);
@@ -148,7 +162,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       if (cursor?.revision === source.revision) continue;
       db.exec("BEGIN");
       try {
-        const next = readSource(source, cursor, insert, cutoff);
+        const next = readSource(source, cursor, insert, cutoff, annotate);
         save.run(source.key, JSON.stringify(next));
         db.exec("COMMIT");
         stats.scanned++;
@@ -187,16 +201,26 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       if (!entries.length && !published.has(day)) continue;
       const buckets = relayIndex(day, files);
       const rows = [];
+      // Point into the already reconciled rows. The digest and timing stay
+      // private to the terminal reader, including when a late relay match
+      // causes an entire day's references to be replaced.
+      const sessions = new Map();
       for (const { value } of entries) {
         const row = JSON.parse(value);
-        if (!matchesRelay(row, buckets) && row.ts >= start && row.ts < end) rows.push(publicRow(row));
+        if (matchesRelay(row, buckets) || row.ts < start || row.ts >= end) continue;
+        if (row.session && !row.managedProjection) {
+          const key = row.agentId + ":" + row.session;
+          if (!sessions.has(key)) sessions.set(key, []);
+          sessions.get(key).push({ index: rows.length, ...row.timing });
+        }
+        rows.push(publicRow(row));
       }
       if (!rows.length && !published.has(day)) continue;
-      const signature = digest(rows);
+      const signature = digest(rows, [...sessions]);
       if (published.get(day) === signature) continue;
       if (rows.length) published.set(day, signature);
       else published.delete(day);
-      changed.push({ day, rows });
+      changed.push({ day, rows, sessions });
     }
     dirty.clear();
     return { changed, ...stats };

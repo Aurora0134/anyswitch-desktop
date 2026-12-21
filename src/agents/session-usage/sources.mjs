@@ -76,8 +76,8 @@ export function* sources(roots, cutoff, onError) {
 }
 
 const hints = {
-  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied)"/,
-  dsh: /"(?:assistant\/message|compaction\/summary)"/,
+  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied|task_started|task_complete)"/,
+  dsh: /"(?:step\/start|assistant\/attempt|llm\/retry|assistant\/message|compaction\/summary)"/,
   kimi: /"(?:usage\.record|agent\.turn\.started|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
   grok: /"turn_completed"/,
   workbuddy: /"rawUsage"/,
@@ -105,7 +105,7 @@ function anchor(fd, offset) {
 
 // Cursor advances only through a newline or a complete compressed frame.
 // Large tool output is skipped without retaining it in the cursor or database.
-function scanFile(source, previous, emit) {
+function scanFile(source, previous, emit, annotate) {
   const { path, agent, size } = source;
   const fd = openSync(path, "r");
   try {
@@ -114,6 +114,9 @@ function scanFile(source, previous, emit) {
     const name = basename(path).replace(/\.jsonl(?:\.zst)?$/, "");
     const thread = ["dsh", "grok"].includes(agent) ? basename(dirname(path)) : name;
     const state = resume ? previous.state : { thread: digest(thread) };
+    // Kimi uses <sessionId>/agents/<agentId>/wire.jsonl. Correct a resumed
+    // cursor as well, without replaying the file or counting its usage twice.
+    if (agent === "kimi") state.thread = digest(basename(dirname(dirname(dirname(path)))));
     let offset = resume ? previous.offset : 0;
     let pieces = [];
     let length = 0;
@@ -131,7 +134,7 @@ function scanFile(source, previous, emit) {
           if (!hints[agent] || hints[agent].test(text)) {
             let record;
             try { record = JSON.parse(text); } catch { /* malformed line */ }
-            if (record) parseUsage(agent, record, state, emit);
+            if (record) parseUsage(agent, record, state, emit, annotate);
           }
         }
         pieces = [];
@@ -210,7 +213,8 @@ function scanDatabase(source, previous, emit, cutoff) {
       let last = from;
       const available = new Set(db.prepare("PRAGMA table_info(model_usage)").all().map(c => c.name));
       const columns = ["id", "session_id", "model_id", "provider_id", "status", "started_at", "completed_at",
-        "duration_ms", "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        "duration_ms", "first_token_at", "time_to_first_token_ms",
+        "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
         "cancelled_by_user"].filter(c => available.has(c));
       const sql = "SELECT " + columns.join(",") + " FROM model_usage WHERE started_at >= ?";
       for (const row of db.prepare(sql).iterate(from)) {
@@ -234,8 +238,8 @@ function scanDatabase(source, previous, emit, cutoff) {
   }
 }
 
-export function readSource(source, previous, emit, cutoff) {
+export function readSource(source, previous, emit, cutoff, annotate) {
   if (previous?.inode !== source.inode || previous?.size > source.size) previous = null;
-  const result = source.database ? scanDatabase(source, previous, emit, cutoff) : scanFile(source, previous, emit);
+  const result = source.database ? scanDatabase(source, previous, emit, cutoff) : scanFile(source, previous, emit, annotate);
   return { ...result, revision: source.revision, inode: source.inode, size: source.size };
 }

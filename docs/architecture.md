@@ -142,7 +142,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/version-check.mjs` 与 `src/ops/release-service.mjs` 负责客户端版本比较、官方版本查询与桌面版的 GitHub Releases 发现。本地结果缓存一分钟，成功的远端结果缓存十分钟。手动检测可强制刷新。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
 - `src/agents/session-report.mjs` 处理启动器的会话统计上报。Panel 和 Relay 共用这段逻辑。
-- `src/agents/agent-sync.mjs` 按接管选择同步客户端模型。看板通过 `POST /panel/api/model-takeover` 请求切换单个 Agent，面板用 `GET /panel/api/status` 返回接管选择与服务状态。
+- `src/agents/agent-sync.mjs` 按接管选择同步客户端模型。`panel-ui/board.js` 根据 `GET /panel/api/status` 显示保存的选择，通过 `POST /panel/api/model-takeover` 切换单个 Agent。卡片运行状态和中继指标来自 `GET /panel/api/agents` 及活动推送，切换选择不会清空仍在进行的请求。
 - `src/relay/relay-settings.mjs` — 持久设置（`%LOCALAPPDATA%\Anyswitch Desktop\settings.json`，原子写）：keep-alive（`mode: "off" | "on"`、`maxRetries`、`backoffMs`、`endpoints`）、`updateChannel`、Claude 四档接管开关（`claudeTierMappingsEnabled`）、bypassPermissions 启动开关（`claudeBypassPermissions`）、运行日志总开关（`loggingEnabled`）、最低显示级别（`logLevel`）与上游密钥缓存开关（`credentialCacheEnabled`）等，由现读闸门即时生效、不按 mtime 缓存。
 - `src/agents/instance-socket-owner.mjs` — relay 侧 socket→PID 兜底数据源：解析 netstat 输出维护「连接对端端口 → 客户端进程 PID」缓存，openai 服务器在请求无 `x-agent-instance` 头时用它合成 `<agentId>-<PID>` 实例 id。
 - `src/ops/autostart.mjs` / `src/ops/desktop-shortcut.mjs` — 桌面版开机登录任务（**Anyswitch Desktop Panel**）与桌面快捷方式（**Anyswitch Desktop.lnk**）管理。
@@ -166,7 +166,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/launchers/kimi-merge-config.mjs` / `zcode-merge-config.mjs` / `dsh-merge-config.mjs` / `pi-merge-models.mjs` / `qoder-merge-config.mjs` / `opencode-merge-config.mjs` / `grok-merge-config.mjs` / `workbuddy-merge-models.mjs` / `mcode-merge-config.mjs` — 各家客户端配置合并（直接写入真实用户配置目录；未显式传入沙箱覆盖时与 Web 版生产直管路径一致）。
 - `src/launchers/codex-merge-config.mjs` — codex 客户端配置合并：写入 `~/.codex/config.toml` 的 `[model_providers.anyswitch-*]` 表并生成模型目录 `~/.codex/model-catalogs/anyswitch-models.json`（模板取自 `codex-model-catalog-template.json`）。
 - `src/launchers/merge-common.mjs` — sidecar 读写契约：记录 anyswitch 托管了哪些条目，解除托管时据此精确剥离、不碰用户自有条目。
-- 不经启动器直接启动客户端（例如在终端里跑 `kimi`）时，直连请求由 relay 侧 socket→PID 兜底归组，实例 id 形如 `kimi-<PID>`。
+- 不经启动器直接启动客户端（例如在终端里跑 `kimi`）时，经过 Relay 的请求由 socket→PID 兜底归组，实例 id 形如 `kimi-<PID>`。
 - DSH 进程分 engine/family 两集，`procCounts.dsh`、实例行与存活判定一律只看 engine 集；每会话真值仍走 `src/agents/session-scan.mjs` 的 `~/.dsh/sessions` 适配器。
 - Kimi Code 三界面（终端 `kimi`、`kimi web`、原生桌面端 `Kimi Code.exe`）共用 `~/.kimi-code` 家目录；桌面端主进程记入 engine 集并托管分面（`src/launchers/kimi-server-registry.mjs`），插件帮手豁免不算会话。
 - Claude 三层边界：`endpointId=claude`，`clientForm=cli|desktop`，`transport=per-launch|resident`，`identitySource=reporter|socket-pid|process-scan`；卡片下发统一的 `instances[]` 与 `surfaces[]`。
@@ -192,6 +192,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 ### 会话与终端管理层
 - `src/agents/session-scan.mjs` / `src/agents/session-scan-worker.mjs` — 各端点本地会话历史只读扫描。
 - `src/terminal/terminal-host.mjs` / `src/terminal/terminal-rail-store.mjs` / `src/terminal/terminal-attribution.mjs` — 内置虚拟终端宿主（`127.0.0.1:47923`）、会话分文件存储、左侧栏分组持久化（`version: 1` schema）与终端进程归属。
+- `src/agents/session-usage/service.mjs` 按客户端和会话标识读取去重后的本地用量。面板只为当前终端进程可确定归属的会话补充启动后的样本。四格优先展示在途的中继请求，空闲时可展示更新的会话记录。Codex、Claude 的回合耗时单独标注，缺少生成时段时不推算速度。
 
 ### 凭据、鉴权与安装/打包运维
 - `src/ops/dpapi.mjs` / `dpapi.ps1` — DPAPI 桥：`protect(plaintext, providerId)` / `unprotect(ciphertext, providerId)`，不缓存不记录、自分配缓冲区退出清零；使用单代桌面协议熵 `AnyswitchDesktop|DPAPI|<ProviderId>`。失败仅返固定错误码，绝不回显底层文本。
