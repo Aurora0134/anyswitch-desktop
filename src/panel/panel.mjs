@@ -3008,8 +3008,8 @@ export function createPanelRouter({
       const snap = lastPulledStability.snap;
       return sendJson(res, 200, { ok: true, ...snap, stale: true, models: annotateStabilityModels(snap.models) });
     }
-    if (desktopMode || !metricsCollector?.getModelStability) {
-      sendJson(res, 200, { ok: true, unavailable: true, window: "8h", buckets: 48, models: [] });
+    if (!metricsCollector?.getModelStability) {
+      sendJson(res, 200, { ok: true, window: "8h", buckets: 48, models: [] });
       return;
     }
     try {

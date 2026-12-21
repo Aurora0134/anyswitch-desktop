@@ -75,7 +75,10 @@ window.createAgentBoard = function ({
     const warning = notice || (frameUnavailable ? "暂时无法获取运行状态" : "");
     $("boardNotice").hidden = !warning;
     $("boardNotice").textContent = warning;
-    for (const [id, card] of cards) reflectMode(card.querySelector(".agent-mode"), id);
+    for (const [id, card] of cards) {
+      card.classList.toggle("direct", choices?.[id] === false);
+      reflectMode(card.querySelector(".agent-mode"), id);
+    }
     if (selectedIcon) reflectMode(control.querySelector(".agent-mode"), selectedIcon);
   }
 
@@ -140,7 +143,7 @@ window.createAgentBoard = function ({
     // 活跃卡重排时，保留图标行的焦点、滚动位置和已展开的控制条。
     if (strip.children.length === ids.length && ids.every((id, i) => {
       const slot = strip.children[i];
-      return slot.dataset.agentId === id && slot.title === nameOf(id);
+      return slot.dataset.agentId === id && slot.title === nameOf(id) + "：未运行";
     })) return;
     strip.hidden = !ids.length;
     strip.replaceChildren();
@@ -149,7 +152,7 @@ window.createAgentBoard = function ({
       slot.type = "button";
       slot.className = "board-icon-slot";
       slot.dataset.agentId = id;
-      slot.title = nameOf(id);
+      slot.title = nameOf(id) + "：未运行";
       slot.setAttribute("aria-label", slot.title);
       slot.setAttribute("aria-controls", control.id);
       slot.appendChild(cards.get(id).querySelector(".agent-avatar").cloneNode(true));

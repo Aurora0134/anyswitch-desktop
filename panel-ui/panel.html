@@ -1443,13 +1443,12 @@ if (window.panelStartupController) panelStartupPlay();
           <div class="card-header">
             <h2 class="card-title">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6"/><rect x="12" y="8" width="3" height="10"/><rect x="17" y="4" width="3" height="14"/></svg>
-              中继表现
+              状态检测
             </h2>
-            <span id="msPeriod" class="ms-period">近 8 小时</span>
           </div>
           <div class="card-body" style="padding:14px 18px;">
             <div class="ms-list" id="msList"></div>
-            <p class="ms-empty" id="msEmpty">正在加载…</p>
+            <p class="ms-empty" id="msEmpty">近 8h 暂无调用记录</p>
           </div>
         </div>
 
@@ -1931,7 +1930,7 @@ if (window.panelStartupController) panelStartupPlay();
       <div class="card-header">
         <h2 class="card-title">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-          端点会话<span id="statsWorkTitle"> / 工时</span>
+          端点会话 / 工时
         </h2>
       </div>
       <div class="card-body" id="statsEndpoints"></div>
@@ -2321,12 +2320,13 @@ if (window.panelStartupController) panelStartupPlay();
         </div>
       </div>
 
-      <!-- Claude Code 卡：一个启动开关 + 一个会话缓存开关 + 一组档位映射。bypassPermissions 开 =
+      <!-- Claude Code 卡：一个启动开关 + 一个会话缓存开关 + 一组档位接管。bypassPermissions 开 =
            一键启动 Claude Code 时跳过工具权限确认；「会话缓存优化」（midSystemRewrite，
            默认开）把对话中途的 system 提示改写成普通消息发送，保住渠道的前缀缓存；
-           「默认模型映射」是四档映射的总开关，关时收起下方四行、映射暂停生效但已填的值保留。四行是下拉选择
+           「接管默认模型」是四档映射的
+           总开关，关时收起下方四行、映射暂停生效但已填的值保留。四行是下拉选择
            （select），值 = anyswitch 托管模型的完整模型名（anthropic/渠道/模型），
-           首项「不映射」保留该档位的原生选择；卡面只显示「[渠道名] 模型显示名」与
+           首项「不接管」= 该档位不接管；卡面只显示「[渠道名] 模型显示名」与
            「[Anyswitch] 映射模型名」，wire
            前缀不进用户可读文本。选项由 panel.js 从 store
            state 生成：先是 Anyswitch 自建的映射模型（启用中且链非空），其后是
@@ -2367,8 +2367,8 @@ if (window.panelStartupController) panelStartupPlay();
           </div>
           <div class="modal-item">
             <div>
-              <div class="modal-item-title">默认模型映射</div>
-              <div class="modal-item-desc">为各默认档位指定响应模型。关闭后保留已有配置。</div>
+              <div class="modal-item-title">接管默认模型</div>
+              <div class="modal-item-desc">开启后，Sonnet / Opus / Fable / Haiku 四个默认档位按下方指定模型应答；关闭后暂停接管，下方配置收起，已填写的映射保留。</div>
             </div>
             <label class="toggle">
               <input type="checkbox" id="claudeTierEnabledToggle">
@@ -2418,7 +2418,7 @@ if (window.panelStartupController) panelStartupPlay();
           <div class="modal-item">
             <div>
               <div class="modal-item-title">记录运行日志</div>
-              <div class="modal-item-desc">记录 Anyswitch 和各 Agent 的运行日志。关闭后停止记录并隐藏日志区。</div>
+              <div class="modal-item-desc">记录 Anyswitch 自身与各端点的运行日志，显示在看板的运行日志中。关闭后停止记录，看板的运行日志一并隐藏。</div>
             </div>
             <label class="toggle">
               <input type="checkbox" id="loggingEnabledToggle">
@@ -2461,7 +2461,7 @@ if (window.panelStartupController) panelStartupPlay();
           <button class="btn btn-primary" id="mappingAddBtn" disabled>＋ 新建映射</button>
         </div>
         <div class="card-body">
-          <div class="mapping-intro">接管后可在客户端的 Anyswitch 分组选择已启用的映射。</div>
+          <div class="mapping-intro">启用后，可在客户端的 Anyswitch 分组中选择映射名称。</div>
           <div id="mappingList"></div>
         </div>
       </div>

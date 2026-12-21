@@ -382,7 +382,7 @@
 
   .site-head .head-inner:has(.board-layout-seg) { container: board-head / inline-size; }
   .page-title:has(+ .board-summary) { margin-right: 0; white-space: nowrap; }
-  .board-summary, .ms-period {
+  .board-summary {
     color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums;
   }
   .board-layout-seg { margin-left: auto; }
@@ -1169,7 +1169,7 @@
     color: var(--warn); background: var(--warn-soft); border: 1px solid var(--warn-border);
     font-size: 12.5px; overflow-wrap: anywhere;
   }
-  /* 右侧中继表现需容纳 48 根柱，双栏时 Agent 区至少保留 523px。 */
+  /* 右侧状态检测需容纳 48 根柱，双栏时 Agent 区至少保留 523px。 */
   .telemetry-layout-grid {
     --board-gap: 20px;
     display: grid;
@@ -1227,12 +1227,13 @@
   :is(.card-collapsed, .board-icon-control) .agent-avatar { transform: scale(.75); margin: 0 -4px; }
   :is(.card-collapsed, .board-icon-control) .agent-headings h3 { font-size: 13px; font-weight: 600; }
 
-  /* 暂无遥测时保留进程状态、切换按钮与错误信息。徽标容器有内联 display。 */
-  .agent-cards-container .panel-card:is(.card-collapsed, .no-telemetry) > div > :not(.agent-top-bar, .alert-box, .board-card-loading),
-  .agent-cards-container :is(.card-collapsed, .no-telemetry) .agent-headings > :not(h3, .agent-state),
-  .agent-cards-container :is(.card-collapsed, .no-telemetry) .agent-actions > :not(.agent-mode) { display: none !important; }
-  :is(.card-collapsed, .no-telemetry) .agent-top-bar { margin-bottom: 0; }
-  :is(.card-collapsed, .no-telemetry) .alert-box { margin: 12px 0 0; }
+  /* 直连且暂无请求时仅收起空的遥测区，保留实例和界面形态。徽标容器有内联 display。 */
+  .agent-cards-container .panel-card:is(.card-collapsed, .direct.no-telemetry) > div > :not(.agent-top-bar, .alert-box, .board-card-loading),
+  .agent-cards-container .card-collapsed .agent-headings > :not(h3, .agent-state),
+  .agent-cards-container .card-collapsed .agent-actions > :not(.agent-mode),
+  .agent-cards-container .direct.no-telemetry .agent-detail-fold { display: none !important; }
+  :is(.card-collapsed, .direct.no-telemetry) .agent-top-bar { margin-bottom: 0; }
+  :is(.card-collapsed, .direct.no-telemetry) .alert-box { margin: 12px 0 0; }
   .agent-detail-fold {
     border: none; background: transparent; color: var(--text-3); cursor: pointer;
     font-size: 12px; padding: 2px 6px;
@@ -1266,7 +1267,7 @@
   }
   .card-body { padding: 18px; }
 
-  /* 中继表现：Top5，8h × 10min，默认收起柱图 */
+  /* 状态检测：Top5，8h × 10min，默认收起柱图 */
   .ms-list { display: flex; flex-direction: column; }
   .ms-item { padding: 10px 2px 8px; border-bottom: 1px dashed var(--divider); }
   .ms-item:first-child { padding-top: 2px; }
@@ -2290,7 +2291,7 @@
   :root[data-style="wallpaper"] #statsView .view-tabs.stats-subtabs {
     background: var(--surface-sunken); border-color: var(--border);
   }
-  /* 壁纸态运行日志与中继表现卡共用玻璃底，展开态隐藏底缘条。
+  /* 壁纸态运行日志与状态检测卡共用玻璃底，展开态隐藏底缘条。
      退层整卡 opacity 会把卡面带字跟壁纸混洗（实机实测退层小字对比
      掉到 3:1 上下），壁纸域两档归 1，退层感由缩放+错位+描边层叠继续表达。 */
   :root[data-style="wallpaper"] .live-log { --ll-lip-o: 0; }
@@ -3925,7 +3926,7 @@
   }
   .stats-bars .empty-hint { grid-column: 1 / -1; }
   /* 行不进自己的盒子、成员直接成为容器 grid 的项（才共享列宽）。连带后果：序号复用看板
-     中继表现卡的 .ms-rank（10px mono 灰字，仅第 1 名 .top 走 accent，规则定义在 .ms-list
+     状态检测卡的 .ms-rank（10px mono 灰字，仅第 1 名 .top 走 accent，规则定义在 .ms-list
      一带），其 flex:none 在此语境被忽略，width:13px 照常生效。 */
   .stats-bar-row { display: contents; }
   .stats-bar-row > * { align-self: center; margin: 4px 0; }

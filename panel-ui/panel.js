@@ -1292,7 +1292,7 @@ async function api(method, path, body, signal) {
       const surfaceBadge = !isAggregate && showSurface && inst.surface
         ? `<span class="badge badge-neutral">${escapeHtml(String(inst.surface))}</span>`
         : "";
-      const stateBadge = isAggregate || list.length === 1 ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
+      const stateBadge = isAggregate || (list.length === 1 && (isAct || rowRetryingCount(inst))) ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
         // 行级三态：退避重试中的行转黄（retryingRequests 由 relay 在
         // recordRetry 置位、真内容落地清零）；其余两态维持原口径。
         retryingBadgeState(rowRetryingCount(inst) > 0, isAct)
@@ -1580,17 +1580,13 @@ async function api(method, path, body, signal) {
     refreshRouteChainsCache(); // 顺带维持映射缓存（TTL 闸控实际请求，fire-and-forget）
     try {
       const res = await api("GET", "/api/model-stability");
-      if (res.unavailable || !Array.isArray(res.models)) throw new Error();
-      const models = res.models;
-      $("msPeriod").textContent = res.stale ? "上次记录 · 近 8 小时" : "近 8 小时";
-      emptyEl.textContent = res.stale ? "暂时无法获取中继数据" : "暂无中继请求";
+      const models = res && Array.isArray(res.models) ? res.models : [];
       msModelsCacheVer += 1; // B1：灯色数据源变了，卡片指纹须失配
-      renderModelStability(models, res.generatedAt);
+      renderModelStability(models, res && res.generatedAt);
     } catch {
-      $("msPeriod").textContent = "近 8 小时";
-      emptyEl.hidden = false;
-      emptyEl.textContent = "暂时无法获取中继数据";
-      list.replaceChildren();
+      if (!list.childElementCount) {
+        if (emptyEl) { emptyEl.hidden = false; emptyEl.textContent = "近 8h 暂无调用记录"; }
+      }
     }
   }
 
@@ -5129,7 +5125,11 @@ async function api(method, path, body, signal) {
     }
 
     // ── Claude Code 档位映射 ────────────────────────────────────────────
-    // 各档位独立保存，失败时回滚。暂停映射不会清空已选的模型。
+    // 四行「不接管」下拉：值 = anyswitch 托管模型的完整模型名，「不接管」= 该档位
+    // 不接管。逐行独立「即改即存 + 失败回滚」，与本页其余设置项同一语义；中继侧
+    // 每次请求都重读设置，所以保存即生效，不需要重启任何端点。四行的显隐由
+    // 「接管默认模型」总开关驱动：关 = 收起且映射暂停生效（服务端返回空映射），
+    // 已填的值保留。
     const claudeTierInputs = {
       sonnet: $("claudeTierSonnetInput"),
       opus: $("claudeTierOpusInput"),
@@ -5156,7 +5156,7 @@ async function api(method, path, body, signal) {
     // 目录与中继使用相同的映射名称。已失效的档位仍显示原选择。
     function renderClaudeTierOptions() {
       const seen = new Set();
-      const base = [`<option value="">不映射</option>`];
+      const base = [`<option value="">不接管</option>`];
       for (const vm of storeMappings()) {
         const name = vm && typeof vm.name === "string" ? vm.name : "";
         if (!name) continue;
@@ -5220,7 +5220,7 @@ async function api(method, path, body, signal) {
         }
         // 服务端写回的是归一化结果（空行即删键、未知档位名即丢），以它为准。
         claudeTierMappings = { ...(d.settings?.claudeTierMappings ?? optimistic) };
-        toast(next ? "档位映射已保存" : "已取消该档位的映射");
+        toast(next ? "档位映射已保存" : "该档位已改为不接管");
       } catch (e) {
         delete claudeTierMappings[tier];
         if (previous) claudeTierMappings[tier] = previous;
@@ -5609,7 +5609,7 @@ async function api(method, path, body, signal) {
       };
     }
 
-    // 默认模型映射总开关：关 = 四行收起 + 映射暂停生效（服务端 loadSettings
+    // 接管默认模型总开关：关 = 四行收起 + 映射暂停生效（服务端 loadSettings
     // 直接返回空映射），已填的值保留不清；开 = 四行展开、按已存值显示。
     if (claudeTierEnabledToggle) {
       claudeTierEnabledToggle.onchange = async () => {
@@ -5631,7 +5631,7 @@ async function api(method, path, body, signal) {
             if (typeof saved === "boolean") claudeTierEnabledToggle.checked = saved;
             claudeTierEnabled = saved !== false;
             applyClaudeTierUi();
-            toast(next ? "已开启默认模型映射" : "已暂停默认模型映射");
+            toast(next ? "已开启默认模型接管" : "已暂停默认模型接管");
           }
         } catch (e) {
           claudeTierEnabledToggle.checked = !next;
@@ -10148,7 +10148,7 @@ async function api(method, path, body, signal) {
     const aggregate = !agent && typeof session.aggregateSource?.endpointId === "string"
       ? session.aggregateSource
       : null;
-    if (session.metrics?.fromConversation || (!agent?.instanceId && !aggregate)) {
+    if (!agent?.instanceId && (!aggregate || session.metrics?.fromConversation)) {
       session.requests = [];
       return;
     }
@@ -10332,10 +10332,9 @@ async function api(method, path, body, signal) {
     metricsSection.hidden = !metrics;
     $("terminalFootStats").hidden = !metrics;
     if (metrics) renderTerminalMetrics(metrics, session.agentId);
-    $("terminalRequestList").closest(".terminal-inspector-section").hidden = Boolean(metrics?.fromConversation && !session.requests.length);
     // 「最近请求」标题行右侧的缓存命中率：与监测区四宫格同源（metrics.cache，
     // 最近一次成功请求口径），无指标或零请求时隐藏——普通终端没有命中率可说。
-    const showCache = metrics?.requestCount > 0 && metrics.cache !== "—";
+    const showCache = metrics?.requestCount > 0 && metrics.cache !== "—" && !metrics.fromConversation;
     $("terminalRequestCount").hidden = !showCache;
     $("terminalRequestCount").textContent = showCache ? `缓存命中 ${metrics.cache}%` : "";
     // 来源显示名走 routeNodeName 口径（未命中回落原始 id）；失败行展开态按行键
@@ -10354,7 +10353,7 @@ async function api(method, path, body, signal) {
     // 从 journal 尾部倒序取回），最近一条失败「N 次请求」pill 转 danger，
     // 最近一条正常即恢复常色；历史失败行留在列表里不再把字串粘红（与列表
     // 红点同源，数据即轮询面的 per-request ok 标志）。
-    $("terminalFootRequests").classList.toggle("is-failed", session.requests[0]?.state === "failed");
+    $("terminalFootRequests").classList.toggle("is-failed", !metrics?.fromConversation && session.requests[0]?.state === "failed");
   }
 
   // 会话级静态种子的退场动作，零会话空态与首连在飞两态共用：没有当前会话时，
@@ -20703,7 +20702,7 @@ async function api(method, path, body, signal) {
     renderStoreDetail();
   }
   // ── 「导入本地配置」弹窗（渠道总览按钮行入口）─────────────────────────────
-  // 扫各端点本地手配渠道 → 弹窗勾选 → 入库并随同步分发全端点。票据制：scan 发
+  // 扫各端点本地手配渠道 → 弹窗勾选 → 入库并随同步分发给已接管的端点。票据制：scan 发
   // 15 分钟内存票据 + 分组候选（密钥明文只留在票据里，绝不进 DOM），apply 按勾选
   // keys 落库；业务失败一律 200 + ok:false，由 api() 统一抛出。回执落渠道总览
   // 状态小字 + toast，生命周期与刷新小字同款：结论 10s 淡出；人不在渠道 tab 则
@@ -20820,10 +20819,10 @@ async function api(method, path, body, signal) {
       wide: true,
       confirmText: "导入所选（0）",
       bodyHtml: `
-        <div class="byok-import-lead">选择要导入的本地渠道。</div>
+        <div class="byok-import-lead">以下是各端点本地配置中检出、尚未入库的渠道。勾选后导入中央库，并随同步分发到已接管的端点。</div>
         <div class="byok-import-groups" id="byokImportGroups"><div class="byok-import-empty">加载中…</div></div>
         <label class="byok-import-delete"><input type="checkbox" id="byokImportDeleteLocal" checked>导入后移除端点本地的原始配置</label>
-        <div class="byok-import-note">移除前自动备份原文件。取消勾选可保留本地配置。</div>
+        <div class="byok-import-note">移除前自动备份原文件；取消勾选则仅入库，本地原样保留。</div>
         <div class="byok-import-note" role="status" id="byokImportWarning" hidden></div>
         <div class="byok-import-footnote">Claude Code 没有可读取的本地渠道配置，不在其列</div>`,
       onConfirm: applyByokImportSelection,
@@ -22400,12 +22399,7 @@ async function api(method, path, body, signal) {
       logsLastSig = null;
       Object.assign(logsState, { page: 1, provider: "", status: "all", seq: logsState.seq + 1 });
       $("logStatusFilter").value = "all";
-      const direct = statsSource === "direct";
-      $("logStatusFilter").disabled = direct;
-      $("statsOvTtft").closest(".stats-ov-row").hidden = direct;
-      $("statsOvSuccess").closest(".stats-ov-row").hidden = direct;
-      $("statsTtftChart").closest(".stats-quad").hidden = direct;
-      $("statsWorkTitle").hidden = direct;
+      $("logStatusFilter").disabled = statsSource === "direct";
       showStatsSync();
       if (statsSubTab === "logs") loadLogs();
       else refreshStatsState({ replay: true });
@@ -23704,11 +23698,11 @@ async function api(method, path, body, signal) {
       `<td>${statsFmtInt(r.requests)}</td>` +
       `<td>入 ${formatTokensCn(r.prompt)} / 出 ${formatTokensCn(r.completion)}</td>` +
       `<td>${statsFmtInt(r.sessions)}</td>` +
-      (statsSource === "direct" ? "" : `<td>${statsFmtHours(r.workMs)}</td>`) +
+      `<td>${statsFmtHours(r.workMs)}</td>` +
       `</tr>`).join("");
     el.innerHTML =
       `<div class="stats-table-wrap"><table class="stats-table">` +
-      `<thead><tr><th>端点</th><th>请求数</th><th>Tokens（入/出）</th><th>会话数</th>${statsSource === "direct" ? "" : "<th>活跃工时</th>"}</tr></thead>` +
+      `<thead><tr><th>端点</th><th>请求数</th><th>Tokens（入/出）</th><th>会话数</th><th>活跃工时</th></tr></thead>` +
       `<tbody>${body}</tbody></table></div>`;
   }
 
