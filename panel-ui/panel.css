@@ -3700,17 +3700,16 @@
     .route-cand-col .route-cand-wrap { max-height: 36vh; }
   }
 
-  /* 链舞台（E1）：纵向排列，自上而下 = 降级方向。节点卡逐跳宽度递减 4%、
-     透明度/边框亮度微降（内联 --k 驱动），左对齐形成收窄阶梯 */
-  .route-stage { position: relative; display: flex; flex-direction: column; align-items: flex-start; max-height: 52vh; overflow-y: auto; padding: 2px 2px 12px; }
+  /* 顺序回退：卡片逐跳收窄，入口、连接线和卡片共用舞台中轴。 */
+  .route-stage { position: relative; display: flex; flex-direction: column; align-items: center; max-height: 52vh; overflow-y: auto; padding: 2px 2px 12px; }
   /* 入口桩：一段带 auto 小标签的线头（非节点），固定在链首 */
   .route-entry { position: relative; height: 18px; width: 100%; flex-shrink: 0; }
   .route-entry::before {
-    content: ""; position: absolute; left: calc(48% - 1px); top: 0; width: 2px; height: 100%;
+    content: ""; position: absolute; left: calc(50% - 1px); top: 0; width: 2px; height: 100%;
     background: linear-gradient(180deg, transparent, var(--accent));
   }
   .route-entry-tag {
-    position: absolute; left: calc(48% + 6px); top: 50%; transform: translateY(-50%);
+    position: absolute; left: calc(50% + 6px); top: 50%; transform: translateY(-50%);
     font-family: var(--font-mono); font-size: 10px; color: var(--text-4);
     border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; background: var(--surface);
   }
@@ -3746,17 +3745,12 @@
   .route-node-card.enter { animation: route-node-enter 0.3s ease-out; }
   @keyframes route-node-enter { from { opacity: 0; transform: translateY(-8px) scale(0.96); } }
 
-  /* 顺序回退的连接线按节点宽度衔接，--i 是从入口开始的段序号。 */
+  /* --i 是从入口开始的段序号，控制线宽、透明度和动画相位。 */
   .route-seg {
     --i: 0;
     --seg-c: var(--accent);
     --lw: max(1.2px, calc(3px - var(--i) * 0.25px));
-    position: relative; flex-shrink: 0; height: 24px;
-    /* 对齐：段 i 落在第 i 跳卡片正上方，主线锚定本跳中心 48%-i*2%
-       （卡片左对齐、宽 96%-k*4% → 中心 48%-2k%）；i≥1 时 ::before
-       横段向右 2% 接上一跳中心 */
-    margin-left: calc(48% - var(--i) * 2% - var(--lw) / 2);
-    width: calc(var(--lw) + 2% * min(var(--i), 1));
+    position: relative; flex-shrink: 0; height: 24px; width: var(--lw);
     background: repeating-linear-gradient(180deg,
       transparent 0 2px,
       color-mix(in srgb, var(--seg-c) 30%, transparent) 2px 5px,
@@ -3771,11 +3765,6 @@
   }
   /* 背景层高出一个节段周期（8px），从 -8px 流到 0 = 无缝正向（向下）循环 */
   @keyframes route-seg-flow { from { background-position: 0 -8px; } to { background-position: 0 0; } }
-  /* 折角横段：从上一跳中心水平接到本段主线 */
-  .route-seg::before {
-    content: ""; position: absolute; top: 0; left: 0; width: 100%; height: var(--lw);
-    background: var(--seg-c); opacity: 0.5;
-  }
   .route-seg.enter { animation: route-seg-grow 0.3s ease-out, route-seg-flow 4s linear infinite; animation-delay: 0s, calc(var(--i) * -0.45s); }
   @keyframes route-seg-grow { from { transform: scaleY(0); } }
   /* 活跃（S1）：全亮、线加粗、1.2s 快流；也用作编辑器 hover「入口→该节点」加亮（E4） */
@@ -3814,20 +3803,19 @@
   @media (prefers-reduced-motion: reduce) {
     .route-seg.is-backoff {
       background: none; border-left: 1px solid var(--seg-c); border-right: 1px solid var(--seg-c);
-      width: calc(5px + 2% * min(var(--i), 1)); opacity: 0.7;
+      width: 5px; opacity: 0.7;
     }
   }
 
   .route-node-card[data-route-node] { position: relative; padding-right: 32px; }
-  .route-entry-tag { max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .route-entry-tag { max-width: calc(50% - 6px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   /* 分流节点共享一条竖线，每个节点只有一根水平分支。 */
-  .route-stage.is-balance { --branch: 20px; padding-left: 4px; }
+  .route-stage.is-balance { --branch: 20px; align-items: flex-start; padding-left: 4px; }
   .is-balance .route-entry::before { left: 0; }
   .is-balance .route-entry-tag { left: 10px; max-width: calc(100% - 12px); }
   .is-balance .route-seg {
-    height: 12px; width: 2px; margin: 0; background: var(--border-strong); animation: none; opacity: 1;
+    height: 12px; width: 2px; background: var(--border-strong); animation: none; opacity: 1;
   }
-  .is-balance .route-seg::before { display: none; }
   .is-balance .route-node-card {
     position: relative; margin-left: var(--branch); width: calc(100% - var(--branch)); opacity: 1; cursor: default;
   }
