@@ -109,7 +109,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
   function updateActivity(source, cursor) {
     const activity = cursor?.state?.activity;
     if (!activity || cursor.state.managed) active.delete(source.key);
-    else active.set(source.key, { agentId: source.agent, start: activity.start, last: activity.last });
+    else active.set(source.key, { agentId: source.agent, session: cursor.state.thread, start: activity.start, last: activity.last });
   }
 
   function sync(changes) {
@@ -222,27 +222,25 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       const buckets = relayIndex(day, files);
       const rows = [];
       // Point into the already reconciled rows. The digest and timing stay
-      // private to the terminal reader, including when a late relay match
+      // private to the board and terminal readers, including when a late relay match
       // causes an entire day's references to be replaced.
       const sessions = new Map();
-      const projections = new Set();
       for (const { value } of entries) {
         const row = JSON.parse(value);
         if (matchesRelay(row, buckets) || row.ts < start || row.ts >= end) continue;
-        if (row.session && !row.managedProjection) {
-          const key = row.agentId + ":" + row.session;
+        if (!row.managedProjection) {
+          const key = row.agentId + ":" + (row.session ?? "");
           if (!sessions.has(key)) sessions.set(key, []);
           sessions.get(key).push({ index: rows.length, ...row.timing });
         }
-        if (row.managedProjection) projections.add(rows.length);
         rows.push(publicRow(row));
       }
       if (!rows.length && !published.has(day)) continue;
-      const signature = digest(rows, [...sessions], [...projections]);
+      const signature = digest(rows, [...sessions]);
       if (published.get(day) === signature) continue;
       if (rows.length) published.set(day, signature);
       else published.delete(day);
-      changed.push({ day, rows, sessions, projections });
+      changed.push({ day, rows, sessions });
     }
     dirty.clear();
     return { changed, ...stats };

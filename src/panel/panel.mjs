@@ -1420,7 +1420,8 @@ export function createPanelRouter({
       // Unlabelled turn markers can also be written by managed clients.
       if (directMetrics.working && (choices?.[agent.id] !== false || protectedIds?.includes(agent.id))) {
         if (!directMetrics.recordCount) return agent;
-        directMetrics = { ...directMetrics, working: false };
+        directMetrics = { ...directMetrics, working: false,
+          instances: directMetrics.instances.map(row => ({ ...row, working: false })) };
       }
       return { ...agent, directMetrics };
     });

@@ -1227,16 +1227,7 @@
   :is(.card-collapsed, .board-icon-control) .agent-avatar { transform: scale(.75); margin: 0 -4px; }
   :is(.card-collapsed, .board-icon-control) .agent-headings h3 { font-size: 13px; font-weight: 600; }
 
-  .direct-usage[hidden] { display: none; }
-  .direct-usage .session-row { gap: 8px 16px; }
-  .direct-usage .session-main { flex: 1 1 220px; gap: 5px; }
-  .direct-model { overflow-wrap: anywhere; font-family: var(--font-mono); color: var(--text-2); }
-  .direct-last { display: grid; gap: 4px; color: var(--text-2); font-variant-numeric: tabular-nums; }
-  .direct-last time { color: var(--text-3); font-size: 11px; }
-  .agent-cards-container .panel-card:not(.only-direct) .direct-usage { margin-bottom: 12px; }
-  /* Only collapse the empty relay section. A mixed run retains both sources. */
-  .agent-cards-container .only-direct .agent-detail-fold,
-  .agent-cards-container .only-direct > div > :not(.agent-top-bar, .direct-usage, .alert-box, .board-card-loading),
+  /* 直连且暂无请求时仅收起空的遥测区，保留实例和界面形态。徽标容器有内联 display。 */
   .agent-cards-container .panel-card:is(.card-collapsed, .direct.no-telemetry) > div > :not(.agent-top-bar, .alert-box, .board-card-loading),
   .agent-cards-container .card-collapsed .agent-headings > :not(h3, .agent-state, .agent-restart-pending),
   .agent-cards-container .card-collapsed .agent-actions > :not(.agent-mode),

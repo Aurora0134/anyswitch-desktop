@@ -2,7 +2,7 @@ import { Worker } from "node:worker_threads";
 import { trimRequestDetail } from "../../shared/usage-rollup.mjs";
 import { dayKey } from "../../shared/usage-journal.mjs";
 import { DEFAULT_SPARK_WINDOW_POINTS } from "../../relay/relay-settings.mjs";
-import { sampleCacheHitRate, sampleTps, windowTps } from "../agent-metrics.mjs";
+import { getTtftColor, sampleCacheHitRate, sampleTps, windowTps } from "../agent-metrics.mjs";
 import { ACTIVITY_TTL, digest } from "./events.mjs";
 
 function cacheRate(sample) {
@@ -42,6 +42,20 @@ function terminalSnapshot(samples, sinceMs) {
   };
 }
 
+// Use the same samples as the terminal. A whole turn's duration is not
+// request busy time, and must not become a generation-speed measurement.
+function boardRow(samples, sinceMs) {
+  const m = terminalSnapshot(samples, sinceMs);
+  if (m.turn) m.sparkHistory.ttft = [];
+  return {
+    group: !!samples.at(-1).group,
+    requests: samples.length, tokens: m.tokens, lastSeen: m.lastAt,
+    cacheHitRate: m.cacheHitRate, sparkHistory: m.sparkHistory,
+    lastTtftMs: m.turn ? null : m.ttftMs, ttftColor: getTtftColor(m.ttftMs),
+    tps: m.tps, activeDurationMs: m.turn ? null : m.workMs,
+  };
+}
+
 // Only the resident panel starts a worker. Terminal samples are a separate
 // view of its direct rows. They never feed the relay or the health metrics.
 export function createSessionUsage({ dir, roots, interval = 30_000 }) {
@@ -76,8 +90,8 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         }
         if (first) days.clear();
         first = false;
-        for (const { day, rows, fold, sessions, projections } of changed) {
-          if (rows.length) days.set(day, { rows, fold, sessions, projections });
+        for (const { day, rows, fold, sessions } of changed) {
+          if (rows.length) days.set(day, { rows, fold, sessions });
           else days.delete(day);
         }
         for (const [day, entry] of days) if (day < cutoff) trimRequestDetail(entry.fold);
@@ -118,34 +132,49 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
       if (!agentId || !Number.isFinite(sinceMs) || sinceMs <= 0) return null;
       // Expire abandoned turns even if the file never changes again.
       const now = Date.now();
-      const working = activity.some(t => t.agentId === agentId && t.start >= sinceMs
+      const turns = activity.filter(t => t.agentId === agentId && t.start >= sinceMs
         && t.last <= now + 60_000 && t.last >= now - ACTIVITY_TTL);
-      const snapshot = value => working ? { ...value, working: true } : value;
-      const cached = board.get(agentId);
-      if (cached?.sinceMs === sinceMs) return snapshot(cached.value);
-      const from = dayKey(sinceMs);
-      const tokens = { prompt: 0, completion: 0, cached: 0 };
-      let last = null;
-      let recordCount = 0;
-      for (const [day, { rows, projections }] of days) {
-        if (day < from) continue;
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          if (row.agentId !== agentId || row.ts < sinceMs || projections.has(i)) continue;
-          recordCount++;
-          tokens.prompt += row.prompt;
-          tokens.completion += row.completion;
-          if (row.cached == null) tokens.cached = null;
-          else if (tokens.cached != null) tokens.cached += row.cached;
-          if (!last || last.ts <= row.ts) last = row;
+      const prefix = agentId + ":";
+      if (board.get(agentId)?.sinceMs !== sinceMs) {
+        const from = dayKey(sinceMs);
+        const groups = new Map();
+        const samples = [];
+        for (const day of [...days.keys()].filter(d => d >= from).sort()) {
+          const { rows, sessions } = days.get(day);
+          for (const [key, refs] of sessions) {
+            if (!key.startsWith(prefix)) continue;
+            for (const ref of refs) {
+              const row = rows[ref.index];
+              if (row.ts < sinceMs) continue;
+              const sample = { ...row, ...ref };
+              samples.push(sample);
+              if (key === prefix) continue;
+              if (!groups.has(key)) groups.set(key, []);
+              groups.get(key).push(sample);
+            }
+          }
         }
+        samples.sort((a, b) => a.ts - b.ts);
+        const last = samples.at(-1);
+        const value = last && {
+          ...boardRow(samples, sinceMs), lastAt: last.ts, model: last.model,
+          recordCount: samples.length,
+        };
+        const instances = [];
+        for (const [key, rows] of groups) {
+          if (rows.at(-1).ts < now - ACTIVITY_TTL) continue;
+          instances.push({ key, row: { ...boardRow(rows, sinceMs),
+            id: "direct-" + digest(key, sinceMs), firstSeen: rows[0].ts } });
+        }
+        board.set(agentId, { sinceMs, value, instances });
       }
-      const value = last && {
-        lastAt: last.ts, model: last.model, tokens, recordCount,
-        group: !!last.group, cacheHitRate: cacheRate(last),
+      const { value, instances } = board.get(agentId);
+      if (!value && !turns.length) return null;
+      return {
+        ...value, working: turns.length > 0,
+        instances: instances.filter(({ row }) => row.lastSeen >= now - ACTIVITY_TTL)
+          .map(({ key, row }) => ({ ...row, working: turns.some(t => prefix + t.session === key) })),
       };
-      board.set(agentId, { sinceMs, value });
-      return snapshot(value);
     },
     terminalMetrics(agentId, conversationId, sinceMs) {
       if (!agentId || !conversationId || !Number.isFinite(sinceMs)) return null;

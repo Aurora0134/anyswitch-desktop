@@ -727,7 +727,7 @@ async function api(method, path, body, signal) {
   }
   const agentBoard = window.createAgentBoard({
     $, order: AGENT_CARD_ORDER, api, toast, panelError, boardVisible, refreshStatus,
-    statusSequence: () => statusRequestId, endpointRetrying, renderTelemetry: renderAgentTelemetry, formatTokens,
+    statusSequence: () => statusRequestId, endpointRetrying, renderTelemetry: renderAgentTelemetry,
   });
   agentBoard.setInstalled(installedAgentIds);
   loadInstalledAgentIds();
@@ -773,7 +773,7 @@ async function api(method, path, body, signal) {
   }
 
   function isInstanceStale(inst) {
-    if (!inst || inst.status === "active") return false;
+    if (!inst || inst.status === "active" || inst.working) return false;
     const ls = inst.lastSeen;
     return typeof ls === "number" && (Date.now() - ls) > INSTANCE_STALE_MS;
   }
@@ -782,7 +782,7 @@ async function api(method, path, body, signal) {
   function isEndpointStale(agent, isGenerating) {
     if (isGenerating) return false;
     const s0 = agent.sessions && agent.sessions[0];
-    const ls = s0 && s0.lastSeen;
+    const ls = agent.metrics?.lastSeen ?? s0?.lastSeen;
     return typeof ls === "number" && (Date.now() - ls) > INSTANCE_STALE_MS;
   }
 
@@ -799,6 +799,9 @@ async function api(method, path, body, signal) {
   function agentStaleTick(agent) {
     const now = Date.now();
     const has = (ls) => typeof ls === "number" && (now - ls) > INSTANCE_STALE_MS;
+    if (has(agent.directMetrics?.lastAt) || agent.directMetrics?.instances?.some(i => has(i.lastSeen))) {
+      return Math.floor(now / 60000);
+    }
     if (Array.isArray(agent.instances) && agent.instances.some((i) => i.status !== "active" && has(i.lastSeen))) {
       return Math.floor(now / 60000);
     }
@@ -922,10 +925,10 @@ async function api(method, path, body, signal) {
 
   // 状态徽标三件套：类名 + 文案按（是否重试中, 是否生成中）一步取齐，
   // 看板各卡与终端实况块共用同一口径。
-  function retryingBadgeState(isRetrying, isGenerating) {
+  function retryingBadgeState(isRetrying, isGenerating, working) {
     if (isRetrying) return { cls: "badge badge-warn", text: "重试中" };
-    return isGenerating
-      ? { cls: "badge badge-ok", text: "生成中" }
+    return isGenerating || working
+      ? { cls: "badge badge-ok", text: isGenerating ? "生成中" : "工作中" }
       : { cls: "badge badge-neutral", text: "待命" };
   }
 
@@ -954,10 +957,10 @@ async function api(method, path, body, signal) {
   // tokens 行（Prompt/Completion/Cached）+ 胶囊行（tok/s、TTFT 灯、缓存命中率、工时）。
   // staleText 非空时（陈旧端点）隐藏速率类三枚，改显示相对时间胶囊；
   // tokens/请求数为累计量，陈旧态照常显示（与实例行同口径）。
-  function updateDetailBrief(prefix, { isRetrying, isGenerating, ttft, ttftColor, tps, hit, durationText, staleText, requests, tokensText }) {
+  function updateDetailBrief(prefix, { isRetrying, isGenerating, working, ttft, ttftColor, tps, hit, durationText, staleText, requests, tokensText }) {
     const state = $(prefix + "BriefState");
     if (!state) return;
-    const badge = retryingBadgeState(isRetrying, isGenerating);
+    const badge = retryingBadgeState(isRetrying, isGenerating, working);
     state.className = badge.cls;
     state.textContent = badge.text;
     const reqs = $(prefix + "BriefReqs");
@@ -975,7 +978,7 @@ async function api(method, path, body, signal) {
     setPill("BriefTps", !staleMode && tps !== null, tps !== null ? `${tps.toFixed(1)} tok/s` : "");
     setPill("BriefTtft", !staleMode && ttft !== null, ttft !== null ? `<i class="lamp lamp-${ttftColor}"></i> ${(ttft / 1000).toFixed(2)}s` : "");
     setPill("BriefCache", !staleMode && hit !== null, hit !== null ? `缓存 ${hit.toFixed(1)}%` : "");
-    setPill("BriefDuration", true, `工作 ${durationText}`);
+    setPill("BriefDuration", durationText !== "—", `工作 ${durationText}`);
   }
 
   // 端点详情折叠（仅 qoder 保留旧机制）：运行中默认收起——详细遥测四宫格换成
@@ -1160,10 +1163,10 @@ async function api(method, path, body, signal) {
   // lastSeen 透出给陈旧判定（聚合桶同为无 TTL 残留）。
   function buildAggregateFallback(m, d, isGenerating) {
     const sess = (d.sessions && d.sessions[0]) || {};
-    const ttft = m.lastTtftMs || d.lastTtftMs;
+    const ttft = m.lastTtftMs === undefined ? d.lastTtftMs : m.lastTtftMs;
     const tps = m.tps !== undefined ? m.tps : d.tps;
     const hit = m.cacheHitRate !== undefined ? m.cacheHitRate : d.cacheHitRate;
-    const dur = m.activeDurationMs || d.activeDurationMs;
+    const dur = m.activeDurationMs ?? d.activeDurationMs;
     return {
       status: isGenerating ? "active" : "idle",
       // 伪实例行同口径带上在途重试计数（徽标三态判定读行上的这个键）。
@@ -1174,8 +1177,9 @@ async function api(method, path, body, signal) {
       lastTtftMs: (typeof ttft === "number" && ttft > 0) ? ttft : null,
       ttftColor: m.ttftColor || "green",
       cacheHitRate: (typeof hit === "number") ? hit : null,
-      activeDurationFormatted: formatDurationSeconds(dur),
-      lastSeen: typeof sess.lastSeen === "number" ? sess.lastSeen : null,
+      activeDurationMs: m.activeDurationMs === null ? null : dur,
+      lastSeen: m.lastSeen ?? sess.lastSeen ?? null,
+      sparkHistory: m.sparkHistory, working: d.directMetrics?.working, group: m.group,
     };
   }
 
@@ -1261,6 +1265,11 @@ async function api(method, path, body, signal) {
     if (n > 0) el.textContent = n + " 实例";
   }
 
+  function boardTokens(tokens) {
+    const cached = tokens.cached === null ? "—" : formatTokens(tokens.cached);
+    return `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${cached}`;
+  }
+
   // 通用实例行渲染器：把实例数组渲染成「简要行 + 行内可展开四宫格」。
   // 简要行与 Claude Code 会话行同构；四宫格 DOM 带稳定 id（<prefix>Inst*-<domId>）
   // 并以 data-instance-id 索引，便于后续按实例更新。instances 为空时用
@@ -1287,7 +1296,7 @@ async function api(method, path, body, signal) {
       const ttft = inst.lastTtftMs;
       const ttftColor = inst.ttftColor || "green";
       const hit = inst.cacheHitRate;
-      const durText = inst.activeDurationFormatted || formatDurationSeconds(inst.activeDurationMs);
+      const durText = inst.activeDurationMs === null ? null : inst.activeDurationFormatted || formatDurationSeconds(inst.activeDurationMs);
       // 陈旧行：速率类三格置 — 压暗、折线停绘，胶囊行换成最后活动时间；累计量不动。
       const stale = isInstanceStale(inst);
       const staleCls = stale ? " inst-stale" : "";
@@ -1301,24 +1310,25 @@ async function api(method, path, body, signal) {
       const surfaceBadge = !isAggregate && showSurface && inst.surface
         ? `<span class="badge badge-neutral">${escapeHtml(String(inst.surface))}</span>`
         : "";
-      const stateBadge = isAggregate || (list.length === 1 && (isAct || rowRetryingCount(inst))) ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
+      const stateBadge = isAggregate || (list.length === 1 && (isAct || inst.working || rowRetryingCount(inst))) ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
         // 行级三态：退避重试中的行转黄（retryingRequests 由 relay 在
         // recordRetry 置位、真内容落地清零）；其余两态维持原口径。
-        retryingBadgeState(rowRetryingCount(inst) > 0, isAct)
+        retryingBadgeState(rowRetryingCount(inst) > 0, isAct, inst.working)
       );
       const row = document.createElement("div");
       row.className = "session-row";
       row.dataset.instanceId = iid;
+      if (inst.lastSeen) row.title = new Date(inst.lastSeen).toLocaleString();
       row.innerHTML = `
         <div class="session-main">
           <div class="session-name-line">
             <span>${rowTitle}</span>
             ${surfaceBadge}
             ${stateBadge}
-            <span class="badge badge-neutral">${inst.requests || inst.totalRequests || 0} 请求</span>
+            <span class="badge badge-neutral">${inst.requests || inst.totalRequests || 0} ${inst.group ? "条汇总" : "请求"}</span>
           </div>
           <div class="session-tokens-line">
-            Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}
+            ${boardTokens(tokens)}
           </div>
         </div>
         <div class="session-tags-line">
@@ -1384,7 +1394,7 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${escapeHtml(durText || "0秒")}</span>
+              <span>${escapeHtml(durText ?? "—")}</span>
             </div>
           </div>
         </div>
@@ -1897,7 +1907,42 @@ async function api(method, path, body, signal) {
   }
 
   // 共用实例行和汇总。Claude 从会话合账，Qoder 有端点级指标，沿用各自的渲染。
-  function renderAgentTelemetry(agent) {
+  // Project local samples into the existing card only. Never mutate the
+  // relay snapshot used for terminal attribution, flights or routing.
+  function boardTelemetry(agent) {
+    const direct = agent.directMetrics;
+    if (!direct?.recordCount) return agent;
+    const relayRows = agent.instances ?? (agent.id === "claude" ? agent.sessions : []) ?? [];
+    const relay = agent.id === "claude" ? claudeAggregateMetrics(relayRows, agent.retiredMetrics) : agent.metrics || {};
+    const lastSeen = relay.lastSeen ?? agent.sessions?.[0]?.lastSeen ?? 0;
+    const busy = relay.activeRequests || relayRows.some(r => r.activeRequests || r.status === "active") || endpointRetrying(agent);
+    const latest = !busy && direct.lastAt >= lastSeen;
+    const tokens = relay.tokens ?? {};
+    const metrics = {
+      ...relay,
+      ...(latest ? {
+        lastTtftMs: direct.lastTtftMs, ttftColor: direct.ttftColor, tps: direct.tps,
+        cacheHitRate: direct.cacheHitRate, sparkHistory: direct.sparkHistory,
+      } : {}),
+      lastSeen: Math.max(lastSeen, direct.lastAt),
+      totalRequests: (relay.totalRequests || 0) + direct.recordCount,
+      group: direct.group && !relay.totalRequests,
+      tokens: {
+        prompt: (tokens.prompt || 0) + direct.tokens.prompt,
+        completion: (tokens.completion || 0) + direct.tokens.completion,
+        cached: direct.tokens.cached == null ? null : (tokens.cached || 0) + direct.tokens.cached,
+      },
+      activeDurationMs: relay.totalRequests || busy ? relay.activeDurationMs : direct.activeDurationMs,
+    };
+    return {
+      ...agent, metrics,
+      ...(latest ? { lastModel: direct.model, lastProvider: null, lastViaAuto: false, lastChainKey: null } : {}),
+      instances: [...(relay.totalRequests || busy ? relayRows : []), ...direct.instances],
+    };
+  }
+
+  function renderAgentTelemetry(snapshot) {
+    const agent = boardTelemetry(snapshot);
     if (agent.id === "claude") return renderClaude(agent);
     if (agent.id === "qoder") return renderQoder(agent);
     const prefix = agent.id === "zcode" ? "zc" : agent.id;
@@ -1911,7 +1956,7 @@ async function api(method, path, body, signal) {
     el("MetricsBlock").hidden = !running;
     setInstanceCount(prefix, instances.length);
     if (showSurface) renderSurfaceSummary(prefix, running ? agent.surfaces : []);
-    if (prefix === "dsh") el("InstancesWrapper").hidden = !instances.length;
+    if (prefix === "dsh") el("InstancesWrapper").hidden = !instances.length && !agent.directMetrics?.recordCount;
     if (!running) return;
 
     const metrics = agent.metrics || {};
@@ -1919,10 +1964,10 @@ async function api(method, path, body, signal) {
     const tokens = metrics.tokens || agent.sessions?.[0]?.tokens || {};
     renderInstanceRows({
       prefix, listEl: el("InstancesList"), instances, showSurface,
-      aggregateFallback: prefix === "dsh" ? null : buildAggregateFallback(metrics, agent, active),
+      aggregateFallback: prefix === "dsh" && !agent.directMetrics?.recordCount ? null : buildAggregateFallback(metrics, agent, active),
     });
-    el("SessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-    el("SessionReqs").textContent = `${metrics.totalRequests || agent.totalRequests || 0} 次请求`;
+    el("SessionTokens").textContent = boardTokens(tokens);
+    el("SessionReqs").textContent = `${metrics.totalRequests || agent.totalRequests || 0} ${metrics.group ? "条汇总" : "次请求"}`;
     el("ActiveTag").hidden = !active;
     const models = agent.activeModels || (agent.currentModel ? [agent.currentModel] : []);
     el("LastModelTag").textContent = "模型: " + (models.join(", ") || agent.lastModel || "待命");
@@ -1963,12 +2008,12 @@ async function api(method, path, body, signal) {
       // showSurface：桌面形态收敛成的 claude-desktop 行贴一枚 Desktop 徽标
       //（与 kimi 行徽标同一渲染位、同一 token），逐 PID 行无徽标不变。
       const isGenerating = sessions.some((s) => s.activeRequests > 0 || s.status === "active");
-      const agg = claudeAggregateMetrics(sessions, c.retiredMetrics);
+      const agg = c.directMetrics?.recordCount ? c.metrics : claudeAggregateMetrics(sessions, c.retiredMetrics);
       renderInstanceRows({ prefix: "cc", listEl: list, instances: sessions, showSurface: true, aggregateFallback: buildAggregateFallback(agg, c, isGenerating) });
       applyDetailFold("cc");
       gateAggregateRow("cc", $("ccSessionRow"), sessions.length);
 
-      $("ccSessionTokens").textContent = `Prompt: ${formatTokens(agg.tokens.prompt)} · Completion: ${formatTokens(agg.tokens.completion)} · Cached: ${formatTokens(agg.tokens.cached)}`;
+      $("ccSessionTokens").textContent = boardTokens(agg.tokens);
       $("ccSessionReqs").textContent = `${agg.totalRequests} 次请求`;
 
       $("ccActiveTag").hidden = !isGenerating;
@@ -2040,10 +2085,10 @@ async function api(method, path, body, signal) {
       const m = p.metrics || {};
       const sess = (p.sessions && p.sessions[0]) || {};
       // 陈旧端点：速率类置 —、压暗、折线停绘，简要栏换相对时间胶囊；工时等累计量不动。
-      const stale = isEndpointStale(p, isGenerating);
+      const stale = isEndpointStale(p, isGenerating || p.directMetrics?.working);
       endpointStaleFlags.qoder = stale;
       dimEndpointRateCards("qoder", stale);
-      const ttft = m.lastTtftMs || p.lastTtftMs;
+      const ttft = m.lastTtftMs === undefined ? p.lastTtftMs : m.lastTtftMs;
       if (!stale && typeof ttft === "number" && ttft > 0) {
         $("qoderTtftVal").textContent = (ttft / 1000).toFixed(2);
         $("qoderTtftUnit").textContent = "s";
@@ -2060,21 +2105,21 @@ async function api(method, path, body, signal) {
       const hit = m.cacheHitRate !== undefined ? m.cacheHitRate : p.cacheHitRate;
       $("qoderCacheVal").textContent = (!stale && typeof hit === "number") ? hit.toFixed(1) : "-";
 
-      const dur = m.activeDurationMs || p.activeDurationMs;
-      $("qoderDurationVal").textContent = formatDurationSeconds(dur);
+      const durationText = m.activeDurationMs === null ? "—" : formatDurationSeconds(m.activeDurationMs || p.activeDurationMs);
+      $("qoderDurationVal").textContent = durationText;
 
       const tokens = m.tokens || sess.tokens || {};
       updateDetailBrief("qoder", {
-        isRetrying: endpointRetrying(p),
+        isRetrying: endpointRetrying(p), working: p.directMetrics?.working,
         isGenerating,
         ttft: (typeof ttft === "number" && ttft > 0) ? ttft : null,
         ttftColor: m.ttftColor || "green",
         tps: (typeof tps === "number" && tps > 0) ? tps : null,
         hit: (typeof hit === "number") ? hit : null,
-        durationText: formatDurationSeconds(dur),
-        staleText: stale ? formatRelativeAge(sess.lastSeen) : null,
+        durationText,
+        staleText: stale ? formatRelativeAge(m.lastSeen ?? sess.lastSeen) : null,
         requests: m.totalRequests || p.totalRequests || 0,
-        tokensText: `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`,
+        tokensText: boardTokens(tokens),
       });
 
       if (!stale) {
@@ -2085,7 +2130,7 @@ async function api(method, path, body, signal) {
         redrawEndpointSparklines("qoder");
       }
 
-      $("qoderSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
+      $("qoderSessionTokens").textContent = boardTokens(tokens);
       $("qoderSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
 
       const activeTag = $("qoderActiveTag");
