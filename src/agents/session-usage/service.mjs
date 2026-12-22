@@ -3,7 +3,7 @@ import { trimRequestDetail } from "../../shared/usage-rollup.mjs";
 import { dayKey } from "../../shared/usage-journal.mjs";
 import { DEFAULT_SPARK_WINDOW_POINTS } from "../../relay/relay-settings.mjs";
 import { sampleCacheHitRate, sampleTps, windowTps } from "../agent-metrics.mjs";
-import { digest } from "./events.mjs";
+import { ACTIVITY_TTL, digest } from "./events.mjs";
 
 function cacheRate(sample) {
   return sample.cached == null ? null : sampleCacheHitRate(sample);
@@ -47,6 +47,8 @@ function terminalSnapshot(samples, sinceMs) {
 export function createSessionUsage({ dir, roots, interval = 30_000 }) {
   const days = new Map();
   const snapshots = new Map();
+  const board = new Map();
+  let activity = [];
   let worker;
   let timer;
   let closed = false;
@@ -66,20 +68,25 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         return;
       }
       let first = true;
-      worker.on("message", ({ changed, errors, cutoff }) => {
-        if (first || changed.length) snapshots.clear();
+      worker.on("message", ({ changed, errors, cutoff, incremental, activity: turns }) => {
+        activity = turns;
+        if (first || changed.length) {
+          snapshots.clear();
+          board.clear();
+        }
         if (first) days.clear();
         first = false;
-        for (const { day, rows, fold, sessions } of changed) {
-          if (rows.length) days.set(day, { rows, fold, sessions });
+        for (const { day, rows, fold, sessions, projections } of changed) {
+          if (rows.length) days.set(day, { rows, fold, sessions, projections });
           else days.delete(day);
         }
         for (const [day, entry] of days) if (day < cutoff) trimRequestDetail(entry.fold);
         if (errors && status !== "partial") logger?.warn?.("部分客户端的会话用量暂时无法读取，将自动重试。");
-        status = errors ? "partial" : "ready";
-        schedule();
+        if (errors || !incremental) status = errors ? "partial" : "ready";
+        if (!incremental) schedule();
       });
       worker.on("error", () => {
+        activity = [];
         status = "error";
         logger?.warn?.("会话用量同步中断，将自动重试。");
       });
@@ -104,6 +111,41 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
     },
     rows(from, to) {
       return [...days].filter(([day]) => day >= from && day <= to).map(([, entry]) => entry.rows);
+    },
+    // Share the reconciled rows with Stats. Cache by run boundary, not by
+    // process count or takeover preference (both can change during a run).
+    boardMetrics(agentId, sinceMs) {
+      if (!agentId || !Number.isFinite(sinceMs) || sinceMs <= 0) return null;
+      // Expire abandoned turns even if the file never changes again.
+      const now = Date.now();
+      const working = activity.some(t => t.agentId === agentId && t.start >= sinceMs
+        && t.last <= now + 60_000 && t.last >= now - ACTIVITY_TTL);
+      const snapshot = value => working ? { ...value, working: true } : value;
+      const cached = board.get(agentId);
+      if (cached?.sinceMs === sinceMs) return snapshot(cached.value);
+      const from = dayKey(sinceMs);
+      const tokens = { prompt: 0, completion: 0, cached: 0 };
+      let last = null;
+      let recordCount = 0;
+      for (const [day, { rows, projections }] of days) {
+        if (day < from) continue;
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          if (row.agentId !== agentId || row.ts < sinceMs || projections.has(i)) continue;
+          recordCount++;
+          tokens.prompt += row.prompt;
+          tokens.completion += row.completion;
+          if (row.cached == null) tokens.cached = null;
+          else if (tokens.cached != null) tokens.cached += row.cached;
+          if (!last || last.ts <= row.ts) last = row;
+        }
+      }
+      const value = last && {
+        lastAt: last.ts, model: last.model, tokens, recordCount,
+        group: !!last.group, cacheHitRate: cacheRate(last),
+      };
+      board.set(agentId, { sinceMs, value });
+      return snapshot(value);
     },
     terminalMetrics(agentId, conversationId, sinceMs) {
       if (!agentId || !conversationId || !Number.isFinite(sinceMs)) return null;

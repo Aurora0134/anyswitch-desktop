@@ -1,9 +1,9 @@
-import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync, lstatSync, watch } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdDecompressSync } from "node:zlib";
 import { defaultRoots, dshSessionFile, scanZstdFrames } from "../session-scan.mjs";
-import { digest, parseUsage } from "./events.mjs";
+import { ACTIVITY_TTL, digest, parseUsage } from "./events.mjs";
 
 export function usageRoots(home, env = process.env) {
   const roots = defaultRoots(home);
@@ -56,12 +56,60 @@ function* walk(agent, dir, depth, onError) {
   }
 }
 
-export function* sources(roots, cutoff, onError) {
+// Watch only the existing usage roots. The full scan retries missing roots,
+// missed notifications and renames. Never retain conversation content here.
+export function watchSources(roots, notify) {
+  const watches = new Map();
+  return function refresh() {
+    for (const [agent, paths] of Object.entries(roots)) {
+      const database = databases.has(agent);
+      for (const root of paths) {
+        const dir = database ? dirname(root) : root;
+        if (watches.has(root)) continue;
+        try {
+          const watcher = watch(dir, { recursive: !database }, (_, name) => {
+            if (!name || isAbsolute(name)) return;
+            if (database) {
+              if (name === basename(root) || name === basename(root) + "-wal") notify(agent, root);
+              return;
+            }
+            if (agent === "dsh" ? /\.jsonl(?:\.zstd)?$/.test(name)
+              : (patterns[agent] ?? /\.jsonl$/).test(basename(name))) notify(agent, join(root, name));
+          });
+          watcher.on("error", () => watcher.close());
+          watcher.on("close", () => watches.delete(root));
+          watches.set(root, watcher);
+        } catch { /* missing or unsupported root */ }
+      }
+    }
+  };
+}
+
+// Apply the same depth, link and DSH generation rules as walk(), once
+// per distinct changed file, immediately before scanning it.
+function eligibleChange(agent, path, roots) {
+  for (const root of roots) {
+    const name = relative(root, path);
+    if (!name || isAbsolute(name)) continue;
+    const parts = name.split(sep);
+    if (parts.length > 7 || parts.includes("..") || parts.includes("tool-results")) continue;
+    let current = root;
+    for (const part of parts) {
+      current = join(current, part);
+      if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+    }
+    return agent !== "dsh" || (parts.length === 3 && dshSessionFile(dirname(path)) === path);
+  }
+  return false;
+}
+
+export function* sources(roots, cutoff, onError, changes) {
   for (const [agent, paths] of Object.entries(roots)) {
     const database = databases.has(agent);
-    for (const root of paths) {
-      for (const path of database ? [root] : walk(agent, root, 0, onError)) {
+    for (const root of changes ? changes[agent] ?? [] : paths) {
+      for (const path of database || changes ? [root] : walk(agent, root, 0, onError)) {
         try {
+          if (changes && !database && !eligibleChange(agent, path, paths)) continue;
           const st = statSync(path, { throwIfNoEntry: false });
           if (!st?.isFile() || (!database && st.mtimeMs < cutoff)) continue;
           const wal = database && statSync(path + "-wal", { throwIfNoEntry: false });
@@ -76,9 +124,9 @@ export function* sources(roots, cutoff, onError) {
 }
 
 const hints = {
-  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied|task_started|task_complete)"/,
-  dsh: /"(?:step\/start|assistant\/attempt|llm\/retry|assistant\/message|compaction\/summary)"/,
-  kimi: /"(?:usage\.record|agent\.turn\.started|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
+  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied|task_started|task_complete|turn_aborted)"/,
+  dsh: /"(?:turn\/start|turn\/end|step\/start|assistant\/attempt|llm\/retry|assistant\/message|compaction\/summary)"/,
+  kimi: /"(?:usage\.record|agent\.turn\.(?:started|ended)|turn\.(?:prompt|ended|cancel)|prompt\.(?:aborted|completed)|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
   grok: /"turn_completed"/,
   workbuddy: /"rawUsage"/,
 };
@@ -183,8 +231,11 @@ function scanDatabase(source, previous, emit, cutoff) {
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
-    const consume = row => parseUsage(agent, row, {}, emit);
+    const state = {};
+    const consume = row => parseUsage(agent, row, state, emit);
     if (agent === "opencode") {
+      // A changed-row query can omit other unfinished conversations.
+      state.open = previous?.state?.open ?? {};
       const latest = new Map();
       for (const table of ["message", "session_message"]) {
         if (!tables.includes(table)) continue;
@@ -207,6 +258,10 @@ function scanDatabase(source, previous, emit, cutoff) {
         }
       }
       for (const row of latest.values()) consume(row);
+      for (const [key, turn] of Object.entries(state.open)) {
+        if (turn.last < Date.now() - ACTIVITY_TTL) delete state.open[key];
+        else if (turn.start > (state.activity?.start ?? 0)) state.activity = turn;
+      }
     } else if (agent === "zcode" && tables.includes("model_usage")) {
       const from = Math.max(previous?.marks.start ?? cutoff, cutoff);
       let running = Infinity;
@@ -232,7 +287,7 @@ function scanDatabase(source, previous, emit, cutoff) {
         marks.id = row.id;
       }
     }
-    return { marks };
+    return { marks, state };
   } finally {
     db.close();
   }

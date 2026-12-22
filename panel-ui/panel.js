@@ -727,7 +727,7 @@ async function api(method, path, body, signal) {
   }
   const agentBoard = window.createAgentBoard({
     $, order: AGENT_CARD_ORDER, api, toast, panelError, boardVisible, refreshStatus,
-    statusSequence: () => statusRequestId, endpointRetrying, renderTelemetry: renderAgentTelemetry,
+    statusSequence: () => statusRequestId, endpointRetrying, renderTelemetry: renderAgentTelemetry, formatTokens,
   });
   agentBoard.setInstalled(installedAgentIds);
   loadInstalledAgentIds();

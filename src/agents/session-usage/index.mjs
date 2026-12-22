@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dayKey } from "../../shared/usage-journal.mjs";
-import { digest } from "./events.mjs";
+import { ACTIVITY_TTL, digest } from "./events.mjs";
 import { readSource, sources, usageRoots } from "./sources.mjs";
 
 function shift(day, delta) {
@@ -95,6 +95,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
     "CREATE TABLE IF NOT EXISTS events (rid TEXT PRIMARY KEY, ts INTEGER NOT NULL, value TEXT NOT NULL);" +
     "CREATE INDEX IF NOT EXISTS events_ts ON events(ts)");
   const save = db.prepare("INSERT OR REPLACE INTO cursors VALUES (?, ?)");
+  const readCursor = db.prepare("SELECT value FROM cursors WHERE key=?");
   const previous = db.prepare("SELECT value FROM events WHERE rid=?");
   const write = db.prepare("INSERT OR REPLACE INTO events VALUES (?, ?, ?)");
   const byTime = db.prepare("SELECT value FROM events WHERE ts>=? AND ts<? ORDER BY ts, rid");
@@ -103,13 +104,20 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
   let firstPass = true;
   let lastDay;
   const dirty = new Set();
+  const active = new Map();
 
-  function sync() {
+  function updateActivity(source, cursor) {
+    const activity = cursor?.state?.activity;
+    if (!activity || cursor.state.managed) active.delete(source.key);
+    else active.set(source.key, { agentId: source.agent, start: activity.start, last: activity.last });
+  }
+
+  function sync(changes) {
     const time = now();
     const today = dayKey(time);
     const cutoff = shift(today, -89);
     const first = dayKey(cutoff);
-    const cursors = new Map(db.prepare("SELECT * FROM cursors").all().map(r => [r.key, JSON.parse(r.value)]));
+    const cursors = changes ? null : new Map(db.prepare("SELECT * FROM cursors").all().map(r => [r.key, JSON.parse(r.value)]));
     const changed = [];
     if (today !== lastDay) dirty.add(today);
     lastDay = today;
@@ -155,24 +163,36 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       dirty.add(dayKey(row.ts));
     }
 
-    db.prepare("DELETE FROM events WHERE ts<?").run(cutoff);
-    for (const source of sources(roots, cutoff, failed)) {
-      const cursor = cursors.get(source.key);
-      cursors.delete(source.key);
-      if (cursor?.revision === source.revision) continue;
+    if (!changes) db.prepare("DELETE FROM events WHERE ts<?").run(cutoff);
+    for (const source of sources(roots, cutoff, failed, changes)) {
+      const cursor = cursors ? cursors.get(source.key) : JSON.parse(readCursor.get(source.key)?.value ?? "null");
+      cursors?.delete(source.key);
+      if (cursor?.revision === source.revision) {
+        updateActivity(source, cursor);
+        continue;
+      }
       db.exec("BEGIN");
       try {
         const next = readSource(source, cursor, insert, cutoff, annotate);
         save.run(source.key, JSON.stringify(next));
         db.exec("COMMIT");
+        updateActivity(source, next);
         stats.scanned++;
       } catch (err) {
         db.exec("ROLLBACK");
         failed(source.agent, err);
       }
     }
-    const drop = db.prepare("DELETE FROM cursors WHERE key=?");
-    for (const key of cursors.keys()) drop.run(key);
+    if (cursors) {
+      const drop = db.prepare("DELETE FROM cursors WHERE key=?");
+      for (const key of cursors.keys()) {
+        drop.run(key);
+        active.delete(key);
+      }
+    }
+    for (const [key, turn] of active) if (turn.last < time - ACTIVITY_TTL) active.delete(key);
+    stats.activity = [...active.values()];
+    if (changes && !dirty.size) return { changed, ...stats };
     if (firstPass) {
       for (const { ts } of db.prepare("SELECT ts FROM events").iterate()) dirty.add(dayKey(ts));
       firstPass = false;
@@ -205,6 +225,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       // private to the terminal reader, including when a late relay match
       // causes an entire day's references to be replaced.
       const sessions = new Map();
+      const projections = new Set();
       for (const { value } of entries) {
         const row = JSON.parse(value);
         if (matchesRelay(row, buckets) || row.ts < start || row.ts >= end) continue;
@@ -213,14 +234,15 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
           if (!sessions.has(key)) sessions.set(key, []);
           sessions.get(key).push({ index: rows.length, ...row.timing });
         }
+        if (row.managedProjection) projections.add(rows.length);
         rows.push(publicRow(row));
       }
       if (!rows.length && !published.has(day)) continue;
-      const signature = digest(rows, [...sessions]);
+      const signature = digest(rows, [...sessions], [...projections]);
       if (published.get(day) === signature) continue;
       if (rows.length) published.set(day, signature);
       else published.delete(day);
-      changed.push({ day, rows, sessions });
+      changed.push({ day, rows, sessions, projections });
     }
     dirty.clear();
     return { changed, ...stats };

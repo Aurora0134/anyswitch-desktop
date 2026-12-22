@@ -1545,7 +1545,7 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
     if (!trimmed) continue;
     // The resident probe emits one extra "<pid>,<unix ms>" line per process
     // next to the normal process row. It never participates in lineage or
-    // bucket accounting; only the takeover generation check reads it.
+    // bucket accounting. Takeover protection and board run windows use it.
     const startMatch = trimmed.match(/^S,(\d+),(\d+)$/);
     if (startMatch) {
       result.startTimeByPid.set(Number(startMatch[1]), Number(startMatch[2]));
@@ -5714,6 +5714,29 @@ export function createAgentMetricsCollector(options = {}) {
     return "intl";
   }
 
+  // Retain the run boundary across overlapping instances. A complete
+  // replacement between two polls starts a new run, even on PID reuse.
+  const runs = new Map();
+  function runStart(agent, counts, now) {
+    const previous = runs.get(agent.id);
+    if (agent.status !== "running") {
+      if (counts.countsAuthoritative) runs.delete(agent.id);
+      return null;
+    }
+    const starts = new Set();
+    for (const field of TAKEOVER_MAIN_PROCESS_FIELDS[agent.id]) {
+      for (const pid of counts[field] ?? []) {
+        const start = counts.startTimeByPid?.get(pid);
+        if (start > 0 && start <= now) starts.add(start);
+      }
+    }
+    if (!starts.size && previous) return previous.at;
+    let at = starts.size ? Math.min(...starts) : now;
+    if (previous && [...starts].some(start => previous.starts.has(start))) at = Math.min(at, previous.at);
+    runs.set(agent.id, { at, starts });
+    return at;
+  }
+
   async function getAgentsStatus() {
     try {
       const loaded = typeof loadSparkSettings === "function" ? loadSparkSettings() : loadSettings();
@@ -7069,6 +7092,7 @@ export function createAgentMetricsCollector(options = {}) {
     const agents = [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent, mcodeAgent];
     for (const agent of agents) {
       const state = endpointStates[agent.id];
+      agent.runStartedAt = runStart(agent, procCounts, now);
       agent.inFlight = Array.from(state.inFlight, (read) => read()).filter((r) => r.model);
     }
     for (const session of claudeSessions.values()) {

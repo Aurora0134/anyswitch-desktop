@@ -3,6 +3,8 @@
 import { createHash } from "node:crypto";
 import { parseTimestampMs } from "../session-scan.mjs";
 
+export const ACTIVITY_TTL = 5 * 60_000;
+
 export function digest(...values) {
   return createHash("sha256").update(JSON.stringify(values)).digest("hex").slice(0, 32);
 }
@@ -59,6 +61,22 @@ function finishTurn(state, annotate, id, duration, firstToken) {
   if (ttftMs != null || durationMs != null) annotate?.(turn.rid, { ttftMs, durationMs });
 }
 
+// Activity is a local turn, never an inference about HTTP requests in flight.
+// Each file owns its own marker; parallel conversations end independently.
+function trackTurn(state, time, start, end, id) {
+  const key = id && digest(id);
+  if (end) {
+    if (!key || !state.activity?.key || state.activity.key === key) delete state.activity;
+    return;
+  }
+  const at = parseTimestampMs(time);
+  if (!at) return;
+  if (start) state.activity = { start: at, last: at, key };
+  else if (state.activity && (!key || !state.activity.key || state.activity.key === key)) {
+    state.activity.last = Math.max(state.activity.last, at);
+  }
+}
+
 function codex(record, state, put, annotate) {
   const { type, payload: p, timestamp } = record;
   if (!p) return;
@@ -74,7 +92,12 @@ function codex(record, state, put, annotate) {
     return;
   }
   if (type === "turn_context") state.model = label(p.model) ?? state.model;
-  if (type === "event_msg" && p.type === "task_started") state.turn = { id: p.turn_id && digest(p.turn_id) };
+  if (type === "event_msg") {
+    trackTurn(state, timestamp, p.type === "task_started",
+      p.type === "task_complete" || p.type === "turn_aborted", p.turn_id);
+    if (p.type === "task_started") state.turn = { id: p.turn_id && digest(p.turn_id) };
+    if (p.type === "turn_aborted" && (!p.turn_id || state.turn?.id === digest(p.turn_id))) state.turn = null;
+  }
   if (type === "event_msg" && p.type === "task_complete") {
     finishTurn(state, annotate, p.turn_id && digest(p.turn_id), p.duration_ms, p.time_to_first_token_ms);
     return;
@@ -85,6 +108,9 @@ function codex(record, state, put, annotate) {
     state.model = label(settings?.model) ?? state.model;
   }
   if (type === "token_usage_record" && p.usage) {
+    // An older cursor may predate activity markers. A response proves
+    // progress on its turn even if its start was already consumed.
+    trackTurn(state, timestamp, !state.activity && !!p.turn_id, false, p.turn_id);
     const usage = codexTokens(p.usage);
     state.pending = digest(usage.prompt, usage.completion);
     if (state.forkTime && ts < state.forkTime) return;
@@ -119,6 +145,8 @@ function codex(record, state, put, annotate) {
 
 function kimi(record, state, put) {
   const { type, event, message, time } = record;
+  trackTurn(state, time, type === "agent.turn.started" || type === "turn.prompt",
+    ["agent.turn.ended", "turn.ended", "turn.cancel", "prompt.aborted", "prompt.completed"].includes(type));
   if (type === "usage.record") {
     state.pending = { key: digest(record.usage), model: label(record.model) };
     return;
@@ -207,6 +235,7 @@ export function parseUsage(agent, r, state, emit, annotate) {
       break;
     }
     case "dsh": {
+      trackTurn(state, r.time, r.type === "turn/start", r.type === "turn/end");
       const d = r.data;
       if (r.type === "step/start" && Number.isInteger(d?.turn) && Number.isInteger(d.step)) {
         state.step = { turn: d.turn, step: d.step, start: parseTimestampMs(r.time) };
@@ -244,7 +273,17 @@ export function parseUsage(agent, r, state, emit, annotate) {
     case "opencode": {
       const m = r.data;
       const u = m?.tokens;
-      if (!u || managed(m.providerID) || managed(m.model?.providerID)) return;
+      const key = digest(r.id);
+      const direct = !managed(m.providerID) && !managed(m.model?.providerID);
+      if (state.open) {
+        delete state.open[key];
+        const start = parseTimestampMs(m.time?.created);
+        if (direct && (r.type ?? m.role) === "assistant" && start && !m.time?.completed
+            && (!m.status || m.status === "running")) {
+          state.open[key] = { start, last: parseTimestampMs(r.changed) ?? start };
+        }
+      }
+      if (!u || !direct) return;
       if (r.type === "compaction" ? !["completed", "failed"].includes(m.status)
         : (r.type ?? m.role) !== "assistant" || !m.time?.completed) return;
       put(r.id, m.time?.completed ?? m.time?.created ?? r.time_created, m.modelID ?? m.model?.id ?? m.model,
@@ -253,8 +292,12 @@ export function parseUsage(agent, r, state, emit, annotate) {
       break;
     }
     case "zcode": {
-      if (["running", "cancelled", "canceled"].includes(r.status) || r.cancelled_by_user || managedProvider(r.provider_id)) return;
+      if (["cancelled", "canceled"].includes(r.status) || r.cancelled_by_user || managedProvider(r.provider_id)) return;
       const started = parseTimestampMs(r.started_at);
+      if (r.status === "running") {
+        if (started > (state.activity?.start ?? 0)) state.activity = { start: started, last: started };
+        return;
+      }
       const durationMs = millis(r.duration_ms) ?? elapsed(started, parseTimestampMs(r.completed_at));
       const ttftMs = millis(r.time_to_first_token_ms) ?? elapsed(started, parseTimestampMs(r.first_token_at));
       const genDurationMs = durationMs != null && ttftMs != null ? millis(durationMs - ttftMs) : null;

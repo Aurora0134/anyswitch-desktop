@@ -3,7 +3,7 @@
 // 看板的卡序、排布、运行状态与模型配置。轮询和推送共用同一个卡片入口。
 window.createAgentBoard = function ({
   $, order, api, toast, panelError, boardVisible, refreshStatus, statusSequence,
-  endpointRetrying, renderTelemetry,
+  endpointRetrying, renderTelemetry, formatTokens,
 }) {
   const container = document.querySelector(".agent-cards-container");
   const cards = new Map(order.map(id => [id, container.querySelector('[data-agent-id="' + id + '"]')]));
@@ -54,6 +54,17 @@ window.createAgentBoard = function ({
     state.hidden = true;
     card.querySelector(".agent-headings").appendChild(state);
     card.querySelector(".agent-actions").appendChild(modeButtons(id));
+    const usage = document.createElement("div");
+    usage.hidden = true;
+    usage.className = "direct-usage session-table-wrapper";
+    usage.innerHTML = `<div class="session-row">
+      <div class="session-main">
+        <div class="session-name-line">直连用量 <span class="badge badge-neutral"></span><span class="direct-model"></span></div>
+        <div class="session-tokens-line"></div>
+      </div>
+      <div class="direct-last"><span></span><time></time></div>
+    </div>`;
+    card.querySelector(".agent-top-bar").after(usage);
   }
 
   function reflectMode(group, id) {
@@ -245,6 +256,25 @@ window.createAgentBoard = function ({
       || agent.sessions?.some(row => row.requests > 0);
   }
 
+  function renderDirectUsage(card, metrics) {
+    const row = card.querySelector(".direct-usage");
+    row.hidden = !metrics?.recordCount;
+    if (row.hidden) return;
+    const { tokens, model, recordCount, cacheHitRate, group, lastAt } = metrics;
+    const stamp = new Date(lastAt);
+    const time = row.querySelector("time");
+    time.dateTime = stamp.toISOString();
+    time.textContent = "最近活动 " + stamp.toLocaleTimeString("zh-CN", { hour12: false });
+    time.title = stamp.toLocaleString("zh-CN", { hour12: false });
+    row.querySelector(".badge").textContent = recordCount + (group ? " 条汇总" : " 次请求");
+    row.querySelector(".direct-model").textContent = model;
+    const line = row.querySelector(".session-tokens-line");
+    const n = value => value == null ? "—" : formatTokens(value);
+    line.textContent = `输入 ${n(tokens.prompt)} · 输出 ${n(tokens.completion)} · 缓存 ${n(tokens.cached)}`;
+    line.title = `本次运行的 Token 用量（输入含缓存）\n输入 ${tokens.prompt} · 输出 ${tokens.completion} · 缓存 ${tokens.cached ?? "—"}`;
+    row.querySelector(".direct-last span").textContent = "最近缓存命中率 " + (cacheHitRate == null ? "—" : cacheHitRate + "%");
+  }
+
   function renderCard(agent) {
     const card = cards.get(agent.id);
     if (!card) return;
@@ -253,10 +283,14 @@ window.createAgentBoard = function ({
     const retrying = endpointRetrying(agent);
     const state = card.querySelector(".agent-state");
     state.hidden = !running;
-    state.dataset.state = retrying ? "retrying" : active ? "active" : "running";
-    state.textContent = retrying ? "重试中" : active ? "生成中" : "运行中";
+    const direct = running && agent.directMetrics;
+    state.dataset.state = retrying ? "retrying" : active || direct?.working ? "active" : "running";
+    state.textContent = retrying ? "重试中" : active ? "生成中" : direct?.working ? "工作中" : "运行中";
     card.classList.toggle("card-collapsed", !running);
-    card.classList.toggle("no-telemetry", running && !active && !retrying && !hasRequests(agent));
+    const noRelay = running && !active && !retrying && !hasRequests(agent);
+    card.classList.toggle("no-telemetry", noRelay && !direct?.recordCount);
+    card.classList.toggle("only-direct", noRelay && !!direct?.recordCount);
+    renderDirectUsage(card, direct);
     renderTelemetry(agent);
   }
 
@@ -313,6 +347,7 @@ window.createAgentBoard = function ({
   function cardStandbyAnchor(a) {
     let latest = 0;
     const bump = (v) => { if (typeof v === "number" && v > latest) latest = v; };
+    bump(a.directMetrics?.lastAt);
     if (a.id === "claude") {
       (a.sessions || []).forEach((s) => bump(s && s.lastSeen));
     } else {
@@ -332,7 +367,7 @@ window.createAgentBoard = function ({
     for (const id of order) {
       const agent = byId.get(id);
       if (agent?.status !== "running") bottom.push(id);
-      else if (generating(agent) || Date.now() - cardStandbyAnchor(agent) <= STANDBY_SINK_MS) top.push(id);
+      else if (generating(agent) || agent.directMetrics?.working || Date.now() - cardStandbyAnchor(agent) <= STANDBY_SINK_MS) top.push(id);
       else standby.push(id);
     }
     const target = [...top, ...standby, ...bottom];
