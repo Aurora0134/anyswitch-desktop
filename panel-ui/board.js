@@ -174,6 +174,8 @@ window.createAgentBoard = function ({
     const idle = [];
     const released = [];
     const idleTitleWasHidden = idleTitle.hidden;
+    // 先记在途：下文可能把标题的入场类摘光，事后再探就误判成没在播。
+    const boardWasEntering = boardEnterInFlight();
     for (const button of layoutButtons) {
       button.setAttribute("aria-checked", String(button.dataset.boardLayoutChoice === boardLayoutMode));
     }
@@ -210,17 +212,17 @@ window.createAgentBoard = function ({
     renderIcons(boardLayoutMode === "compact" ? idle : []);
     document.documentElement.removeAttribute("data-prepaint-hidden-agents");
     document.documentElement.removeAttribute("data-prepaint-board-layout");
-    if (boardEnterInFlight()) {
-      const items = boardEnterItems(document.querySelector(".telemetry-view"));
+    if (boardWasEntering) {
+      const items = orderBoardEnterItems(boardEnterItems(document.querySelector(".telemetry-view")));
       // 入场中首项变了（切回看板补刷把标题顶到首行，或活跃卡置顶）：先前的首项不能
       // 继续占 hero 槽，整批可见项按最终顺序重挂；首项未变时才只补新揭示项。
       if (items[0] !== firstEnterItem) {
-        items.forEach((item, i) => armBoardCardEnter(item, i));
         firstEnterItem = items[0] ?? null;
+        armBoardEnterSequence(items);
       } else {
-        armReleasedBoardCards(released);
+        armReleasedBoardItems(released, items);
+        if (!strip.hidden) armBoardIconStrip(strip, items.length);
       }
-      if (!strip.hidden) armBoardIconStrip(strip, items.length);
     }
     reflectControls();
   }
@@ -324,6 +326,7 @@ window.createAgentBoard = function ({
   // 重启同理归零），记住见过的最大值让待命计时连续、不因锚点回退而提前下沉。
   const cardActivityAnchor = {};
   let lastCardOrderKey = "";
+  // 本次入场的首个可见项（首帧卡序按视觉序）；layout() 据此判断入场中首项是否变化。
   let firstEnterItem = null;
 
   function cardStandbyAnchor(a) {
@@ -375,13 +378,10 @@ window.createAgentBoard = function ({
     return boardEnterItems(view).some((el) =>
       el.classList.contains("board-card-enter") || el.classList.contains("board-card-enter-scale"));
   }
-  function armReleasedBoardCards(released) {
-    const view = document.querySelector(".telemetry-view");
-    if (!view) return;
-    const cards = boardEnterItems(view);
-    for (const card of released) {
-      const index = cards.indexOf(card);
-      if (index >= 0) armBoardCardEnter(card, index);
+  function armReleasedBoardItems(released, items) {
+    for (const item of released) {
+      const index = items.indexOf(item);
+      if (index >= 0) armBoardCardEnter(item, index);
     }
   }
 
@@ -401,8 +401,8 @@ window.createAgentBoard = function ({
     card.addEventListener("animationend", onEnd);
   }
 
-  function armBoardIconStrip(strip, cardCount) {
-    const base = 150 + Math.max(cardCount - 1, 0) * 40;
+  function armBoardIconStrip(strip, itemCount) {
+    const base = 150 + Math.max(itemCount - 1, 0) * 40;
     strip.style.setProperty("--board-delay", `${base}ms`);
     strip.classList.remove("board-strip-enter");
     void getComputedStyle(strip).animationName; // 同上：只冲样式
@@ -424,33 +424,41 @@ window.createAgentBoard = function ({
     });
   }
 
+  // 首帧卡序接管（panel.html 的 data-prepaint-card-order）生效期间，端点卡的视觉序是
+  // 存档序而非 DOM 序——CSS order 只改绘制不改文档。可信首帧落地前（reorderAgentCards
+  // 尚未摘属性重排）播这段阶梯，按 DOM 序发延迟会把浮入次序画乱（2026-10-08 报障：
+  // 加载态窗口期切回看板，卡片浮出顺序与屏上卡序对不上）。这里把端点卡占的槽位按
+  // 存档序填回；侧栏卡不携 data-agent-id，槽位与延迟天然不动。入场中 layout() 也按
+  // 这一视觉序判断首项，避免把存档序的 hero 按 DOM 序挪回去。
+  function orderBoardEnterItems(items) {
+    const prepaintOrder = document.documentElement.getAttribute("data-prepaint-card-order");
+    if (!prepaintOrder) return items;
+    const rank = new Map(prepaintOrder.split(",").map((id, idx) => [id, idx]));
+    const agentCards = items
+      .filter((el) => rank.has(el.getAttribute("data-agent-id")))
+      .sort((a, b) => rank.get(a.getAttribute("data-agent-id")) - rank.get(b.getAttribute("data-agent-id")));
+    let nextAgent = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (rank.has(items[i].getAttribute("data-agent-id"))) items[i] = agentCards[nextAgent++];
+    }
+    return items;
+  }
+
+  function armBoardEnterSequence(items) {
+    items.forEach((item, i) => armBoardCardEnter(item, i));
+    if (!strip.hidden) armBoardIconStrip(strip, items.length);
+  }
+
   function playBoardEnter(view) {
     view.classList.remove("board-enter");
     // 只冲样式不冲布局：连切时让动画从 0 重播，代价不该是整块看板重排一遍
     void getComputedStyle(view).animationName;
     view.classList.add("board-enter");
     view.addEventListener("animationend", () => view.classList.remove("board-enter"), { once: true });
-    const cards = boardEnterItems(view);
-    // 首帧卡序接管（panel.html 的 data-prepaint-card-order）生效期间，端点卡的视觉序是
-    // 存档序而非 DOM 序——CSS order 只改绘制不改文档。可信首帧落地前（reorderAgentCards
-    // 尚未摘属性重排）播这段阶梯，按 DOM 序发延迟会把浮入次序画乱（2026-10-08 报障：
-    // 加载态窗口期切回看板，卡片浮出顺序与屏上卡序对不上）。这里把端点卡占的槽位按
-    // 存档序填回；侧栏卡不携 data-agent-id，槽位与延迟天然不动。
-    const prepaintOrder = document.documentElement.getAttribute("data-prepaint-card-order");
-    if (prepaintOrder) {
-      const rank = new Map(prepaintOrder.split(",").map((id, idx) => [id, idx]));
-      const agentCards = cards
-        .filter((el) => rank.has(el.getAttribute("data-agent-id")))
-        .sort((a, b) => rank.get(a.getAttribute("data-agent-id")) - rank.get(b.getAttribute("data-agent-id")));
-      let nextAgent = 0;
-      for (let i = 0; i < cards.length; i++) {
-        if (rank.has(cards[i].getAttribute("data-agent-id"))) cards[i] = agentCards[nextAgent++];
-      }
-    }
-    // 记下本次入场的首项，layout() 用它识别入场期间是否发生了首项变化。
-    firstEnterItem = cards[0] ?? null;
-    cards.forEach((el, i) => armBoardCardEnter(el, i));
-    if (!strip.hidden) armBoardIconStrip(strip, cards.length);
+    const items = orderBoardEnterItems(boardEnterItems(view));
+    // 记下本次入场的首个可见项，layout() 用它识别入场期间是否发生了首项变化。
+    firstEnterItem = items[0] ?? null;
+    armBoardEnterSequence(items);
   }
 
   return {
