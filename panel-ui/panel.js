@@ -461,6 +461,7 @@ async function api(method, path, body, signal) {
   // 与上面两个进/出钩子同一交接法。
   let loadSettingsState = () => {};
   function boardVisible() { return currentView === "board"; }
+  function mappingsVisible() { return currentView === "settings" && !$("settingsPanelRoute").hidden; }
 
   function startStatusPolling() {
     const statusReady = refreshStatus();
@@ -470,7 +471,7 @@ async function api(method, path, body, signal) {
     setInterval(() => {
       if (document.hidden) return;
       refreshStatus();
-      if (boardVisible()) refreshAgents();
+      if (boardVisible() || mappingsVisible()) refreshAgents();
     }, 1000);
     setInterval(() => {
       if (document.hidden) return;
@@ -810,7 +811,7 @@ async function api(method, path, body, signal) {
   function renderIfChanged(agent) {
     const { id } = agent;
     const fp = routeChainsVer + "/" + msModelsCacheVer
-      + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "|" + JSON.stringify(agent);
+      + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "/" + flightTargets.has(id) + "|" + JSON.stringify(agent);
     if (agentRenderFp[id] === fp) return;
     agentBoard.renderCard(agent);
     agentRenderFp[id] = fp;
@@ -869,7 +870,13 @@ async function api(method, path, body, signal) {
       const res = await api("GET", "/api/agents");
       const boardWasPending = !boardLive;
       if (!boardFrameVerdict(res)) {
+        clearFlights();
         agentBoard.setUnavailable(true);
+        return;
+      }
+      indexFlights(res.frame.source === "relay-stale" ? [] : res.agents);
+      if (mappingsVisible() && boardLive) {
+        refreshFlightDetail();
         return;
       }
       lastBoardAgents = res.agents;
@@ -879,12 +886,14 @@ async function api(method, path, body, signal) {
       res.agents.forEach(renderIfChanged);
       agentBoard.setUnavailable(res.frame.source === "relay-stale");
       agentBoard.applyFrame(res.agents, res.modelTakeoverProtected);
+      refreshFlightDetail();
       markBoardLive();
       notifyBoardRendered();
       if (boardWasPending && boardVisible() && !document.documentElement.hasAttribute("data-startup")) {
         agentBoard.playBoardEnter(document.querySelector(".telemetry-view"));
       }
     } catch {
+      clearFlights();
       agentBoard.setUnavailable(true);
     }
     finally {
@@ -1498,6 +1507,134 @@ async function api(method, path, body, signal) {
     return mapping.name + " · 顺序回退" + (index < 0 ? "" : ` · 第 ${index + 1}/${mapping.chain.length} 个节点`);
   }
 
+  // 看板按 Agent 聚合，映射按入口聚合。同一条请求只读端点快照，不再累加实例行。
+  const flightGroups = new Map();
+  const flightTargets = new Map();
+  const flightKey = (scope, id, providerId, model) => JSON.stringify([scope, id, providerId || null, model]);
+  const flightPhases = { waiting: "等待首字", pending: "等待响应", streaming: "输出中", retrying: "重试中" };
+  function indexFlights(agents) {
+    flightGroups.clear();
+    flightTargets.clear();
+    for (const agent of agents) {
+      if (!agent.inFlight?.length) continue;
+      const targets = [];
+      const sessions = new Map();
+      (agent.instances ?? agent.sessions ?? []).forEach((s, i) => {
+        sessions.set(s.id, i + 1);
+        for (const pid of s.memberPids ?? []) sessions.set(agent.id + "-" + pid, i + 1);
+      });
+      for (const req of agent.inFlight) {
+        if (!hasDisplayIdentity(req.providerId, req.model)) continue;
+        const row = { ...req, agentName: agent.name || agent.id, session: sessions.get(req.instanceId) };
+        const key = flightKey("agent", agent.id, req.providerId, req.model);
+        if (!flightGroups.has(key)) {
+          flightGroups.set(key, []);
+          targets.push({ providerId: req.providerId, model: req.model, active: true, key });
+        }
+        flightGroups.get(key).push(row);
+        if (!req.chainKey) continue;
+        const route = flightKey("mapping", req.chainKey, req.providerId, req.model);
+        if (!flightGroups.has(route)) flightGroups.set(route, []);
+        flightGroups.get(route).push(row);
+      }
+      if (targets.length) flightTargets.set(agent.id, targets);
+    }
+    if (mappingsVisible()) {
+      updateMappingCounts($("mappingList"));
+      if ($("routeChainModal").classList.contains("show")) updateMappingCounts($("routeChainStage"));
+    }
+  }
+
+  function clearFlights() {
+    if (!flightGroups.size) return;
+    indexFlights([]);
+    if (boardVisible()) lastBoardAgents.forEach(renderIfChanged);
+    closeFlightDetail();
+  }
+
+  function paintFlightCount(badge, rows, label) {
+    const count = rows?.length || 0;
+    const text = count ? String(count) : "";
+    const retrying = !!rows?.some((r) => r.phase === "retrying");
+    if (badge.textContent === text && badge.classList.contains("retrying") === retrying) return;
+    badge.textContent = text;
+    badge.hidden = count === 0;
+    badge.classList.toggle("retrying", retrying);
+    const state = "在途 " + count + " 条" + (retrying ? "，重试中" : "");
+    const trigger = badge.parentElement;
+    if (trigger.tagName === "BUTTON") {
+      trigger.disabled = !count;
+      trigger.setAttribute("aria-controls", flightDetail.id);
+      trigger.setAttribute("aria-expanded", String(openFlightKey === trigger.dataset.flight));
+      if (count) trigger.setAttribute("aria-label", label + "，" + state + "，查看明细");
+      else trigger.removeAttribute("aria-label");
+    } else {
+      badge.setAttribute("aria-label", state);
+    }
+  }
+
+  function updateMappingCounts(container) {
+    for (const el of container.querySelectorAll("[data-flight]")) {
+      const rows = flightGroups.get(el.dataset.flight);
+      paintFlightCount(el.querySelector(".flight-count"), rows, el.dataset.label);
+    }
+  }
+
+  const flightDetail = document.createElement("div");
+  flightDetail.id = "flightDetail";
+  flightDetail.className = "flight-detail";
+  flightDetail.popover = "manual";
+  flightDetail.setAttribute("role", "group");
+  flightDetail.setAttribute("aria-label", "在途请求");
+  document.body.appendChild(flightDetail);
+  let openFlightKey = null;
+  function closeFlightDetail() {
+    if (!openFlightKey) return;
+    document.querySelector('button[data-flight][aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+    openFlightKey = null;
+    flightDetail.hidePopover();
+    flightDetail.replaceChildren();
+  }
+  function refreshFlightDetail() {
+    if (!openFlightKey) return;
+    const rows = flightGroups.get(openFlightKey);
+    const anchor = document.querySelector('button[data-flight="' + CSS.escape(openFlightKey) + '"]');
+    if (!rows?.length || !anchor?.getClientRects().length) return closeFlightDetail();
+    anchor.setAttribute("aria-expanded", "true");
+    const mapping = anchor.classList.contains("mapping-pair");
+    const now = Date.now();
+    const html = rows.map((r) => {
+      const name = mapping ? r.agentName : r.chainKey || "普通请求";
+      const seconds = Math.max(0, Math.floor((now - r.startedAt) / 1000));
+      return '<div class="flight-line"><span>' + (r.session ? "#" + r.session : "—") + '</span>'
+        + '<span class="flight-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>'
+        + '<span data-phase="' + escapeHtml(r.phase) + '">' + (flightPhases[r.phase] || "等待响应") + '</span>'
+        + '<span>' + seconds + ' s</span></div>';
+    }).join("");
+    if (flightDetail.innerHTML !== html) flightDetail.innerHTML = html;
+    if (!flightDetail.matches(":popover-open")) flightDetail.showPopover();
+    const rect = anchor.getBoundingClientRect();
+    const left = rect.left + (rect.width - flightDetail.offsetWidth) / 2;
+    const top = rect.bottom + 6;
+    flightDetail.style.left = Math.max(8, Math.min(left, innerWidth - flightDetail.offsetWidth - 8)) + "px";
+    flightDetail.style.top = Math.max(8, top + flightDetail.offsetHeight <= innerHeight - 8
+      ? top : rect.top - flightDetail.offsetHeight - 6) + "px";
+  }
+  document.addEventListener("click", (e) => {
+    const trigger = e.target.closest("button[data-flight]");
+    if (!trigger || trigger.disabled || !flightGroups.has(trigger.dataset.flight)) return;
+    if (openFlightKey === trigger.dataset.flight) return closeFlightDetail();
+    closeFlightDetail();
+    openFlightKey = trigger.dataset.flight;
+    refreshFlightDetail();
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (openFlightKey && !flightDetail.contains(e.target) && !e.target.closest("button[data-flight]")) closeFlightDetail();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeFlightDetail(); });
+  window.addEventListener("resize", closeFlightDetail);
+  document.addEventListener("scroll", (e) => { if (e.target !== flightDetail) closeFlightDetail(); }, true);
+
   // 未重启的旧 relay 可能上报无渠道的 auto 占位符，展示时过滤掉。
   function hasDisplayIdentity(providerId, model) {
     if (typeof model !== "string" || !model) return false;
@@ -1553,20 +1690,32 @@ async function api(method, path, body, signal) {
   // 键去重并双段上屏（A/a 与 B/a 各一颗）；条目自身的服务归因（viaAuto）命中时
   // 映射角标只取实际请求归属，分流不显示位次。
   function renderModelBadges(listEl, agentId, st) {
+    const focused = listEl.contains(document.activeElement) && document.activeElement.dataset.flight;
     listEl.innerHTML = "";
     const running = Boolean(st && st.status === "running");
     const seen = new Set();
-    for (const t of capsuleTargetList(st)) {
+    for (const t of flightTargets.get(agentId) ?? capsuleTargetList(st)) {
       const key = (t.providerId || "") + "\u0000" + t.model;
       if (seen.has(key)) continue;
       seen.add(key);
-      const mark = running && mappingMarkForTarget(t);
-      const b = document.createElement("span");
+      const rows = flightGroups.get(t.key);
+      const mapped = rows?.filter((r) => r.chainKey);
+      const mark = rows ? [...new Set(mapped.map((r) => mappingMarkForTarget({ ...r, viaAuto: true })))].join("，")
+        : running && mappingMarkForTarget(t);
+      const b = document.createElement(rows ? "button" : "span");
       b.className = "badge " + (mark ? "badge-auto" : t.active ? "badge-accent" : "badge-neutral");
-      b.innerHTML = (t.active ? `<i class="lamp lamp-green"></i> 活跃: ` : "最近: ")
-        + escapeHtml(capsuleLabel(t.providerId, t.model)) + (mark ? ` <em class="badge-auto-tag">映射</em>` : "");
+      const label = capsuleLabel(t.providerId, t.model);
+      const tag = rows && mapped.length < rows.length ? "含映射" : "映射";
+      b.innerHTML = (rows ? '<span class="flight-count"></span>' : t.active ? '<i class="lamp lamp-green"></i> 活跃: ' : "最近: ")
+        + escapeHtml(label) + (mark ? ' <em class="badge-auto-tag">' + tag + '</em>' : "");
+      if (rows) {
+        b.type = "button";
+        b.dataset.flight = t.key;
+        paintFlightCount(b.firstElementChild, rows, label);
+      }
       if (mark) b.title = mark;
       listEl.appendChild(b);
+      if (focused && focused === t.key) b.focus({ preventScroll: true });
     }
   }
 
@@ -4871,7 +5020,10 @@ async function api(method, path, body, signal) {
       }
       // 「模型路由映射」的配置数据与渠道页同源（store state），进 tab 即刷新一次，
       // 与渠道页每次切入都刷新同语义；渲染在 doRefreshStoreState 内统一完成。
-      if (which === "route") refreshStoreState();
+      if (which === "route") {
+        refreshStoreState();
+        refreshAgents();
+      } else closeFlightDetail();
       // 「通用」的档位映射下拉同样以 store state 为源：进子页即刷新并在数据落地后
       // 重生成选项，于是渠道增删/改名后回到这一页看到的就是最新模型清单。
       // 拉取失败保留上一次生成的选项，不让一次网络抖动把四行变成空下拉。
@@ -16165,6 +16317,7 @@ async function api(method, path, body, signal) {
     const settings = name === "settings";
     const terminal = name === "terminal";
     resetPageScroll();
+    closeFlightDetail();
     currentView = name;
     document.querySelector(".telemetry-view").hidden = !board;
     $("boardLayoutSeg").hidden = !board;
@@ -21574,8 +21727,8 @@ async function api(method, path, body, signal) {
       const disabled = enabled === false;
       const parts = chain.map(({ node, model }) => `${model} @ ${routeNodeName(node)}`);
       const summary = parts.join(balance ? "  ·  " : "  →  ");
-      const preview = chain.map(({ node, model }) =>
-        `<span class="mapping-pair">${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span></span>`
+      const preview = chain.map(({ node, model }, i) =>
+        `<button type="button" class="mapping-pair" data-flight="${escapeHtml(flightKey("mapping", name, node, model))}" data-label="${escapeHtml(parts[i])}" disabled>${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span><span class="flight-count" hidden></span></button>`
       ).join(`<span class="mapping-link">${balance ? "·" : "→"}</span>`);
       return `<div class="mapping-row${disabled ? " is-disabled" : ""}">
         <div class="mapping-info">
@@ -21593,6 +21746,7 @@ async function api(method, path, body, signal) {
         </div>
       </div>`;
     }).join("");
+    updateMappingCounts(list);
     list.querySelectorAll("[data-map-toggle]").forEach((input) => {
       input.onchange = async () => {
         const name = input.dataset.mapToggle;
@@ -21621,6 +21775,7 @@ async function api(method, path, body, signal) {
 
   function openMappingEditor(name = null) {
     if (!storeState?.storeOk || routeChainBusy) return;
+    closeFlightDetail();
     const current = storeMappings().find((m) => m.name === name);
     if (name && !current) return;
     mappingOpener = document.activeElement;
@@ -21677,7 +21832,9 @@ async function api(method, path, body, signal) {
       <div class="route-node-card${enter}" style="--k:${i}" draggable="${!balanceStage}" data-route-node="${i}"
         data-route-key="${escapeHtml(it.node)} ${escapeHtml(it.model)}" title="${escapeHtml(it.model)} @ ${escapeHtml(routeNodeName(it.node))}${balanceStage ? "" : " · 拖拽调序"} · 右键移除">
         <div class="route-node-card-model">${escapeHtml(it.model || "")}</div>
-        <div class="route-node-card-sub">${escapeHtml(routeNodeName(it.node))}${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}</div>
+        <div class="route-node-card-sub" data-flight="${escapeHtml(flightKey("mapping", editingMapping, it.node, it.model))}">
+          <span class="route-node-source">${escapeHtml(routeNodeName(it.node))}</span>${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}<span class="flight-count" hidden></span>${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}
+        </div>
         <button type="button" class="mapping-remove" data-remove="${i}" aria-label="移除 ${escapeHtml(it.model)}" title="移除节点">×</button>
       </div>`);
     });
@@ -21803,6 +21960,8 @@ async function api(method, path, body, signal) {
       <div class="store-form-error" id="routeChainError" role="alert" hidden></div>`;
     const body = $("routeChainBody");
     const stage = $("routeChainStage");
+    // 只按原映射及节点身份匹配，编辑时的改名、拖动或切换规则不改变请求归属。
+    updateMappingCounts(stage);
     // 用相同的连接段和两行卡片预留预览高度，避免居中弹窗随悬浮反复移位。
     if (body.querySelector(".route-cand-col:not(.is-full) [data-route-add]:not(.is-added) select:enabled")) {
       stage.insertAdjacentHTML("beforeend", `<div class="route-preview-space" aria-hidden="true">

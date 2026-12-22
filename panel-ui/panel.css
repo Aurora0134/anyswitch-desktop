@@ -1324,6 +1324,32 @@
   /* 映射标记复用号池紫系变量，便于和直连胶囊区分。 */
   .badge-auto { background: var(--pool-soft); color: var(--pool); border: 1px solid var(--pool-border); }
   .badge-auto-tag { font-size: 9px; font-style: normal; letter-spacing: 0.04em; opacity: 0.8; }
+  button.badge[data-flight] { cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+  .flight-count {
+    display: inline-grid; place-items: center; flex: none; min-width: 16px; height: 16px;
+    padding: 0 4px; border-radius: 5px; font: 600 11px/1 var(--font-mono);
+    color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, var(--surface));
+    pointer-events: none; user-select: none;
+  }
+  .flight-count.retrying { color: var(--warn); background: var(--warn-soft); }
+  button[data-flight]:hover .flight-count { color: var(--surface); background: var(--ok); }
+  button[data-flight]:hover .flight-count.retrying { background: var(--warn); }
+  .flight-detail {
+    position: fixed; inset: auto; margin: 0; padding: 5px 12px;
+    width: min(290px, calc(100vw - 16px)); max-height: min(340px, 45vh); overflow: auto;
+    border: 1px solid var(--border); border-radius: 9px; box-shadow: var(--shadow-md);
+    color: var(--text-3); background: var(--surface); font: 12px/1.5 var(--font-mono);
+  }
+  .flight-line {
+    display: grid; grid-template-columns: auto minmax(0,1fr) auto auto; gap: 8px;
+    align-items: center; padding: 8px 0;
+  }
+  .flight-line + .flight-line { border-top: 1px solid var(--divider); }
+  .flight-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .flight-line [data-phase] { color: var(--accent); font-family: var(--font-sans); }
+  .flight-line [data-phase="retrying"] { color: var(--warn); }
+  .flight-line [data-phase="streaming"] { color: var(--ok); }
+  .flight-line > :last-child { min-width: 4ch; text-align: right; }
 
   /* 按钮通用组件 */
   .btn {
@@ -3608,8 +3634,11 @@
   .mapping-identity strong { color: var(--text); font: 600 14px var(--font-mono); min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
   .mapping-size { font-size: 11.5px; color: var(--text-3); flex-shrink: 0; }
   .mapping-summary { margin-top: 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.5; }
-  .mapping-pair { color: var(--text-2); font: 12px var(--font-mono); }
-  .mapping-pair span { font: 12px var(--font-sans, sans-serif); color: var(--text-3); }
+  .mapping-summary:has(.mapping-pair:enabled) { white-space: normal; }
+  .mapping-pair { padding: 0; border: 0; background: none; color: var(--text-2); font: 12px var(--font-mono); text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+  .mapping-pair:enabled { cursor: pointer; }
+  .mapping-pair span:first-child { font: 12px var(--font-sans, sans-serif); color: var(--text-3); }
+  .mapping-pair .flight-count { margin-left: 5px; vertical-align: middle; }
   .mapping-link { margin: 0 9px; color: var(--text-3); }
   .mapping-row.is-disabled :is(strong, .mapping-pair) { color: var(--text-3); }
   .mapping-actions .btn { padding: 5px 10px; font-size: 12px; }
@@ -3731,6 +3760,8 @@
     font-size: 11px; color: var(--text-4); margin-top: 2px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .route-node-card-sub[data-flight] { display: flex; align-items: center; gap: 5px; }
+  .route-node-source { overflow: hidden; text-overflow: ellipsis; }
   /* 预览占位可收缩到零，舞台达到高度上限时不增加空白滚动区。 */
   .route-preview-space { width: 100%; visibility: hidden; overflow: hidden; min-height: 0; }
   .route-stage:has(> [data-ghost]) > .route-preview-space { display: none; }
