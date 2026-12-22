@@ -461,6 +461,7 @@ async function api(method, path, body, signal) {
   // 与上面两个进/出钩子同一交接法。
   let loadSettingsState = () => {};
   function boardVisible() { return currentView === "board"; }
+  function mappingsVisible() { return currentView === "settings" && !$("settingsPanelRoute").hidden; }
 
   function startStatusPolling() {
     const statusReady = refreshStatus();
@@ -470,7 +471,7 @@ async function api(method, path, body, signal) {
     setInterval(() => {
       if (document.hidden) return;
       refreshStatus();
-      if (boardVisible()) refreshAgents();
+      if (boardVisible() || mappingsVisible()) refreshAgents();
     }, 1000);
     setInterval(() => {
       if (document.hidden) return;
@@ -772,7 +773,7 @@ async function api(method, path, body, signal) {
   }
 
   function isInstanceStale(inst) {
-    if (!inst || inst.status === "active") return false;
+    if (!inst || inst.status === "active" || inst.working) return false;
     const ls = inst.lastSeen;
     return typeof ls === "number" && (Date.now() - ls) > INSTANCE_STALE_MS;
   }
@@ -781,7 +782,7 @@ async function api(method, path, body, signal) {
   function isEndpointStale(agent, isGenerating) {
     if (isGenerating) return false;
     const s0 = agent.sessions && agent.sessions[0];
-    const ls = s0 && s0.lastSeen;
+    const ls = agent.metrics?.lastSeen ?? s0?.lastSeen;
     return typeof ls === "number" && (Date.now() - ls) > INSTANCE_STALE_MS;
   }
 
@@ -798,6 +799,9 @@ async function api(method, path, body, signal) {
   function agentStaleTick(agent) {
     const now = Date.now();
     const has = (ls) => typeof ls === "number" && (now - ls) > INSTANCE_STALE_MS;
+    if (has(agent.directMetrics?.lastAt) || agent.directMetrics?.instances?.some(i => has(i.lastSeen))) {
+      return Math.floor(now / 60000);
+    }
     if (Array.isArray(agent.instances) && agent.instances.some((i) => i.status !== "active" && has(i.lastSeen))) {
       return Math.floor(now / 60000);
     }
@@ -810,7 +814,7 @@ async function api(method, path, body, signal) {
   function renderIfChanged(agent) {
     const { id } = agent;
     const fp = routeChainsVer + "/" + msModelsCacheVer
-      + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "|" + JSON.stringify(agent);
+      + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "/" + flightTargets.has(id) + "|" + JSON.stringify(agent);
     if (agentRenderFp[id] === fp) return;
     agentBoard.renderCard(agent);
     agentRenderFp[id] = fp;
@@ -869,7 +873,13 @@ async function api(method, path, body, signal) {
       const res = await api("GET", "/api/agents");
       const boardWasPending = !boardLive;
       if (!boardFrameVerdict(res)) {
+        clearFlights();
         agentBoard.setUnavailable(true);
+        return;
+      }
+      indexFlights(res.frame.source === "relay-stale" ? [] : res.agents);
+      if (mappingsVisible() && boardLive) {
+        refreshFlightDetail();
         return;
       }
       lastBoardAgents = res.agents;
@@ -879,12 +889,14 @@ async function api(method, path, body, signal) {
       res.agents.forEach(renderIfChanged);
       agentBoard.setUnavailable(res.frame.source === "relay-stale");
       agentBoard.applyFrame(res.agents, res.modelTakeoverProtected);
+      refreshFlightDetail();
       markBoardLive();
       notifyBoardRendered();
       if (boardWasPending && boardVisible() && !document.documentElement.hasAttribute("data-startup")) {
         agentBoard.playBoardEnter(document.querySelector(".telemetry-view"));
       }
     } catch {
+      clearFlights();
       agentBoard.setUnavailable(true);
     }
     finally {
@@ -913,10 +925,10 @@ async function api(method, path, body, signal) {
 
   // 状态徽标三件套：类名 + 文案按（是否重试中, 是否生成中）一步取齐，
   // 看板各卡与终端实况块共用同一口径。
-  function retryingBadgeState(isRetrying, isGenerating) {
+  function retryingBadgeState(isRetrying, isGenerating, working) {
     if (isRetrying) return { cls: "badge badge-warn", text: "重试中" };
-    return isGenerating
-      ? { cls: "badge badge-ok", text: "生成中" }
+    return isGenerating || working
+      ? { cls: "badge badge-ok", text: isGenerating ? "生成中" : "工作中" }
       : { cls: "badge badge-neutral", text: "待命" };
   }
 
@@ -945,10 +957,10 @@ async function api(method, path, body, signal) {
   // tokens 行（Prompt/Completion/Cached）+ 胶囊行（tok/s、TTFT 灯、缓存命中率、工时）。
   // staleText 非空时（陈旧端点）隐藏速率类三枚，改显示相对时间胶囊；
   // tokens/请求数为累计量，陈旧态照常显示（与实例行同口径）。
-  function updateDetailBrief(prefix, { isRetrying, isGenerating, ttft, ttftColor, tps, hit, durationText, staleText, requests, tokensText }) {
+  function updateDetailBrief(prefix, { isRetrying, isGenerating, working, ttft, ttftColor, tps, hit, durationText, staleText, requests, tokensText }) {
     const state = $(prefix + "BriefState");
     if (!state) return;
-    const badge = retryingBadgeState(isRetrying, isGenerating);
+    const badge = retryingBadgeState(isRetrying, isGenerating, working);
     state.className = badge.cls;
     state.textContent = badge.text;
     const reqs = $(prefix + "BriefReqs");
@@ -966,7 +978,7 @@ async function api(method, path, body, signal) {
     setPill("BriefTps", !staleMode && tps !== null, tps !== null ? `${tps.toFixed(1)} tok/s` : "");
     setPill("BriefTtft", !staleMode && ttft !== null, ttft !== null ? `<i class="lamp lamp-${ttftColor}"></i> ${(ttft / 1000).toFixed(2)}s` : "");
     setPill("BriefCache", !staleMode && hit !== null, hit !== null ? `缓存 ${hit.toFixed(1)}%` : "");
-    setPill("BriefDuration", true, `工作 ${durationText}`);
+    setPill("BriefDuration", durationText !== "-", `工作 ${durationText}`);
   }
 
   // 端点详情折叠（仅 qoder 保留旧机制）：运行中默认收起——详细遥测四宫格换成
@@ -1151,10 +1163,10 @@ async function api(method, path, body, signal) {
   // lastSeen 透出给陈旧判定（聚合桶同为无 TTL 残留）。
   function buildAggregateFallback(m, d, isGenerating) {
     const sess = (d.sessions && d.sessions[0]) || {};
-    const ttft = m.lastTtftMs || d.lastTtftMs;
+    const ttft = m.lastTtftMs === undefined ? d.lastTtftMs : m.lastTtftMs;
     const tps = m.tps !== undefined ? m.tps : d.tps;
     const hit = m.cacheHitRate !== undefined ? m.cacheHitRate : d.cacheHitRate;
-    const dur = m.activeDurationMs || d.activeDurationMs;
+    const dur = m.activeDurationMs ?? d.activeDurationMs;
     return {
       status: isGenerating ? "active" : "idle",
       // 伪实例行同口径带上在途重试计数（徽标三态判定读行上的这个键）。
@@ -1165,8 +1177,9 @@ async function api(method, path, body, signal) {
       lastTtftMs: (typeof ttft === "number" && ttft > 0) ? ttft : null,
       ttftColor: m.ttftColor || "green",
       cacheHitRate: (typeof hit === "number") ? hit : null,
-      activeDurationFormatted: formatDurationSeconds(dur),
-      lastSeen: typeof sess.lastSeen === "number" ? sess.lastSeen : null,
+      activeDurationMs: m.activeDurationMs === null ? null : dur,
+      lastSeen: m.lastSeen ?? sess.lastSeen ?? null,
+      sparkHistory: m.sparkHistory, working: d.directMetrics?.working, group: m.group, direct: m.direct,
     };
   }
 
@@ -1252,6 +1265,11 @@ async function api(method, path, body, signal) {
     if (n > 0) el.textContent = n + " 实例";
   }
 
+  function boardTokens(tokens) {
+    const cached = tokens.cached === null ? "-" : formatTokens(tokens.cached);
+    return `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${cached}`;
+  }
+
   // 通用实例行渲染器：把实例数组渲染成「简要行 + 行内可展开四宫格」。
   // 简要行与 Claude Code 会话行同构；四宫格 DOM 带稳定 id（<prefix>Inst*-<domId>）
   // 并以 data-instance-id 索引，便于后续按实例更新。instances 为空时用
@@ -1278,10 +1296,15 @@ async function api(method, path, body, signal) {
       const ttft = inst.lastTtftMs;
       const ttftColor = inst.ttftColor || "green";
       const hit = inst.cacheHitRate;
-      const durText = inst.activeDurationFormatted || formatDurationSeconds(inst.activeDurationMs);
+      const durText = inst.activeDurationMs === null ? null : inst.activeDurationFormatted || formatDurationSeconds(inst.activeDurationMs);
       // 陈旧行：速率类三格置 — 压暗、折线停绘，胶囊行换成最后活动时间；累计量不动。
       const stale = isInstanceStale(inst);
       const staleCls = stale ? " inst-stale" : "";
+      // A local session reports its last measured sample even while idle.
+      const measured = !stale || inst.direct;
+      const hasTtft = measured && ttft > 0;
+      const hasTps = measured && tps > 0;
+      const hasCache = measured && typeof hit === "number";
 
       // 简要行：名称行（「会话 #x」编号 + 面徽标（showSurface 时）+ 状态徽标 + 请求数徽标）
       // + tokens 行 + 胶囊行。
@@ -1292,24 +1315,25 @@ async function api(method, path, body, signal) {
       const surfaceBadge = !isAggregate && showSurface && inst.surface
         ? `<span class="badge badge-neutral">${escapeHtml(String(inst.surface))}</span>`
         : "";
-      const stateBadge = isAggregate || (list.length === 1 && (isAct || rowRetryingCount(inst))) ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
+      const stateBadge = isAggregate || (list.length === 1 && (isAct || inst.working || rowRetryingCount(inst))) ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
         // 行级三态：退避重试中的行转黄（retryingRequests 由 relay 在
         // recordRetry 置位、真内容落地清零）；其余两态维持原口径。
-        retryingBadgeState(rowRetryingCount(inst) > 0, isAct)
+        retryingBadgeState(rowRetryingCount(inst) > 0, isAct, inst.working)
       );
       const row = document.createElement("div");
       row.className = "session-row";
       row.dataset.instanceId = iid;
+      if (inst.lastSeen) row.title = new Date(inst.lastSeen).toLocaleString();
       row.innerHTML = `
         <div class="session-main">
           <div class="session-name-line">
             <span>${rowTitle}</span>
             ${surfaceBadge}
             ${stateBadge}
-            <span class="badge badge-neutral">${inst.requests || inst.totalRequests || 0} 请求</span>
+            <span class="badge badge-neutral">${inst.requests || inst.totalRequests || 0} ${inst.group ? "条汇总" : "请求"}</span>
           </div>
           <div class="session-tokens-line">
-            Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}
+            ${boardTokens(tokens)}
           </div>
         </div>
         <div class="session-tags-line">
@@ -1339,9 +1363,9 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <i class="lamp lamp-${!stale && ttft > 0 ? ttftColor : "gray"}"></i>
-              <span>${!stale && ttft > 0 ? (ttft / 1000).toFixed(2) : "-"}</span>
-              <span class="telemetry-unit">s</span>
+              <i class="lamp lamp-${hasTtft ? ttftColor : "gray"}"></i>
+              <span>${hasTtft ? (ttft / 1000).toFixed(2) : "-"}</span>
+              ${hasTtft ? '<span class="telemetry-unit">s</span>' : ""}
             </div>
           </div>
         </div>
@@ -1352,8 +1376,8 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${!stale && tps > 0 ? tps.toFixed(1) : "-"}</span>
-              <span class="telemetry-unit">tok/s</span>
+              <span>${hasTps ? tps.toFixed(1) : "-"}</span>
+              ${hasTps ? '<span class="telemetry-unit">tok/s</span>' : ""}
             </div>
           </div>
         </div>
@@ -1364,8 +1388,8 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${!stale && typeof hit === "number" ? hit.toFixed(1) : "-"}</span>
-              <span class="telemetry-unit">%</span>
+              <span>${hasCache ? hit.toFixed(1) : "-"}</span>
+              ${hasCache ? '<span class="telemetry-unit">%</span>' : ""}
             </div>
           </div>
         </div>
@@ -1375,7 +1399,7 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${escapeHtml(durText || "0秒")}</span>
+              <span>${escapeHtml(durText ?? "-")}</span>
             </div>
           </div>
         </div>
@@ -1498,6 +1522,134 @@ async function api(method, path, body, signal) {
     return mapping.name + " · 顺序回退" + (index < 0 ? "" : ` · 第 ${index + 1}/${mapping.chain.length} 个节点`);
   }
 
+  // 看板按 Agent 聚合，映射按入口聚合。同一条请求只读端点快照，不再累加实例行。
+  const flightGroups = new Map();
+  const flightTargets = new Map();
+  const flightKey = (scope, id, providerId, model) => JSON.stringify([scope, id, providerId || null, model]);
+  const flightPhases = { waiting: "等待首字", pending: "等待响应", streaming: "输出中", retrying: "重试中" };
+  function indexFlights(agents) {
+    flightGroups.clear();
+    flightTargets.clear();
+    for (const agent of agents) {
+      if (!agent.inFlight?.length) continue;
+      const targets = [];
+      const sessions = new Map();
+      (agent.instances ?? agent.sessions ?? []).forEach((s, i) => {
+        sessions.set(s.id, i + 1);
+        for (const pid of s.memberPids ?? []) sessions.set(agent.id + "-" + pid, i + 1);
+      });
+      for (const req of agent.inFlight) {
+        if (!hasDisplayIdentity(req.providerId, req.model)) continue;
+        const row = { ...req, agentName: agent.name || agent.id, session: sessions.get(req.instanceId) };
+        const key = flightKey("agent", agent.id, req.providerId, req.model);
+        if (!flightGroups.has(key)) {
+          flightGroups.set(key, []);
+          targets.push({ providerId: req.providerId, model: req.model, active: true, key });
+        }
+        flightGroups.get(key).push(row);
+        if (!req.chainKey) continue;
+        const route = flightKey("mapping", req.chainKey, req.providerId, req.model);
+        if (!flightGroups.has(route)) flightGroups.set(route, []);
+        flightGroups.get(route).push(row);
+      }
+      if (targets.length) flightTargets.set(agent.id, targets);
+    }
+    if (mappingsVisible()) {
+      updateMappingCounts($("mappingList"));
+      if ($("routeChainModal").classList.contains("show")) updateMappingCounts($("routeChainStage"));
+    }
+  }
+
+  function clearFlights() {
+    if (!flightGroups.size) return;
+    indexFlights([]);
+    if (boardVisible()) lastBoardAgents.forEach(renderIfChanged);
+    closeFlightDetail();
+  }
+
+  function paintFlightCount(badge, rows, label) {
+    const count = rows?.length || 0;
+    const text = count ? String(count) : "";
+    const retrying = !!rows?.some((r) => r.phase === "retrying");
+    if (badge.textContent === text && badge.classList.contains("retrying") === retrying) return;
+    badge.textContent = text;
+    badge.hidden = count === 0;
+    badge.classList.toggle("retrying", retrying);
+    const state = "在途 " + count + " 条" + (retrying ? "，重试中" : "");
+    const trigger = badge.parentElement;
+    if (trigger.tagName === "BUTTON") {
+      trigger.disabled = !count;
+      trigger.setAttribute("aria-controls", flightDetail.id);
+      trigger.setAttribute("aria-expanded", String(openFlightKey === trigger.dataset.flight));
+      if (count) trigger.setAttribute("aria-label", label + "，" + state + "，查看明细");
+      else trigger.removeAttribute("aria-label");
+    } else {
+      badge.setAttribute("aria-label", state);
+    }
+  }
+
+  function updateMappingCounts(container) {
+    for (const el of container.querySelectorAll("[data-flight]")) {
+      const rows = flightGroups.get(el.dataset.flight);
+      paintFlightCount(el.querySelector(".flight-count"), rows, el.dataset.label);
+    }
+  }
+
+  const flightDetail = document.createElement("div");
+  flightDetail.id = "flightDetail";
+  flightDetail.className = "flight-detail";
+  flightDetail.popover = "manual";
+  flightDetail.setAttribute("role", "group");
+  flightDetail.setAttribute("aria-label", "在途请求");
+  document.body.appendChild(flightDetail);
+  let openFlightKey = null;
+  function closeFlightDetail() {
+    if (!openFlightKey) return;
+    document.querySelector('button[data-flight][aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+    openFlightKey = null;
+    flightDetail.hidePopover();
+    flightDetail.replaceChildren();
+  }
+  function refreshFlightDetail() {
+    if (!openFlightKey) return;
+    const rows = flightGroups.get(openFlightKey);
+    const anchor = document.querySelector('button[data-flight="' + CSS.escape(openFlightKey) + '"]');
+    if (!rows?.length || !anchor?.getClientRects().length) return closeFlightDetail();
+    anchor.setAttribute("aria-expanded", "true");
+    const mapping = anchor.classList.contains("mapping-pair");
+    const now = Date.now();
+    const html = rows.map((r) => {
+      const name = mapping ? r.agentName : r.chainKey || "普通请求";
+      const seconds = Math.max(0, Math.floor((now - r.startedAt) / 1000));
+      return '<div class="flight-line"><span>' + (r.session ? "#" + r.session : "—") + '</span>'
+        + '<span class="flight-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>'
+        + '<span data-phase="' + escapeHtml(r.phase) + '">' + (flightPhases[r.phase] || "等待响应") + '</span>'
+        + '<span>' + seconds + ' s</span></div>';
+    }).join("");
+    if (flightDetail.innerHTML !== html) flightDetail.innerHTML = html;
+    if (!flightDetail.matches(":popover-open")) flightDetail.showPopover();
+    const rect = anchor.getBoundingClientRect();
+    const left = rect.left + (rect.width - flightDetail.offsetWidth) / 2;
+    const top = rect.bottom + 6;
+    flightDetail.style.left = Math.max(8, Math.min(left, innerWidth - flightDetail.offsetWidth - 8)) + "px";
+    flightDetail.style.top = Math.max(8, top + flightDetail.offsetHeight <= innerHeight - 8
+      ? top : rect.top - flightDetail.offsetHeight - 6) + "px";
+  }
+  document.addEventListener("click", (e) => {
+    const trigger = e.target.closest("button[data-flight]");
+    if (!trigger || trigger.disabled || !flightGroups.has(trigger.dataset.flight)) return;
+    if (openFlightKey === trigger.dataset.flight) return closeFlightDetail();
+    closeFlightDetail();
+    openFlightKey = trigger.dataset.flight;
+    refreshFlightDetail();
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (openFlightKey && !flightDetail.contains(e.target) && !e.target.closest("button[data-flight]")) closeFlightDetail();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeFlightDetail(); });
+  window.addEventListener("resize", closeFlightDetail);
+  document.addEventListener("scroll", (e) => { if (e.target !== flightDetail) closeFlightDetail(); }, true);
+
   // 未重启的旧 relay 可能上报无渠道的 auto 占位符，展示时过滤掉。
   function hasDisplayIdentity(providerId, model) {
     if (typeof model !== "string" || !model) return false;
@@ -1553,20 +1705,32 @@ async function api(method, path, body, signal) {
   // 键去重并双段上屏（A/a 与 B/a 各一颗）；条目自身的服务归因（viaAuto）命中时
   // 映射角标只取实际请求归属，分流不显示位次。
   function renderModelBadges(listEl, agentId, st) {
+    const focused = listEl.contains(document.activeElement) && document.activeElement.dataset.flight;
     listEl.innerHTML = "";
     const running = Boolean(st && st.status === "running");
     const seen = new Set();
-    for (const t of capsuleTargetList(st)) {
+    for (const t of flightTargets.get(agentId) ?? capsuleTargetList(st)) {
       const key = (t.providerId || "") + "\u0000" + t.model;
       if (seen.has(key)) continue;
       seen.add(key);
-      const mark = running && mappingMarkForTarget(t);
-      const b = document.createElement("span");
+      const rows = flightGroups.get(t.key);
+      const mapped = rows?.filter((r) => r.chainKey);
+      const mark = rows ? [...new Set(mapped.map((r) => mappingMarkForTarget({ ...r, viaAuto: true })))].join("，")
+        : running && mappingMarkForTarget(t);
+      const b = document.createElement(rows ? "button" : "span");
       b.className = "badge " + (mark ? "badge-auto" : t.active ? "badge-accent" : "badge-neutral");
-      b.innerHTML = (t.active ? `<i class="lamp lamp-green"></i> 活跃: ` : "最近: ")
-        + escapeHtml(capsuleLabel(t.providerId, t.model)) + (mark ? ` <em class="badge-auto-tag">映射</em>` : "");
+      const label = capsuleLabel(t.providerId, t.model);
+      const tag = rows && mapped.length < rows.length ? "含映射" : "映射";
+      b.innerHTML = (rows ? '<span class="flight-count"></span>' : t.active ? '<i class="lamp lamp-green"></i> 活跃: ' : "最近: ")
+        + escapeHtml(label) + (mark ? ' <em class="badge-auto-tag">' + tag + '</em>' : "");
+      if (rows) {
+        b.type = "button";
+        b.dataset.flight = t.key;
+        paintFlightCount(b.firstElementChild, rows, label);
+      }
       if (mark) b.title = mark;
       listEl.appendChild(b);
+      if (focused && focused === t.key) b.focus({ preventScroll: true });
     }
   }
 
@@ -1748,7 +1912,42 @@ async function api(method, path, body, signal) {
   }
 
   // 共用实例行和汇总。Claude 从会话合账，Qoder 有端点级指标，沿用各自的渲染。
-  function renderAgentTelemetry(agent) {
+  // Project local samples into the existing card only. Never mutate the
+  // relay snapshot used for terminal attribution, flights or routing.
+  function boardTelemetry(agent) {
+    const direct = agent.directMetrics;
+    if (!direct?.recordCount) return agent;
+    const relayRows = agent.instances ?? (agent.id === "claude" ? agent.sessions : []) ?? [];
+    const relay = agent.id === "claude" ? claudeAggregateMetrics(relayRows, agent.retiredMetrics) : agent.metrics || {};
+    const lastSeen = relay.lastSeen ?? agent.sessions?.[0]?.lastSeen ?? 0;
+    const busy = relay.activeRequests || relayRows.some(r => r.activeRequests || r.status === "active") || endpointRetrying(agent);
+    const latest = !busy && direct.lastAt >= lastSeen;
+    const tokens = relay.tokens ?? {};
+    const metrics = {
+      ...relay,
+      ...(latest ? {
+        direct: true, lastTtftMs: direct.lastTtftMs, ttftColor: direct.ttftColor, tps: direct.tps,
+        cacheHitRate: direct.cacheHitRate, sparkHistory: direct.sparkHistory,
+      } : {}),
+      lastSeen: Math.max(lastSeen, direct.lastAt),
+      totalRequests: (relay.totalRequests || 0) + direct.recordCount,
+      group: direct.group && !relay.totalRequests,
+      tokens: {
+        prompt: (tokens.prompt || 0) + direct.tokens.prompt,
+        completion: (tokens.completion || 0) + direct.tokens.completion,
+        cached: direct.tokens.cached == null ? null : (tokens.cached || 0) + direct.tokens.cached,
+      },
+      activeDurationMs: latest ? direct.activeDurationMs : relay.activeDurationMs,
+    };
+    return {
+      ...agent, metrics,
+      ...(latest ? { lastModel: direct.model, lastProvider: null, lastViaAuto: false, lastChainKey: null } : {}),
+      instances: [...(relay.totalRequests || busy ? relayRows : []), ...direct.instances],
+    };
+  }
+
+  function renderAgentTelemetry(snapshot) {
+    const agent = boardTelemetry(snapshot);
     if (agent.id === "claude") return renderClaude(agent);
     if (agent.id === "qoder") return renderQoder(agent);
     const prefix = agent.id === "zcode" ? "zc" : agent.id;
@@ -1762,7 +1961,7 @@ async function api(method, path, body, signal) {
     el("MetricsBlock").hidden = !running;
     setInstanceCount(prefix, instances.length);
     if (showSurface) renderSurfaceSummary(prefix, running ? agent.surfaces : []);
-    if (prefix === "dsh") el("InstancesWrapper").hidden = !instances.length;
+    if (prefix === "dsh") el("InstancesWrapper").hidden = !instances.length && !agent.directMetrics?.recordCount;
     if (!running) return;
 
     const metrics = agent.metrics || {};
@@ -1770,10 +1969,10 @@ async function api(method, path, body, signal) {
     const tokens = metrics.tokens || agent.sessions?.[0]?.tokens || {};
     renderInstanceRows({
       prefix, listEl: el("InstancesList"), instances, showSurface,
-      aggregateFallback: prefix === "dsh" ? null : buildAggregateFallback(metrics, agent, active),
+      aggregateFallback: prefix === "dsh" && !agent.directMetrics?.recordCount ? null : buildAggregateFallback(metrics, agent, active),
     });
-    el("SessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
-    el("SessionReqs").textContent = `${metrics.totalRequests || agent.totalRequests || 0} 次请求`;
+    el("SessionTokens").textContent = boardTokens(tokens);
+    el("SessionReqs").textContent = `${metrics.totalRequests || agent.totalRequests || 0} ${metrics.group ? "条汇总" : "次请求"}`;
     el("ActiveTag").hidden = !active;
     const models = agent.activeModels || (agent.currentModel ? [agent.currentModel] : []);
     el("LastModelTag").textContent = "模型: " + (models.join(", ") || agent.lastModel || "待命");
@@ -1814,12 +2013,12 @@ async function api(method, path, body, signal) {
       // showSurface：桌面形态收敛成的 claude-desktop 行贴一枚 Desktop 徽标
       //（与 kimi 行徽标同一渲染位、同一 token），逐 PID 行无徽标不变。
       const isGenerating = sessions.some((s) => s.activeRequests > 0 || s.status === "active");
-      const agg = claudeAggregateMetrics(sessions, c.retiredMetrics);
+      const agg = c.directMetrics?.recordCount ? c.metrics : claudeAggregateMetrics(sessions, c.retiredMetrics);
       renderInstanceRows({ prefix: "cc", listEl: list, instances: sessions, showSurface: true, aggregateFallback: buildAggregateFallback(agg, c, isGenerating) });
       applyDetailFold("cc");
       gateAggregateRow("cc", $("ccSessionRow"), sessions.length);
 
-      $("ccSessionTokens").textContent = `Prompt: ${formatTokens(agg.tokens.prompt)} · Completion: ${formatTokens(agg.tokens.completion)} · Cached: ${formatTokens(agg.tokens.cached)}`;
+      $("ccSessionTokens").textContent = boardTokens(agg.tokens);
       $("ccSessionReqs").textContent = `${agg.totalRequests} 次请求`;
 
       $("ccActiveTag").hidden = !isGenerating;
@@ -1891,41 +2090,45 @@ async function api(method, path, body, signal) {
       const m = p.metrics || {};
       const sess = (p.sessions && p.sessions[0]) || {};
       // 陈旧端点：速率类置 —、压暗、折线停绘，简要栏换相对时间胶囊；工时等累计量不动。
-      const stale = isEndpointStale(p, isGenerating);
+      const stale = isEndpointStale(p, isGenerating || p.directMetrics?.working);
       endpointStaleFlags.qoder = stale;
       dimEndpointRateCards("qoder", stale);
-      const ttft = m.lastTtftMs || p.lastTtftMs;
-      if (!stale && typeof ttft === "number" && ttft > 0) {
+      const ttft = m.lastTtftMs === undefined ? p.lastTtftMs : m.lastTtftMs;
+      const measured = !stale || m.direct;
+      if (measured && typeof ttft === "number" && ttft > 0) {
         $("qoderTtftVal").textContent = (ttft / 1000).toFixed(2);
         $("qoderTtftUnit").textContent = "s";
         const color = m.ttftColor || "green";
         $("qoderTtftLamp").className = "lamp lamp-" + color;
       } else {
         $("qoderTtftVal").textContent = "-";
+        $("qoderTtftUnit").textContent = "";
         $("qoderTtftLamp").className = "lamp lamp-gray";
       }
 
       const tps = m.tps !== undefined ? m.tps : p.tps;
-      $("qoderTpsVal").textContent = (!stale && typeof tps === "number" && tps > 0) ? tps.toFixed(1) : "-";
+      $("qoderTpsUnit").textContent = measured && tps > 0 ? "tok/s" : "";
+      $("qoderTpsVal").textContent = (measured && typeof tps === "number" && tps > 0) ? tps.toFixed(1) : "-";
 
       const hit = m.cacheHitRate !== undefined ? m.cacheHitRate : p.cacheHitRate;
-      $("qoderCacheVal").textContent = (!stale && typeof hit === "number") ? hit.toFixed(1) : "-";
+      $("qoderCacheUnit").textContent = measured && typeof hit === "number" ? "%" : "";
+      $("qoderCacheVal").textContent = (measured && typeof hit === "number") ? hit.toFixed(1) : "-";
 
-      const dur = m.activeDurationMs || p.activeDurationMs;
-      $("qoderDurationVal").textContent = formatDurationSeconds(dur);
+      const durationText = m.activeDurationMs === null ? "-" : formatDurationSeconds(m.activeDurationMs || p.activeDurationMs);
+      $("qoderDurationVal").textContent = durationText;
 
       const tokens = m.tokens || sess.tokens || {};
       updateDetailBrief("qoder", {
-        isRetrying: endpointRetrying(p),
+        isRetrying: endpointRetrying(p), working: p.directMetrics?.working,
         isGenerating,
         ttft: (typeof ttft === "number" && ttft > 0) ? ttft : null,
         ttftColor: m.ttftColor || "green",
         tps: (typeof tps === "number" && tps > 0) ? tps : null,
         hit: (typeof hit === "number") ? hit : null,
-        durationText: formatDurationSeconds(dur),
-        staleText: stale ? formatRelativeAge(sess.lastSeen) : null,
+        durationText,
+        staleText: stale ? formatRelativeAge(m.lastSeen ?? sess.lastSeen) : null,
         requests: m.totalRequests || p.totalRequests || 0,
-        tokensText: `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`,
+        tokensText: boardTokens(tokens),
       });
 
       if (!stale) {
@@ -1936,7 +2139,7 @@ async function api(method, path, body, signal) {
         redrawEndpointSparklines("qoder");
       }
 
-      $("qoderSessionTokens").textContent = `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${formatTokens(tokens.cached)}`;
+      $("qoderSessionTokens").textContent = boardTokens(tokens);
       $("qoderSessionReqs").textContent = `${m.totalRequests || p.totalRequests || 0} 次请求`;
 
       const activeTag = $("qoderActiveTag");
@@ -4871,7 +5074,10 @@ async function api(method, path, body, signal) {
       }
       // 「模型路由映射」的配置数据与渠道页同源（store state），进 tab 即刷新一次，
       // 与渠道页每次切入都刷新同语义；渲染在 doRefreshStoreState 内统一完成。
-      if (which === "route") refreshStoreState();
+      if (which === "route") {
+        refreshStoreState();
+        refreshAgents();
+      } else closeFlightDetail();
       // 「通用」的档位映射下拉同样以 store state 为源：进子页即刷新并在数据落地后
       // 重生成选项，于是渠道增删/改名后回到这一页看到的就是最新模型清单。
       // 拉取失败保留上一次生成的选项，不让一次网络抖动把四行变成空下拉。
@@ -16165,6 +16371,7 @@ async function api(method, path, body, signal) {
     const settings = name === "settings";
     const terminal = name === "terminal";
     resetPageScroll();
+    closeFlightDetail();
     currentView = name;
     document.querySelector(".telemetry-view").hidden = !board;
     $("boardLayoutSeg").hidden = !board;
@@ -21574,8 +21781,8 @@ async function api(method, path, body, signal) {
       const disabled = enabled === false;
       const parts = chain.map(({ node, model }) => `${model} @ ${routeNodeName(node)}`);
       const summary = parts.join(balance ? "  ·  " : "  →  ");
-      const preview = chain.map(({ node, model }) =>
-        `<span class="mapping-pair">${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span></span>`
+      const preview = chain.map(({ node, model }, i) =>
+        `<button type="button" class="mapping-pair" data-flight="${escapeHtml(flightKey("mapping", name, node, model))}" data-label="${escapeHtml(parts[i])}" disabled>${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span><span class="flight-count" hidden></span></button>`
       ).join(`<span class="mapping-link">${balance ? "·" : "→"}</span>`);
       return `<div class="mapping-row${disabled ? " is-disabled" : ""}">
         <div class="mapping-info">
@@ -21593,6 +21800,7 @@ async function api(method, path, body, signal) {
         </div>
       </div>`;
     }).join("");
+    updateMappingCounts(list);
     list.querySelectorAll("[data-map-toggle]").forEach((input) => {
       input.onchange = async () => {
         const name = input.dataset.mapToggle;
@@ -21621,6 +21829,7 @@ async function api(method, path, body, signal) {
 
   function openMappingEditor(name = null) {
     if (!storeState?.storeOk || routeChainBusy) return;
+    closeFlightDetail();
     const current = storeMappings().find((m) => m.name === name);
     if (name && !current) return;
     mappingOpener = document.activeElement;
@@ -21677,7 +21886,9 @@ async function api(method, path, body, signal) {
       <div class="route-node-card${enter}" style="--k:${i}" draggable="${!balanceStage}" data-route-node="${i}"
         data-route-key="${escapeHtml(it.node)} ${escapeHtml(it.model)}" title="${escapeHtml(it.model)} @ ${escapeHtml(routeNodeName(it.node))}${balanceStage ? "" : " · 拖拽调序"} · 右键移除">
         <div class="route-node-card-model">${escapeHtml(it.model || "")}</div>
-        <div class="route-node-card-sub">${escapeHtml(routeNodeName(it.node))}${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}</div>
+        <div class="route-node-card-sub" data-flight="${escapeHtml(flightKey("mapping", editingMapping, it.node, it.model))}">
+          <span class="route-node-source">${escapeHtml(routeNodeName(it.node))}</span>${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}<span class="flight-count" hidden></span>${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}
+        </div>
         <button type="button" class="mapping-remove" data-remove="${i}" aria-label="移除 ${escapeHtml(it.model)}" title="移除节点">×</button>
       </div>`);
     });
@@ -21803,6 +22014,8 @@ async function api(method, path, body, signal) {
       <div class="store-form-error" id="routeChainError" role="alert" hidden></div>`;
     const body = $("routeChainBody");
     const stage = $("routeChainStage");
+    // 只按原映射及节点身份匹配，编辑时的改名、拖动或切换规则不改变请求归属。
+    updateMappingCounts(stage);
     // 用相同的连接段和两行卡片预留预览高度，避免居中弹窗随悬浮反复移位。
     if (body.querySelector(".route-cand-col:not(.is-full) [data-route-add]:not(.is-added) select:enabled")) {
       stage.insertAdjacentHTML("beforeend", `<div class="route-preview-space" aria-hidden="true">

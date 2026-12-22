@@ -257,7 +257,7 @@ window.createAgentBoard = function ({
   }
 
   function hasRequests(agent) {
-    return agent.totalRequests > 0 || agent.metrics?.totalRequests > 0 || agent.retiredMetrics?.requests > 0
+    return agent.directMetrics?.recordCount > 0 || agent.totalRequests > 0 || agent.metrics?.totalRequests > 0 || agent.retiredMetrics?.requests > 0
       || agent.instances?.some(row => row.requests > 0)
       || agent.sessions?.some(row => row.requests > 0);
   }
@@ -270,8 +270,9 @@ window.createAgentBoard = function ({
     const retrying = endpointRetrying(agent);
     const state = card.querySelector(".agent-state");
     state.hidden = !running;
-    state.dataset.state = retrying ? "retrying" : active ? "active" : "running";
-    state.textContent = retrying ? "重试中" : active ? "生成中" : "运行中";
+    const working = agent.directMetrics?.working;
+    state.dataset.state = retrying ? "retrying" : active || working ? "active" : "running";
+    state.textContent = retrying ? "重试中" : active ? "生成中" : working ? "工作中" : "运行中";
     card.classList.toggle("card-collapsed", !running);
     card.classList.toggle("no-telemetry", running && !active && !retrying && !hasRequests(agent));
     renderTelemetry(agent);
@@ -332,6 +333,7 @@ window.createAgentBoard = function ({
   function cardStandbyAnchor(a) {
     let latest = 0;
     const bump = (v) => { if (typeof v === "number" && v > latest) latest = v; };
+    bump(a.directMetrics?.lastAt);
     if (a.id === "claude") {
       (a.sessions || []).forEach((s) => bump(s && s.lastSeen));
     } else {
@@ -351,7 +353,7 @@ window.createAgentBoard = function ({
     for (const id of order) {
       const agent = byId.get(id);
       if (agent?.status !== "running") bottom.push(id);
-      else if (generating(agent) || Date.now() - cardStandbyAnchor(agent) <= STANDBY_SINK_MS) top.push(id);
+      else if (generating(agent) || agent.directMetrics?.working || Date.now() - cardStandbyAnchor(agent) <= STANDBY_SINK_MS) top.push(id);
       else standby.push(id);
     }
     const target = [...top, ...standby, ...bottom];

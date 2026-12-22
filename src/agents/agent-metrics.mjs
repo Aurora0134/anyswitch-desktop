@@ -1545,7 +1545,7 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
     if (!trimmed) continue;
     // The resident probe emits one extra "<pid>,<unix ms>" line per process
     // next to the normal process row. It never participates in lineage or
-    // bucket accounting; only the takeover generation check reads it.
+    // bucket accounting. Takeover protection and board run windows use it.
     const startMatch = trimmed.match(/^S,(\d+),(\d+)$/);
     if (startMatch) {
       result.startTimeByPid.set(Number(startMatch[1]), Number(startMatch[2]));
@@ -2079,6 +2079,8 @@ function createAggregateState(sparkWindowPoints = DEFAULT_SPARK_WINDOW_POINTS) {
     // 当前有经 模型映射服务的请求（服务归因，与徽章上的 displayModel 同源），
     // 直连请求只进 count 不进 autoCount。
     activeTargets: new Map(),
+    // 仅存活期间读取逐请求归属。不同映射与普通请求可以同时指向同一模型。
+    inFlight: new Set(),
     currentViaAuto: null, // 面板当前展示的模型是否来自 模型映射（null = 无展示中）
     lastViaAuto: false, // 与 lastModel 配对的来源标记（面板最近一次展示是否链服务）
     // 同一来源与模型可以出现在多个映射中，chainKey 记录实际请求使用的映射名称。
@@ -2259,10 +2261,14 @@ function pruneStaleAggregateFaults(state, nowFn, ttlMs) {
   }
 }
 
+function flightPhase(retrying, firstChunk, stream) {
+  return retrying ? "retrying" : firstChunk !== null ? "streaming" : stream ? "waiting" : "pending";
+}
+
 // resolveJournalInstanceId：写账那一刻再过一次实例身份映射（只对常驻 collector
 // 提供）。请求开始时父子映射可能还没就绪，而请求结束时通常已经就绪——账本与
 // 看板必须同源，否则冷窗口的请求会永久留下一把查不到母行的子会话键。
-function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability, journal, agentId, onTransition = null, resolveJournalInstanceId = null, logger = console) {
+function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability, journal, agentId, onTransition = null, resolveJournalInstanceId = null, logger = console, primaryFlight = null) {
   const startTime = nowFn();
   // 后台请求（codex 引擎/GUI 自发流量——记忆整理、guardian、预热、线程标题/
   // 摘要生成等，由 openai-server 的分类器打上 meta.background）与全部展示面
@@ -2374,6 +2380,13 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
   let displayViaAuto = false;
   // displayChainKey 记录当前服务的映射名称，直连请求为 null。
   let displayChainKey = null;
+  const readFlight = primaryFlight ?? (() => ({
+    providerId: displayProvider, model: displayModel, chainKey: displayChainKey,
+    instanceId: resolveJournalInstanceId?.(journalInstanceId) ?? journalInstanceId,
+    startedAt: startTime,
+    phase: flightPhase(retryCtx, firstChunkTime, meta.stream),
+  }));
+  if (!background && agentId) state.inFlight.add(readFlight);
   const setDisplayModel = (model, providerId, viaAuto, chainKey) => {
     if (typeof model !== "string" || !model) return;
     const nextProvider = typeof providerId === "string" && providerId ? providerId : null;
@@ -2415,6 +2428,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
   };
 
   return {
+    readFlight,
     attachInstance() {},
     // 链归属快照（迟到挂载的镜像靠它重放，见 bindInstance）：memberId 是
     // 成员循环最近一次宣布的成员（null = 尚未宣布/非成员循环），resolver
@@ -2503,6 +2517,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       else if (info?.error || (typeof info?.status === "number" && info.status >= 400)) endedWithFault = true;
       clearRetrying();
       ended = true;
+      state.inFlight.delete(readFlight);
       state.activeRequests = Math.max(0, state.activeRequests - 1);
       if (state.activeRequests === 0) onTransition?.(0);
       // Decrement the key this request currently occupies — displayModel, not
@@ -4073,7 +4088,6 @@ export function createAgentMetricsCollector(options = {}) {
   const grokState = createAggregateState(sparkWindowPoints);
   const workbuddyState = createAggregateState(sparkWindowPoints);
   const mcodeState = createAggregateState(sparkWindowPoints);
-  const bucketAggregateState = { dsh: dshState, kimi: kimiState, opencode: opencodeState, pi: piState, codex: codexState, grok: grokState, qoder: qoderState, claude: claudeState, workbuddy: workbuddyState, mcode: mcodeState };
 
   // 桌面稳定行的账目代际与生死结算（折叠路径与读取家务共用，所以挂工厂层，
   // 能同时够到 cachedProcessCounts / nowFn / 聚合桶）。语义细节见各函数注释。
@@ -4083,7 +4097,9 @@ export function createAgentMetricsCollector(options = {}) {
   function settleLeakedInstanceRequests(bucket, state, at) {
     const leaked = state.activeRequests;
     if (leaked <= 0) return;
-    const agg = bucketAggregateState[bucket];
+    const agg = endpointStates[bucket];
+    // 实例行与聚合行共用读取器，清退失联实例时只摘除该实例的请求。
+    for (const read of state.inFlight) agg.inFlight.delete(read);
     agg.activeRequests = Math.max(0, agg.activeRequests - leaked);
     if (agg.activeRequests === 0 && agg.activeWallStart !== null) {
       agg.activeWallClockMs += Math.max(1, at - agg.activeWallStart);
@@ -5034,7 +5050,7 @@ export function createAgentMetricsCollector(options = {}) {
             }
           }
           publishActivity(bucketAgentId, instanceId, count);
-        });
+        }, null, logger, primary.readFlight);
       instanceAttached = true;
       primary.setJournalInstanceId?.(instanceId);
       composed = composeInstanceTracker(primary, mirror);
@@ -5178,8 +5194,21 @@ export function createAgentMetricsCollector(options = {}) {
       identitySource: "reporter",
     };
 
+    // 同一启动器的并发上报可能乱序，迟到的旧快照不能让已结束的请求复活。
+    if (Number.isSafeInteger(report.snapshotSeq)) {
+      if (report.snapshotSeq <= (session.snapshotSeq ?? 0)) return;
+      session.snapshotSeq = report.snapshotSeq;
+    }
     session.lastSeen = now;
     session.token = token;
+    session.inFlight = Array.isArray(report.inFlight) && report.activeRequests > 0 && !report.ended
+      ? report.inFlight.filter((r) => typeof r?.model === "string" && r.model && Number.isFinite(r.startedAt))
+        .map((r) => ({
+          model: r.model, providerId: typeof r.providerId === "string" ? r.providerId : null,
+          chainKey: typeof r.chainKey === "string" ? r.chainKey : null, instanceId: session.id,
+          startedAt: r.startedAt, phase: ["waiting", "streaming", "retrying"].includes(r.phase) ? r.phase : "pending",
+        }))
+      : [];
     if (typeof report.requests === "number") session.requests = report.requests;
     // 0↔N jump of the merged per-session counter — the frame itself goes out
     // after claudeSessions.set below: the folded counter
@@ -5640,6 +5669,7 @@ export function createAgentMetricsCollector(options = {}) {
         // settleAbandonedAggregateState. A genuinely generating session
         // heartbeats every ~10s, so its lastSeen never reaches this age.
         s.activeRequests = 0;
+        s.inFlight = [];
         s.retryingRequests = 0;
         s.retrySample = null;
         s.errorActive = false;
@@ -5682,6 +5712,29 @@ export function createAgentMetricsCollector(options = {}) {
       if (existsSync(resolveQoderCnExecutable(base, io)) || existsSync(resolveQoderCnDesktopExecutable(base, io))) return "cn";
     } catch { /* 覆盖变量写坏只影响区域版展示，按缺省落 */ }
     return "intl";
+  }
+
+  // Retain the run boundary across overlapping instances. A complete
+  // replacement between two polls starts a new run, even on PID reuse.
+  const runs = new Map();
+  function runStart(agent, counts, now) {
+    const previous = runs.get(agent.id);
+    if (agent.status !== "running") {
+      if (counts.countsAuthoritative) runs.delete(agent.id);
+      return null;
+    }
+    const starts = new Set();
+    for (const field of TAKEOVER_MAIN_PROCESS_FIELDS[agent.id]) {
+      for (const pid of counts[field] ?? []) {
+        const start = counts.startTimeByPid?.get(pid);
+        if (start > 0 && start <= now) starts.add(start);
+      }
+    }
+    if (!starts.size && previous) return previous.at;
+    let at = starts.size ? Math.min(...starts) : now;
+    if (previous && [...starts].some(start => previous.starts.has(start))) at = Math.min(at, previous.at);
+    runs.set(agent.id, { at, starts });
+    return at;
   }
 
   async function getAgentsStatus() {
@@ -5731,6 +5784,7 @@ export function createAgentMetricsCollector(options = {}) {
           state.activeWallStart = null;
         }
         state.activeRequests = 0;
+        state.inFlight.clear();
         state.currentModel = null;
         state.currentProvider = null;
         state.activeModels.clear();
@@ -7035,7 +7089,16 @@ export function createAgentMetricsCollector(options = {}) {
       instances: instanceSnapshots("mcode"),
     });
 
-    return [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent, mcodeAgent];
+    const agents = [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent, mcodeAgent];
+    for (const agent of agents) {
+      const state = endpointStates[agent.id];
+      agent.runStartedAt = runStart(agent, procCounts, now);
+      agent.inFlight = Array.from(state.inFlight, (read) => read()).filter((r) => r.model);
+    }
+    for (const session of claudeSessions.values()) {
+      if (!session.ended && session.token && session.inFlight) claudeAgent.inFlight.push(...session.inFlight);
+    }
+    return agents;
   }
 
   return {
@@ -7275,24 +7338,19 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
     }
     return openRequests.length > 0 ? null : lastIdentity;
   };
-  // 已经推给面板的身份指纹：成员宣布时只在身份真的变了才重发，一次故障切换
-  // 至多一次回环 POST（心跳与请求结束照常发）。
-  let postedIdentity = "";
+  let snapshotSeq = 0;
   const identityFingerprint = (ident) => (ident
     ? `${ident.providerId ?? ""}\u0000${ident.model}\u0000${ident.viaAuto}\u0000${ident.chainKey ?? ""}`
     : "");
   function sendSnapshot() {
-    postedIdentity = identityFingerprint(displayIdentity());
     post(snapshot());
   }
-  const sendSnapshotIfIdentityChanged = () => {
-    if (identityFingerprint(displayIdentity()) !== postedIdentity) sendSnapshot();
-  };
   // 链成员宣布（含故障切换时改投下一跳）：节点身份一定下来就上报，面板不必等
   // 10s 心跳才看到「渠道/模型」。
   const bindMember = (ctx, memberId) => {
+    const previous = identityFingerprint(identityOf(ctx));
     ctx.memberId = typeof memberId === "string" && memberId.length > 0 ? memberId : null;
-    sendSnapshotIfIdentityChanged();
+    if (!ctx.ended && identityFingerprint(identityOf(ctx)) !== previous) sendSnapshot();
   };
 
   async function post(report) {
@@ -7343,6 +7401,15 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
     return {
       pid: claudePid,
       agentId,
+      snapshotSeq: ++snapshotSeq,
+      inFlight: openRequests.flatMap((ctx) => {
+        const ident = !ctx.meta?.background && identityOf(ctx);
+        if (!ident) return [];
+        return [{
+          model: ident.model, providerId: ident.providerId, chainKey: ident.chainKey,
+          startedAt: ctx.startTime, phase: flightPhase(ctx.retrying, ctx.firstChunk, ctx.meta?.stream),
+        }];
+      }),
       requests: state.requests,
       activeRequests: state.activeRequests,
       // 在途退避重试瞬态（「重试中」徽标数据源，与常驻聚合快照同名字段）：
@@ -7425,6 +7492,7 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
     // First genuine token recovers the session fault. Retry begin must
     // not have cleared it, or a looping retry never surfaces on the panel.
     state.errorActive = false;
+    if (!ctx.meta?.background) sendSnapshot();
   }
 
   // Attempt-level failure recording, mirroring the aggregate collector's
@@ -7454,6 +7522,7 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
       ttftMs: null,
       at: nowFn(),
     }, ctx.meta?.background === true);
+    if (!ctx.ended && !ctx.meta?.background) sendSnapshot();
   }
 
   function recordEndCtx(ctx, { usage, error, status, aborted } = {}) {

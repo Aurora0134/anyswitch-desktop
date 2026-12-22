@@ -1408,9 +1408,24 @@ export function createPanelRouter({
     return null;
   }
 
+  // Decorate only the board response. The cached relay snapshot also feeds
+  // terminal attribution, retry state and route details; keep it untouched.
+  function boardAgents(agents, protectedIds) {
+    if (!sessionUsage?.boardMetrics) return agents;
+    const choices = modelTakeoverStatus();
+    return agents.map(agent => {
+      if (agent.status !== "running") return agent;
+      // Unlabelled turn markers can also be written by managed clients.
+      const allowActivity = choices?.[agent.id] === false && !protectedIds?.includes(agent.id);
+      const directMetrics = sessionUsage.boardMetrics(agent.id, agent.runStartedAt, allowActivity);
+      if (!directMetrics) return agent;
+      return { ...agent, directMetrics };
+    });
+  }
+
   function relayAgentsPayload(snapshot) {
     return {
-      agents: snapshot.agents,
+      agents: boardAgents(snapshot.agents, snapshot.modelTakeoverProtected),
       ...(Array.isArray(snapshot.modelTakeoverProtected)
         ? { modelTakeoverProtected: snapshot.modelTakeoverProtected }
         : {}),
@@ -3137,7 +3152,7 @@ export function createPanelRouter({
     try {
       const agents = await metricsCollector.getAgentsStatus();
       sendJson(res, 200, {
-        ok: true, agents, frame: { ready: true, source: "panel-local" },
+        ok: true, agents: boardAgents(agents), frame: { ready: true, source: "panel-local" },
       });
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err.message });

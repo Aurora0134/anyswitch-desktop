@@ -1,9 +1,9 @@
-import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync, lstatSync, watch } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdDecompressSync } from "node:zlib";
 import { defaultRoots, dshSessionFile, scanZstdFrames } from "../session-scan.mjs";
-import { digest, parseUsage } from "./events.mjs";
+import { ACTIVITY_TTL, digest, parseUsage } from "./events.mjs";
 
 export function usageRoots(home, env = process.env) {
   const roots = defaultRoots(home);
@@ -56,12 +56,60 @@ function* walk(agent, dir, depth, onError) {
   }
 }
 
-export function* sources(roots, cutoff, onError) {
+// Watch only the existing usage roots. The full scan retries missing roots,
+// missed notifications and renames. Never retain conversation content here.
+export function watchSources(roots, notify) {
+  const watches = new Map();
+  return function refresh() {
+    for (const [agent, paths] of Object.entries(roots)) {
+      const database = databases.has(agent);
+      for (const root of paths) {
+        const dir = database ? dirname(root) : root;
+        if (watches.has(root)) continue;
+        try {
+          const watcher = watch(dir, { recursive: !database }, (_, name) => {
+            if (!name || isAbsolute(name)) return;
+            if (database) {
+              if (name === basename(root) || name === basename(root) + "-wal") notify(agent, root);
+              return;
+            }
+            if (agent === "dsh" ? /\.jsonl(?:\.zstd)?$/.test(name)
+              : (patterns[agent] ?? /\.jsonl$/).test(basename(name))) notify(agent, join(root, name));
+          });
+          watcher.on("error", () => watcher.close());
+          watcher.on("close", () => watches.delete(root));
+          watches.set(root, watcher);
+        } catch { /* missing or unsupported root */ }
+      }
+    }
+  };
+}
+
+// Apply the same depth, link and DSH generation rules as walk(), once
+// per distinct changed file, immediately before scanning it.
+function eligibleChange(agent, path, roots) {
+  for (const root of roots) {
+    const name = relative(root, path);
+    if (!name || isAbsolute(name)) continue;
+    const parts = name.split(sep);
+    if (parts.length > 7 || parts.includes("..") || parts.includes("tool-results")) continue;
+    let current = root;
+    for (const part of parts) {
+      current = join(current, part);
+      if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+    }
+    return agent !== "dsh" || (parts.length === 3 && dshSessionFile(dirname(path)) === path);
+  }
+  return false;
+}
+
+export function* sources(roots, cutoff, onError, changes) {
   for (const [agent, paths] of Object.entries(roots)) {
     const database = databases.has(agent);
-    for (const root of paths) {
-      for (const path of database ? [root] : walk(agent, root, 0, onError)) {
+    for (const root of changes ? changes[agent] ?? [] : paths) {
+      for (const path of database || changes ? [root] : walk(agent, root, 0, onError)) {
         try {
+          if (changes && !database && !eligibleChange(agent, path, paths)) continue;
           const st = statSync(path, { throwIfNoEntry: false });
           if (!st?.isFile() || (!database && st.mtimeMs < cutoff)) continue;
           const wal = database && statSync(path + "-wal", { throwIfNoEntry: false });
@@ -76,10 +124,10 @@ export function* sources(roots, cutoff, onError) {
 }
 
 const hints = {
-  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied|task_started|task_complete)"/,
-  dsh: /"(?:step\/start|assistant\/attempt|llm\/retry|assistant\/message|compaction\/summary)"/,
-  kimi: /"(?:usage\.record|agent\.turn\.started|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
-  grok: /"turn_completed"/,
+  codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied|task_started|task_complete|turn_aborted)"/,
+  dsh: /"(?:turn\/start|turn\/end|step\/start|assistant\/attempt|llm\/retry|assistant\/message|compaction\/summary)"/,
+  kimi: /"(?:usage\.record|agent\.turn\.(?:started|ended)|turn\.(?:prompt|ended|cancel)|prompt\.(?:aborted|completed)|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
+  grok: /"(?:turn_started|turn_completed|turn_cancelled|agent_message_chunk|agent_thought_chunk)"/,
   workbuddy: /"rawUsage"/,
 };
 
@@ -183,8 +231,11 @@ function scanDatabase(source, previous, emit, cutoff) {
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
-    const consume = row => parseUsage(agent, row, {}, emit);
+    const state = {};
+    const consume = row => parseUsage(agent, row, state, emit);
     if (agent === "opencode") {
+      // A changed-row query can omit other unfinished conversations.
+      state.open = previous?.state?.open ?? {};
       const latest = new Map();
       for (const table of ["message", "session_message"]) {
         if (!tables.includes(table)) continue;
@@ -202,12 +253,15 @@ function scanDatabase(source, previous, emit, cutoff) {
           try { data = JSON.parse(row.data); } catch { continue; }
           // A migrated message keeps its ID. Prefer V2 on equal timestamps.
           if (!data || typeof data !== "object") continue;
-          const { role, time, status, modelID, model, providerID, tokens } = data;
-          latest.set(row.id, { ...row, data: { role, time, status, modelID, model, providerID, tokens } });
+          const { role, time, status, modelID, model, providerID, tokens, timing, durationMs, timeToFirstTokenMs, ttftMs, genDurationMs } = data;
+          latest.set(row.id, { ...row, data: { role, time, status, modelID, model, providerID, tokens, timing, durationMs, timeToFirstTokenMs, ttftMs, genDurationMs } });
         }
       }
       for (const row of latest.values()) consume(row);
     } else if (agent === "zcode" && tables.includes("model_usage")) {
+      // The cursor is pinned to the oldest running row, so this query
+      // supplies every unfinished session, including simultaneous ones.
+      state.open = {};
       const from = Math.max(previous?.marks.start ?? cutoff, cutoff);
       let running = Infinity;
       let last = from;
@@ -225,14 +279,32 @@ function scanDatabase(source, previous, emit, cutoff) {
       marks.start = Math.min(last, running);
     } else if (agent === "mcode" && tables.includes("local_runtime_token_usage")) {
       marks.id = previous?.marks.id ?? 0;
-      const sql = "SELECT id, session_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,"
-        + " cache_write_tokens FROM local_runtime_token_usage WHERE id > ? ORDER BY id";
+      const columns = table => new Set(db.prepare("PRAGMA table_info(" + table + ")").all().map(c => c.name));
+      const ingress = columns("local_runtime_turn_ingress");
+      const hasTurns = columns("local_runtime_token_usage").has("turn_id")
+        && ["turn_id", "session_id", "accepted_at_ms", "completed_at_ms", "status"].every(k => ingress.has(k));
+      const sql = "SELECT u.id, u.session_id, u.model, u.ts, u.input_tokens, u.output_tokens, u.reasoning_tokens,"
+        + " u.cache_read_tokens, u.cache_write_tokens"
+        + (hasTurns ? ", t.accepted_at_ms, t.completed_at_ms, t.status" : "")
+        + " FROM local_runtime_token_usage u"
+        + (hasTurns ? " LEFT JOIN local_runtime_turn_ingress t ON t.turn_id=u.turn_id AND t.session_id=u.session_id" : "")
+        + " WHERE u.id > ? ORDER BY u.id";
+      // A turn can close after its last token row, with no new usage id.
+      let pending = Infinity;
       for (const row of db.prepare(sql).iterate(marks.id)) {
         consume(row);
+        if (row.status === "accepted" && row.completed_at_ms == null && row.accepted_at_ms >= cutoff) {
+          pending = Math.min(pending, row.id - 1);
+        }
         marks.id = row.id;
       }
+      marks.id = Math.min(marks.id, pending);
     }
-    return { marks };
+    const expires = Date.now() - ACTIVITY_TTL;
+    for (const [key, turn] of Object.entries(state.open ?? {})) {
+      if (turn.last < expires) delete state.open[key];
+    }
+    return { marks, state };
   } finally {
     db.close();
   }
