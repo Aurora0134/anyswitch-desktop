@@ -173,6 +173,7 @@ window.createAgentBoard = function ({
   function layout() {
     const idle = [];
     const released = [];
+    const idleTitleWasHidden = idleTitle.hidden;
     for (const button of layoutButtons) {
       button.setAttribute("aria-checked", String(button.dataset.boardLayoutChoice === boardLayoutMode));
     }
@@ -188,24 +189,38 @@ window.createAgentBoard = function ({
     }
     idleTitle.hidden = !receivedFrame || !idle.length || boardLayoutMode === "live-only";
     idleTitle.textContent = "未运行 · " + idle.length;
+    // 标题已在目标位置就不再挪动：摘挂节点会重启它正在播的入场动画。
     if (idle.length && boardLayoutMode === "all") {
       const first = cards.get(idle[0]);
       first.classList.add("idle-first");
       cards.get(idle.at(-1)).classList.add("idle-last");
-      first.before(idleTitle);
-    } else {
+      if (first.previousElementSibling !== idleTitle) first.before(idleTitle);
+    } else if (container.lastElementChild !== idleTitle) {
       container.appendChild(idleTitle);
     }
     if (installed?.size === 0 || (boardLayoutMode === "live-only" && receivedFrame && idle.length === installed?.size)) {
       idleTitle.textContent = installed.size ? "暂无运行中的 Agent" : "未检测到已安装的 Agent";
       idleTitle.hidden = false;
     }
+    if (idleTitle.hidden) {
+      idleTitle.classList.remove("board-card-enter", "board-card-enter-scale");
+    } else if (idleTitleWasHidden) {
+      released.push(idleTitle);
+    }
     renderIcons(boardLayoutMode === "compact" ? idle : []);
     document.documentElement.removeAttribute("data-prepaint-hidden-agents");
     document.documentElement.removeAttribute("data-prepaint-board-layout");
     if (boardEnterInFlight()) {
-      armReleasedBoardCards(released);
-      if (!strip.hidden) armBoardIconStrip(strip, boardEnterItems(document.querySelector(".telemetry-view")).length);
+      const items = boardEnterItems(document.querySelector(".telemetry-view"));
+      // 入场中首项变了（切回看板补刷把标题顶到首行，或活跃卡置顶）：先前的首项不能
+      // 继续占 hero 槽，整批可见项按最终顺序重挂；首项未变时才只补新揭示项。
+      if (items[0] !== firstEnterItem) {
+        items.forEach((item, i) => armBoardCardEnter(item, i));
+        firstEnterItem = items[0] ?? null;
+      } else {
+        armReleasedBoardCards(released);
+      }
+      if (!strip.hidden) armBoardIconStrip(strip, items.length);
     }
     reflectControls();
   }
@@ -309,6 +324,7 @@ window.createAgentBoard = function ({
   // 重启同理归零），记住见过的最大值让待命计时连续、不因锚点回退而提前下沉。
   const cardActivityAnchor = {};
   let lastCardOrderKey = "";
+  let firstEnterItem = null;
 
   function cardStandbyAnchor(a) {
     let latest = 0;
@@ -348,10 +364,10 @@ window.createAgentBoard = function ({
   }
 
   function boardEnterItems(view) {
-    return [...view.querySelectorAll(".panel-card, .live-log-region")].filter((el) => !el.hidden);
+    return [...view.querySelectorAll(".panel-card, .live-log-region, .board-idle-title")].filter((el) => !el.hidden);
   }
 
-  // 只给入场动画期间新显示的卡补上动画。
+  // 只给入场动画期间新显示的项补上动画。
   function boardEnterInFlight() {
     if (!boardVisible()) return false;
     const view = document.querySelector(".telemetry-view");
@@ -431,6 +447,8 @@ window.createAgentBoard = function ({
         if (rank.has(cards[i].getAttribute("data-agent-id"))) cards[i] = agentCards[nextAgent++];
       }
     }
+    // 记下本次入场的首项，layout() 用它识别入场期间是否发生了首项变化。
+    firstEnterItem = cards[0] ?? null;
     cards.forEach((el, i) => armBoardCardEnter(el, i));
     if (!strip.hidden) armBoardIconStrip(strip, cards.length);
   }

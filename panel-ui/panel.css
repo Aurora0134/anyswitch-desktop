@@ -2879,15 +2879,16 @@
 
   /* 视图切换：内容区入场——新显示的视图淡入+上浮一次。参数与看板 board-enter 变体
      拉齐（10px / 300ms / easeInOut），六视图切换同属一族；看板在此基础上多一层
-     卡片阶梯。终端页不在其列（panel.js 的 VIEW_ENTER_TARGETS）：整屏终端是一块画面，
+     内容项阶梯。终端页不在其列（panel.js 的 VIEW_ENTER_TARGETS）：整屏终端是一块画面，
      整块浮入会把屏上的字一起挪，裸切。仅用户主动切换播放；restoreView 恢复与
      首屏静默。reduced-motion 由全局禁用媒体查询兜住，此处无需分支。 */
   @keyframes viewEnter { from { opacity: 0; transform: translateY(10px); } }
   .view-enter { animation: viewEnter 300ms cubic-bezier(0.42, 0, 0.58, 1); }
 
   /* 看板视图：变体入场——
-     容器淡入+上浮 10px 立即开始；可见卡片按文档顺序逐张阶梯，延迟 150ms+i×40ms
-     经 --board-delay 注入；首卡用 scale 变奏、延迟 100ms。统一 300ms
+     容器淡入+上浮 10px 立即开始；可见项（未运行标题、卡片、运行日志区）按文档顺序
+     逐张阶梯，延迟 150ms+i×40ms 经 --board-delay 注入；首个可见项用 scale 变奏、
+     延迟 100ms。统一 300ms
      easeInOut；backwards 填充保证延迟期间保持初态；播完 JS 清类。 */
   @keyframes boardEnter { from { opacity: 0; transform: translateY(10px); } }
   @keyframes boardEnterScale { from { opacity: 0; transform: scale(0.98); } }
