@@ -1626,7 +1626,7 @@ async function api(method, path, body, signal) {
       rate.textContent = rateTxt;
       const chev = document.createElement("span");
       chev.className = "ms-chevron";
-      chev.textContent = "▸";
+      chev.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
       tail.appendChild(lamp); tail.appendChild(rate); tail.appendChild(chev);
       row1.appendChild(rank); row1.appendChild(name); row1.appendChild(tail);
 

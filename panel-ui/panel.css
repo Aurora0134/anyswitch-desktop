@@ -1275,8 +1275,9 @@
   .ms-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; cursor: pointer; }
   .ms-info:hover .ms-name { color: var(--accent); }
   .ms-row { display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 1.4; min-width: 0; }
-  .ms-chevron { color: var(--text-4); font-size: 9px; flex: none; transition: transform 160ms var(--ease-out); }
-  .ms-item.open .ms-chevron { transform: rotate(90deg); }
+  .ms-chevron { color: var(--text-3); width: 14px; height: 14px; flex: none; display: inline-flex; align-items: center; justify-content: center; transition: transform 160ms var(--ease-out); }
+  .ms-chevron svg { width: 14px; height: 14px; display: block; }
+  .ms-item.open .ms-chevron { transform: rotate(180deg); }
   .ms-rank { font-family: var(--font-mono); font-size: 10px; font-weight: 700; color: var(--text-4); flex: none; width: 13px; text-align: center; }
   .ms-rank.top { color: var(--accent); }
   .ms-name { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0; }
