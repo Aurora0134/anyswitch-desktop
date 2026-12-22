@@ -107,9 +107,12 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
   const active = new Map();
 
   function updateActivity(source, cursor) {
-    const activity = cursor?.state?.activity;
-    if (!activity || cursor.state.managed) active.delete(source.key);
-    else active.set(source.key, { agentId: source.agent, session: cursor.state.thread, start: activity.start, last: activity.last });
+    const state = cursor.state;
+    const turns = state?.open ? Object.values(state.open) : state?.activity ? [state.activity] : [];
+    if (!turns.length || state.managed) active.delete(source.key);
+    else active.set(source.key, turns.map(t => ({
+      agentId: source.agent, session: t.session ?? state.thread, start: t.start, last: t.last,
+    })));
   }
 
   function sync(changes) {
@@ -190,8 +193,10 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
         active.delete(key);
       }
     }
-    for (const [key, turn] of active) if (turn.last < time - ACTIVITY_TTL) active.delete(key);
-    stats.activity = [...active.values()];
+    for (const [key, turns] of active) {
+      if (turns.every(t => t.last < time - ACTIVITY_TTL)) active.delete(key);
+    }
+    stats.activity = [...active.values()].flat();
     if (changes && !dirty.size) return { changed, ...stats };
     if (firstPass) {
       for (const { ts } of db.prepare("SELECT ts FROM events").iterate()) dirty.add(dayKey(ts));

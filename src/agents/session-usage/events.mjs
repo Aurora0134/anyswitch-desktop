@@ -111,6 +111,7 @@ function codex(record, state, put, annotate) {
     // An older cursor may predate activity markers. A response proves
     // progress on its turn even if its start was already consumed.
     trackTurn(state, timestamp, !state.activity && !!p.turn_id, false, p.turn_id);
+    if (state.activity && p.thread_id) state.activity.session = digest(p.thread_id);
     const usage = codexTokens(p.usage);
     state.pending = digest(usage.prompt, usage.completion);
     if (state.forkTime && ts < state.forkTime) return;
@@ -280,7 +281,8 @@ export function parseUsage(agent, r, state, emit, annotate) {
         const start = parseTimestampMs(m.time?.created);
         if (direct && (r.type ?? m.role) === "assistant" && start && !m.time?.completed
             && (!m.status || m.status === "running")) {
-          state.open[key] = { start, last: parseTimestampMs(r.changed) ?? start };
+          state.open[key] = { start, last: parseTimestampMs(r.changed) ?? start,
+            session: r.session_id ? digest(r.session_id) : null };
         }
       }
       if (!u || !direct) return;
@@ -295,7 +297,10 @@ export function parseUsage(agent, r, state, emit, annotate) {
       if (["cancelled", "canceled"].includes(r.status) || r.cancelled_by_user || managedProvider(r.provider_id)) return;
       const started = parseTimestampMs(r.started_at);
       if (r.status === "running") {
-        if (started > (state.activity?.start ?? 0)) state.activity = { start: started, last: started };
+        if (started && state.open) {
+          state.open[digest(r.id)] = { start: started, last: started,
+            session: r.session_id ? digest(r.session_id) : null };
+        }
         return;
       }
       const durationMs = millis(r.duration_ms) ?? elapsed(started, parseTimestampMs(r.completed_at));

@@ -258,11 +258,10 @@ function scanDatabase(source, previous, emit, cutoff) {
         }
       }
       for (const row of latest.values()) consume(row);
-      for (const [key, turn] of Object.entries(state.open)) {
-        if (turn.last < Date.now() - ACTIVITY_TTL) delete state.open[key];
-        else if (turn.start > (state.activity?.start ?? 0)) state.activity = turn;
-      }
     } else if (agent === "zcode" && tables.includes("model_usage")) {
+      // The cursor is pinned to the oldest running row, so this query
+      // supplies every unfinished session, including simultaneous ones.
+      state.open = {};
       const from = Math.max(previous?.marks.start ?? cutoff, cutoff);
       let running = Infinity;
       let last = from;
@@ -286,6 +285,10 @@ function scanDatabase(source, previous, emit, cutoff) {
         consume(row);
         marks.id = row.id;
       }
+    }
+    const expires = Date.now() - ACTIVITY_TTL;
+    for (const [key, turn] of Object.entries(state.open ?? {})) {
+      if (turn.last < expires) delete state.open[key];
     }
     return { marks, state };
   } finally {
