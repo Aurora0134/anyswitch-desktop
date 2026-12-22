@@ -521,7 +521,14 @@ async function defaultFetchRelayAgents(root, token) {
     });
     if (!response.ok) return null;
     const data = await response.json();
-    if (data && Array.isArray(data.agents)) return data.agents;
+    if (data && Array.isArray(data.agents)) {
+      return {
+        agents: data.agents,
+        ...(Array.isArray(data.modelTakeoverProtected)
+          ? { modelTakeoverProtected: data.modelTakeoverProtected }
+          : {}),
+      };
+    }
     return null;
   } catch (err) {
     // AbortSignal.timeout 抛的是 TimeoutError：连接已建立、只是没在预算内答完。
@@ -1383,12 +1390,40 @@ export function createPanelRouter({
   // Fresh agents for the attribution join: live pull, then the same bounded
   // staleness window handleAgents serves, else null (names and instance
   // binding fall back inside attributeTerminalSessions).
+  function normalizeRelayAgentsPull(pulled) {
+    if (Array.isArray(pulled)) {
+      return {
+        agents: pulled,
+        modelTakeoverProtected: Array.isArray(pulled.modelTakeoverProtected)
+          ? pulled.modelTakeoverProtected : null,
+      };
+    }
+    if (pulled && Array.isArray(pulled.agents)) {
+      return {
+        agents: pulled.agents,
+        modelTakeoverProtected: Array.isArray(pulled.modelTakeoverProtected)
+          ? pulled.modelTakeoverProtected : null,
+      };
+    }
+    return null;
+  }
+
+  function relayAgentsPayload(snapshot) {
+    return {
+      agents: snapshot.agents,
+      ...(Array.isArray(snapshot.modelTakeoverProtected)
+        ? { modelTakeoverProtected: snapshot.modelTakeoverProtected }
+        : {}),
+    };
+  }
+
   async function pulledAgentsForJoin(token) {
     const pulled = await fetchRelayAgents(relayRoot, token);
     // 超时标记不是 agents 数组（见 defaultFetchRelayAgents），不能当成一份快照存进缓存。
-    if (Array.isArray(pulled)) {
-      lastPulledAgents = { at: Date.now(), agents: pulled };
-      return pulled;
+    const snapshot = normalizeRelayAgentsPull(pulled);
+    if (snapshot) {
+      lastPulledAgents = { at: Date.now(), ...snapshot };
+      return snapshot.agents;
     }
     if (lastPulledAgents && Date.now() - lastPulledAgents.at <= PULLED_AGENTS_STALE_MAX_MS) {
       return lastPulledAgents.agents;
@@ -3069,15 +3104,16 @@ export function createPanelRouter({
     // 超时这一路明确不去叫自家收集器：它不经流量，交回来的是「运行中 + 全空读数」的假帧。
     const token = relayPullToken();
     const pulled = await fetchRelayAgents(relayRoot, token);
-    if (Array.isArray(pulled)) {
-      lastPulledAgents = { at: Date.now(), agents: pulled };
-      sendJson(res, 200, { ok: true, agents: pulled, frame: { ready: true, source: "relay" } });
+    const snapshot = normalizeRelayAgentsPull(pulled);
+    if (snapshot) {
+      lastPulledAgents = { at: Date.now(), ...snapshot };
+      sendJson(res, 200, { ok: true, ...relayAgentsPayload(snapshot), frame: { ready: true, source: "relay" } });
       return;
     }
     if (pulled && pulled.pullTimeout === true) {
       if (lastPulledAgents && Date.now() - lastPulledAgents.at <= PULLED_AGENTS_STALE_MAX_MS) {
         sendJson(res, 200, {
-          ok: true, agents: lastPulledAgents.agents, frame: { ready: true, source: "relay-stale" },
+          ok: true, ...relayAgentsPayload(lastPulledAgents), frame: { ready: true, source: "relay-stale" },
         });
         return;
       }
@@ -3088,7 +3124,7 @@ export function createPanelRouter({
     }
     if (lastPulledAgents && Date.now() - lastPulledAgents.at <= PULLED_AGENTS_STALE_MAX_MS) {
       sendJson(res, 200, {
-        ok: true, agents: lastPulledAgents.agents, frame: { ready: true, source: "relay-stale" },
+        ok: true, ...relayAgentsPayload(lastPulledAgents), frame: { ready: true, source: "relay-stale" },
       });
       return;
     }

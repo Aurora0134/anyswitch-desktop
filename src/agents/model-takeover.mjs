@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile } from "../store/atomic-write.mjs";
 import { resolveAnyswitchDataRoot } from "../shared/desktop-runtime.mjs";
@@ -42,6 +42,33 @@ function saveModelTakeover(root, choices) {
   atomicWriteFile(join(root, "model-takeover.json"), JSON.stringify(choices) + "\n");
 }
 
+function readDirectProtection(root) {
+  const value = readOptional(join(root, "model-takeover-direct.json"));
+  const result = {};
+  if (!value) return result;
+  for (const id of AGENT_ENDPOINTS) {
+    const since = value[id];
+    if (since === undefined) continue;
+    if (typeof since !== "number" || !Number.isFinite(since) || since <= 0) {
+      throw new Error("Invalid direct protection timestamp for " + id);
+    }
+    result[id] = since;
+  }
+  return result;
+}
+
+export function readModelTakeoverProtection(root) {
+  return readDirectProtection(root);
+}
+
+export function recordModelTakeoverDirectProtection(root, agentId, at = Date.now()) {
+  if (!AGENT_ENDPOINTS.includes(agentId)) throw new Error("Invalid model takeover agent");
+  if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) throw new Error("Invalid direct protection timestamp");
+  const current = readDirectProtection(root);
+  current[agentId] = at;
+  atomicWriteFile(join(root, "model-takeover-direct.json"), JSON.stringify(current) + "\n");
+}
+
 export function isModelManaged(id, base = process.env) {
   try {
     return readModelTakeover(resolveAnyswitchDataRoot(base))[id] === true;
@@ -50,31 +77,99 @@ export function isModelManaged(id, base = process.env) {
   }
 }
 
+function protectedByGeneration(since, hasLiveMainProcess, agentId) {
+  if (!Number.isFinite(since) || since <= 0) return false;
+  let alive;
+  try {
+    alive = typeof hasLiveMainProcess === "function" ? hasLiveMainProcess(agentId, since) : null;
+  } catch {
+    alive = null;
+  }
+  // An unavailable or incomplete process probe must not cut off a live
+  // client. Only an explicit negative result ends the protection window.
+  return alive !== false;
+}
+
+export function isModelTakeoverProtected(id, root, hasLiveMainProcess) {
+  try {
+    if (!AGENT_ENDPOINTS.includes(id)) return false;
+    if (readModelTakeover(root)[id] !== false) return false;
+    return protectedByGeneration(readDirectProtection(root)[id], hasLiveMainProcess, id);
+  } catch {
+    return false;
+  }
+}
+
+export function listModelTakeoverProtected(root, hasLiveMainProcess) {
+  try {
+    const choices = readModelTakeover(root);
+    const protections = readDirectProtection(root);
+    return AGENT_ENDPOINTS.filter(id =>
+      choices[id] === false && protectedByGeneration(protections[id], hasLiveMainProcess, id));
+  } catch {
+    return [];
+  }
+}
+
 // Called under the same inter-process lock as withdrawal, sync and launchers.
-// Publish only after the client write succeeds. Undo a partial write if possible.
+// Enable publishes admission before client config; disable records the
+// generation boundary before publishing direct. Undo a partial write if possible.
 export async function changeModelTakeover(root, { agentId, enabled }, apply, logger) {
   if (!AGENT_ENDPOINTS.includes(agentId) || typeof enabled !== "boolean") throw new Error("Invalid model takeover request");
   const previous = readModelTakeover(root);
   const before = previous[agentId];
   if (before === enabled) return { ok: true, results: { [agentId]: { ok: true, unchanged: true } } };
-  try {
-    const result = await apply(enabled, [agentId]);
-    const entry = result.results?.[agentId];
-    if (!result.ok) return result;
-    // Claude Code receives its settings from the launcher even when there is
-    // no Desktop gateway profile to refresh. Only a targeted toggle counts it.
-    if (entry?.launcherOnly) delete entry.notInstalled;
-    if (entry?.notInstalled) return result;
-    if (!entry?.ok) throw new Error("Client model configuration failed for " + agentId);
-    saveModelTakeover(root, { ...previous, [agentId]: enabled });
-    return result;
-  } catch (error) {
+  const preferencePath = join(root, "model-takeover.json");
+  const hadPreferences = existsSync(preferencePath);
+  let preferencePublished = false;
+  const restorePreference = () => {
+    if (hadPreferences) saveModelTakeover(root, previous);
+    else {
+      try { unlinkSync(preferencePath); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+    preferencePublished = false;
+  };
+  const publish = (value) => {
+    saveModelTakeover(root, { ...previous, [agentId]: value });
+    preferencePublished = value === enabled;
+  };
+  const rollbackClient = async () => {
     try {
       const rollback = await apply(before, [agentId]);
       if (!rollback.results?.[agentId]?.ok) logger?.error?.("Model rollback incomplete for " + agentId);
     } catch (rollbackError) {
       logger?.error?.("Model rollback failed for " + agentId + ": " + rollbackError.message);
     }
+  };
+  try {
+    if (enabled) publish(true);
+    const result = await apply(enabled, [agentId]);
+    const entry = result.results?.[agentId];
+    if (!result.ok) {
+      if (enabled) restorePreference();
+      await rollbackClient();
+      return result;
+    }
+    // Claude Code receives its settings from the launcher even when there is
+    // no Desktop gateway profile to refresh. Only a targeted toggle counts it.
+    if (entry?.launcherOnly) delete entry.notInstalled;
+    if (entry?.notInstalled) {
+      if (enabled) restorePreference();
+      return result;
+    }
+    if (!entry?.ok) throw new Error("Client model configuration failed for " + agentId);
+    if (!enabled) recordModelTakeoverDirectProtection(root, agentId, Date.now());
+    publish(enabled);
+    return result;
+  } catch (error) {
+    if (enabled && preferencePublished) {
+      try {
+        restorePreference();
+      } catch (rollbackError) {
+        logger?.error?.("Model preference rollback failed for " + agentId + ": " + rollbackError.message);
+      }
+    }
+    await rollbackClient();
     throw error;
   }
 }

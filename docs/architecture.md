@@ -142,7 +142,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/ops/version-check.mjs` 与 `src/ops/release-service.mjs` 负责客户端版本比较、官方版本查询与桌面版的 GitHub Releases 发现。本地结果缓存一分钟，成功的远端结果缓存十分钟。手动检测可强制刷新。
 - `src/agents/agent-skills.mjs` — Skills 管理 tab 后端：主仓库扫描（递归识别含 SKILL.md 的目录）、NTFS junction 部署/解除到各 agent 端点、回收站删除、端点本地 skill 收编合并、原生目录选择对话框、SKILL.md 正文读写；配置存 `%LOCALAPPDATA%\Anyswitch Desktop\skills.json`。
 - `src/agents/session-report.mjs` 处理启动器的会话统计上报。Panel 和 Relay 共用这段逻辑。
-- `src/agents/agent-sync.mjs` 按接管选择同步客户端模型。`panel-ui/board.js` 根据 `GET /panel/api/status` 显示保存的选择，通过 `POST /panel/api/model-takeover` 切换单个 Agent。卡片运行状态和中继指标来自 `GET /panel/api/agents` 及活动推送，切换选择不会清空仍在进行的请求。
+- `src/agents/agent-sync.mjs` 按接管选择同步客户端模型。`panel-ui/board.js` 根据 `GET /panel/api/status` 显示保存的选择，通过 `POST /panel/api/model-takeover` 切换单个 Agent。卡片运行状态和中继指标来自 `GET /panel/api/agents` 及活动推送，切换选择不会清空仍在进行的请求。直连切换后，若该 Agent 在切换前已有的主进程仍存活，卡片持续显示「重启后生效」；保护清单由服务端随代理状态下发。
 - `src/relay/relay-settings.mjs` — 持久设置（`%LOCALAPPDATA%\Anyswitch Desktop\settings.json`，原子写）：keep-alive（`mode: "off" | "on"`、`maxRetries`、`backoffMs`、`endpoints`）、`updateChannel`、Claude 四档接管开关（`claudeTierMappingsEnabled`）、bypassPermissions 启动开关（`claudeBypassPermissions`）、运行日志总开关（`loggingEnabled`）、最低显示级别（`logLevel`）与上游密钥缓存开关（`credentialCacheEnabled`）等，由现读闸门即时生效、不按 mtime 缓存。
 - `src/agents/instance-socket-owner.mjs` — relay 侧 socket→PID 兜底数据源：解析 netstat 输出维护「连接对端端口 → 客户端进程 PID」缓存，openai 服务器在请求无 `x-agent-instance` 头时用它合成 `<agentId>-<PID>` 实例 id。
 - `src/ops/autostart.mjs` / `src/ops/desktop-shortcut.mjs` — 桌面版开机登录任务（**Anyswitch Desktop Panel**）与桌面快捷方式（**Anyswitch Desktop.lnk**）管理。
@@ -155,8 +155,8 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - Codex 桌面端通过 Microsoft Store 升级。Claude 桌面端在用户主动检查时读取 MSIX 元数据，安装前核对签名、发布者和包身份。DSH 桌面端按官方清单流式下载同源安装器，核对长度、SHA-512 和安装位置。
 
 ### 客户端集成
-- `src/agents/model-takeover.mjs` 将本机选择保存到数据目录下的 `model-takeover.json`。首次同步从 `relay-intention.json` 读取旧版开关，缺省为全部直连。该文件独立于渠道配置。切换在同步锁内只写入或撤回目标 Agent，成功后原子保存选择。
-- Relay 启动、渠道变化、设置更新、令牌轮换与手动同步只写入已接管的 Agent。启动器对直连 Agent 沿用客户端环境，写配置前在同一把跨进程锁内复查接管状态和 Relay 可用性。退出时撤回托管模型并保留选择。已切为直连的客户端若仍以原身份访问本地中继，需重启以加载原生配置。Claude Desktop 的自设网关由用户管理，Anyswitch 仅在接管时刷新指向本机的网关令牌。
+- `src/agents/model-takeover.mjs` 将本机选择保存到数据目录下的 `model-takeover.json`。首次同步从 `relay-intention.json` 读取旧版开关，缺省为全部直连。该文件独立于渠道配置。切换在同步锁内只写入或撤回目标 Agent，成功后原子保存选择：开启接管时先发布准入再写客户端配置，切回直连时先记录主进程代际边界再恢复配置并发布偏好，失败按原选择回滚。`model-takeover-direct.json` 保存各 Agent 最近一次切回直连的时刻，作为旧客户端进程的保护边界。
+- Relay 启动、渠道变化、设置更新、令牌轮换与手动同步只写入已接管的 Agent。启动器对直连 Agent 沿用客户端环境，写配置前在同一把跨进程锁内复查接管状态和 Relay 可用性。退出时撤回托管模型并保留选择。切回直连时，切换前已存在且仍存活的 Agent 主进程在其生命周期内继续获准访问本机中继，避免正在进行的客户端会话被拒绝；这些主进程全部退出后恢复按直连拒绝，新启动的客户端使用原生配置。进程探测不可用或结果不完整时维持放行，只有确认旧主进程全部退出才恢复拒绝。Claude Desktop 的自设网关由用户管理，Anyswitch 仅在接管时刷新指向本机的网关令牌。
 - 内置终端在新建、续接、重开和切换 Agent 时读取当前选择。完整启动命令携带全新的环境变量变更集，直连传空集，避免保留上一会话的本地中继地址、令牌或对原生凭据的删除标记。
 - 撤回复用各客户端的托管条目识别逻辑，只恢复被接管的模型选择，保留用户后续修改、Skills、预设与启动器。
 - Codex 托管提供商只用本机 Relay 凭据，不要求 OpenAI 官方认证，避免启动时等待官方工作区查询。使用托管提供商时，官方账号及依赖该账号的云端功能不可用。同步不读写 Codex 的 `auth.json`；切回直连后撤下托管提供商和模型目录指针，由 Codex 按原生配置加载账号和模型。

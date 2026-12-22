@@ -23,7 +23,7 @@ Anyswitch Desktop 通过 Electron 桌面主壳与托盘托管控制面板、中�
 - **安装目录**：`%LOCALAPPDATA%\Programs\Anyswitch Desktop`
 - **用户数据目录**：`%LOCALAPPDATA%\Anyswitch Desktop`（与浏览器版 `%LOCALAPPDATA%\Anyswitch` 分开保存；可在 Desktop 中导入 Web 导出的 `anyswitch-export-*.zip` 配置包，但这不是双向或完整迁移。导入后，渠道的逐模型自定义设置会按 `discovered` 中符合 `modelFilter` 的模型重置；`clientPolicies` 会保留为配置数据，但 Desktop 不会应用；导出包中列在 `skippedCredentials` 的渠道及缺少 API Key 的渠道需在导入后重新填写密钥。）
 - **本地服务端口**：Panel `47920` / Relay `47921` / Terminal `47923`（仅监听 `127.0.0.1`）
-- 在**看板**的 Agent 卡片上选择**接管**可同步托管模型，切回**直连**会撤下该 Agent 的托管模型并恢复原生选择。直连沿用客户端自己的地址和凭据，使用统计从本地会话补录用量。已打开的客户端可能需要重启。Skills、预设和 MCP 独立管理。
+- 在**看板**的 Agent 卡片上选择**接管**可同步托管模型，切回**直连**会撤下该 Agent 的托管模型并恢复原生选择。直连沿用客户端自己的地址和凭据，使用统计从本地会话补录用量。切换后需重启对应客户端才能使用原生配置；重启前，已运行的客户端进程仍可继续使用。Skills、预设和 MCP 独立管理。
 - **Relay** 随桌面应用启动和退出。收起到托盘或把所有 Agent 切为直连后，Relay 和内置终端仍可用。首次安装默认直连，升级时沿用旧版最后记录的 Relay 开关作为各 Agent 的初始选择。
 - **内置终端**由桌面应用独立管理。面板或 Relay 重启时，已有命令行进程继续运行，经过 Relay 的请求可能中断。手动停用终端后，下次打开应用仍保持停用。退出应用会结束内置终端中的进程。
 - **客户端配置与 shim**：直接管理真实用户目录下的受支持客户端配置与 `%USERPROFILE%\.config\anyswitch-bin` shim（并同步维护当前用户的 `HKCU` `Path`）。若同一台机器同时运行浏览器版与桌面版，两边会读写同一批真实客户端配置，后同步的一方会覆盖先同步的一方，请避免两边同时接管同一客户端。

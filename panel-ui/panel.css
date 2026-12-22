@@ -1229,7 +1229,7 @@
 
   /* 直连且暂无请求时仅收起空的遥测区，保留实例和界面形态。徽标容器有内联 display。 */
   .agent-cards-container .panel-card:is(.card-collapsed, .direct.no-telemetry) > div > :not(.agent-top-bar, .alert-box, .board-card-loading),
-  .agent-cards-container .card-collapsed .agent-headings > :not(h3, .agent-state),
+  .agent-cards-container .card-collapsed .agent-headings > :not(h3, .agent-state, .agent-restart-pending),
   .agent-cards-container .card-collapsed .agent-actions > :not(.agent-mode),
   .agent-cards-container .direct.no-telemetry .agent-detail-fold { display: none !important; }
   :is(.card-collapsed, .direct.no-telemetry) .agent-top-bar { margin-bottom: 0; }
@@ -1676,6 +1676,13 @@
   .agent-state[data-state="active"] { color: var(--ok); }
   .agent-state[data-state="retrying"] { color: var(--warn); }
   .card-collapsed .agent-state { display: none; }
+  .agent-restart-pending {
+    display: inline-flex; align-items: center; padding: 1px 7px;
+    border: 1px solid var(--warn-border); border-radius: 999px;
+    background: var(--warn-soft); color: var(--warn);
+    font-size: 11px; font-weight: 600; line-height: 1.5; white-space: nowrap;
+  }
+  .agent-restart-pending[hidden] { display: none; }
   .agent-mode .seg-switch-btn { min-width: 43px; padding-inline: 7px; }
   .agent-mode .seg-switch-btn[aria-pressed="true"] {
     background: var(--surface); color: var(--text); box-shadow: var(--shadow-xs);

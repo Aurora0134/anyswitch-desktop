@@ -1,5 +1,9 @@
 // Resident model gateway supervised by Anyswitch Desktop.
-import { isModelManaged } from "../agents/model-takeover.mjs";
+import {
+  isModelManaged,
+  isModelTakeoverProtected,
+  listModelTakeoverProtected,
+} from "../agents/model-takeover.mjs";
 import { createWriteStream, mkdirSync, realpathSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,6 +97,13 @@ function createResidentDeps(options = {}) {
   // rotated generations through its mtime cache, keeps recently used chained
   // generations alive (see relay-token.mjs).
   const tokenValidator = options.tokenValidator ?? createRelayTokenValidator(root);
+  const hasLiveMainProcessStartedBefore = createTakeoverLivenessProbe(metricsCollector, logger);
+  const isAgentProtected = desktopMode
+    ? id => isModelTakeoverProtected(id, root, hasLiveMainProcessStartedBefore)
+    : null;
+  const getModelTakeoverProtected = desktopMode
+    ? () => listModelTakeoverProtected(root, hasLiveMainProcessStartedBefore)
+    : null;
 
   return {
     token,
@@ -110,6 +121,8 @@ function createResidentDeps(options = {}) {
     serviceHealth,
     desktopOwned: desktopMode,
     isAgentManaged: desktopMode ? id => isModelManaged(id, options.base) : null,
+    isAgentProtected,
+    getModelTakeoverProtected,
     handleSessionReport: createSessionReportHandler({
       metricsCollector, usageJournalLazy: () => usageJournal ??= createUsageJournal({ dir: join(root, "usage"), logger }),
     }),
@@ -172,6 +185,30 @@ export function warmProcessScanCache(metricsCollector) {
   } catch {
     /* a double that throws synchronously must not disturb startup either */
   }
+}
+
+// Calls the collector's generation probe and turns an unknown answer into a
+// one-time warning. Unknown must keep the Agent admitted, so only an explicit
+// false may close a direct-switch protection window.
+export function createTakeoverLivenessProbe(metricsCollector, logger) {
+  const warned = new Set();
+  return function hasLiveMainProcessStartedBefore(agentId, since) {
+    let result = null;
+    try {
+      const check = metricsCollector?.hasLiveMainProcessStartedBefore;
+      result = typeof check === "function" ? check.call(metricsCollector, agentId, since) : null;
+    } catch {
+      result = null;
+    }
+    if (result === null && !warned.has(agentId)) {
+      warned.add(agentId);
+      try {
+        logger?.warn?.("Direct takeover protection for " + agentId
+          + " is unknown; keeping the Agent admitted until a complete process scan is available");
+      } catch { /* logging must not block the admission decision */ }
+    }
+    return result;
+  };
 }
 
 // 启动失败的归因。抽出来是为了能验：这一段以前是子进程直写的裸文本，没有时间、

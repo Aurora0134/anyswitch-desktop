@@ -15,6 +15,7 @@ window.createAgentBoard = function ({
   let installed = null;
   let selectedIcon = null;
   let choices = null;
+  let protectedTakeover = new Set();
   let canManage = false;
   let relayReady = false;
   let statusAfter = 0;
@@ -43,6 +44,11 @@ window.createAgentBoard = function ({
   }
 
   for (const [id, card] of cards) {
+    const pendingHint = document.createElement("span");
+    pendingHint.className = "agent-restart-pending";
+    pendingHint.textContent = "重启后生效";
+    pendingHint.hidden = true;
+    card.querySelector(".agent-headings").appendChild(pendingHint);
     const state = document.createElement("span");
     state.className = "agent-state";
     state.hidden = true;
@@ -78,6 +84,8 @@ window.createAgentBoard = function ({
     for (const [id, card] of cards) {
       card.classList.toggle("direct", choices?.[id] === false);
       reflectMode(card.querySelector(".agent-mode"), id);
+      card.querySelector(".agent-restart-pending").hidden =
+        !(choices?.[id] === false && protectedTakeover.has(id));
     }
     if (selectedIcon) reflectMode(control.querySelector(".agent-mode"), selectedIcon);
   }
@@ -252,7 +260,13 @@ window.createAgentBoard = function ({
     renderTelemetry(agent);
   }
 
-  function applyFrame(agents) {
+  function applyFrame(agents, takeoverProtected) {
+    const nextProtected = Array.isArray(takeoverProtected)
+      ? new Set(takeoverProtected.filter(id => typeof id === "string"))
+      : new Set();
+    const protectedChanged = nextProtected.size !== protectedTakeover.size
+      || [...nextProtected].some(id => !protectedTakeover.has(id));
+    protectedTakeover = nextProtected;
     const running = new Set(agents.filter(a => a.status === "running").map(a => a.id));
     const changed = !boardLiveAgentIds || running.size !== boardLiveAgentIds.size
       || [...running].some(id => !boardLiveAgentIds.has(id));
@@ -264,6 +278,7 @@ window.createAgentBoard = function ({
     const needsLayout = changed || reordered || !receivedFrame;
     receivedFrame = true;
     if (needsLayout) layout();
+    else if (protectedChanged) reflectControls();
   }
 
   function setUnavailable(value) {

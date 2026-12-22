@@ -1444,7 +1444,7 @@ export function parseDshConsoleQueryOutput(out) {
 //   可信模式常关。自进程与裸 node 脚本的命令行不带 node_modules，不入计数；
 //   unclaimedNodeRows === 0 的轮次，护栏逐位等价于不存在。
 function createEmptyProcessScan() {
-  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), mcodeEnginePids: new Set(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map() };
+  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshDesktopShellPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), codexGuiMainPids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddyMainPids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), mcodeEnginePids: new Set(), unreadablePidsByBucket: new Map(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map(), startTimeByPid: new Map() };
 }
 
 // Claude 桌面形态的镜像路径分型。桌面壳是 MSIX 应用（包名 Claude，
@@ -1543,6 +1543,14 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
+    // The resident probe emits one extra "<pid>,<unix ms>" line per process
+    // next to the normal process row. It never participates in lineage or
+    // bucket accounting; only the takeover generation check reads it.
+    const startMatch = trimmed.match(/^S,(\d+),(\d+)$/);
+    if (startMatch) {
+      result.startTimeByPid.set(Number(startMatch[1]), Number(startMatch[2]));
+      continue;
+    }
     const lower = trimmed.toLowerCase();
     const pid = extractPidFromLine(trimmed);
     // Lineage table for instance-id normalization: EVERY row contributes its
@@ -1576,6 +1584,18 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
       ? (AGENT_IMAGE_BUCKETS.find(([img]) => img === image)?.[1] ?? null)
       : null;
     if (bucket === null) continue;
+
+    // Keep unreadable rows for the takeover generation probe. The bucket's
+    // image already says which family they belong to, but without a command
+    // line the parser cannot rule out that one is the product's main process.
+    if (pid !== null && bucket !== "cmd" && isCommandLineUnreadable(commandLine)) {
+      let opaque = result.unreadablePidsByBucket.get(bucket);
+      if (!opaque) {
+        opaque = new Set();
+        result.unreadablePidsByBucket.set(bucket, opaque);
+      }
+      opaque.add(pid);
+    }
 
     if (bucket === "cmd") continue;
 
@@ -1639,6 +1659,7 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
         // reconciles "<pid>"-tailed rows against. procCounts.codex /
         // codexPids keep the whole family for the card's process count.
         if (pid && image === "codex.exe") result.codexEnginePids.add(pid);
+        if (pid && image === "chatgpt.exe") result.codexGuiMainPids.add(pid);
       }
     } else if (bucket === "zcode") {
       // If CommandLine is present (from wmic / tasklist verbose output), count only main processes
@@ -1767,6 +1788,10 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
       // Electron shell itself is the app, not a session (its helper children
       // carry --type=), so neither joins the count — one desktop boot is one
       // DSH process, exactly like one terminal boot.
+      if (pid && image === DSH_DESKTOP_SHELL_IMAGE && commandLine !== null
+        && !isCommandLineUnreadable(commandLine) && !commandLine.includes("--type=")) {
+        result.dshDesktopShellPids.add(pid);
+      }
       if (isDshDesktopCommandLine(lower, image)) {
         result.dsh += 1;
         if (pid) {
@@ -1809,6 +1834,11 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
       // 家族集：本镜像的每一行都进（谱系 / 行存活），含 helper / daemon /
       // sidecar——它们永不计数，但要保住家族面的存活判定。
       if (pid) result.workbuddyPids.add(pid);
+      if (pid && image === WORKBUDDY_IMAGE && commandLine !== null
+        && !isCommandLineUnreadable(commandLine)
+        && !WORKBUDDY_FAMILY_MEMBER_RE.test(commandLine)) {
+        result.workbuddyMainPids.add(pid);
+      }
       // 第二判据：预热池的空闲备用进程（`--prewarm --prewarm-id wb-pool-…`）命令行
       // 与真会话同形，只有产品注册表能说它在待命。注册表读不出时照常计数。
       const countsAsSession = isSession
@@ -2940,7 +2970,44 @@ const PS_REPL_COMMAND =
 // 掉两个既有盲区：ppidByPid 与 seenPids 从此覆盖全机进程，launcher → 垫片 →
 // 客户端链上的非 agent 中间跳不再断，pid 生死判定也不再只认 agent 行。
 const PS_PROCESS_SCAN_QUERY =
-  "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId),$($_.Name),$($_.CommandLine)\" }";
+  "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId),$($_.Name),$($_.CommandLine)\"; if ($_.CreationDate) { \"S,$($_.ProcessId),$(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())\" } }";
+
+// The processes whose lifetime defines one software generation for takeover
+// protection. Desktop shells are kept apart from helpers/daemons; CLI agents
+// contribute their session process. Existing classification sets are reused
+// so the admission guard sees the same main processes as the process monitor.
+const TAKEOVER_MAIN_PROCESS_FIELDS = {
+  claude: ["claudePids"],
+  codex: ["codexEnginePids", "codexGuiMainPids"],
+  dsh: ["dshEnginePids", "dshDesktopShellPids"],
+  pi: ["piPids"],
+  kimi: ["kimiEnginePids"],
+  qoder: ["qoderPids"],
+  opencode: ["opencodeEnginePids"],
+  grok: ["grokPids"],
+  workbuddy: ["workbuddyEnginePids", "workbuddyMainPids"],
+  zcode: ["zcodePids"],
+  mcode: ["mcodeEnginePids"],
+};
+// Rows whose command line could not be read still belong to their image's
+// bucket. They cannot be dismissed as helpers, so the takeover probe keeps
+// them as main-process candidates for the Agents that can own that bucket.
+const TAKEOVER_PROCESS_BUCKETS = {
+  claude: ["claude", "node"],
+  codex: ["codex"],
+  dsh: ["dsh", "dsh-desktop", "node"],
+  pi: ["pi", "node"],
+  kimi: ["kimi", "node"],
+  qoder: ["qoder"],
+  opencode: ["opencode"],
+  grok: ["grok"],
+  workbuddy: ["workbuddy", "node"],
+  zcode: ["zcode", "node"],
+  mcode: ["mcode"],
+};
+// Endpoints whose own process can appear as an npm-style `node.exe` row. The
+// same list also guards the process-count read path further below.
+const NODE_FORM_ENDPOINTS = new Set(["claude", "dsh", "pi", "kimi", "workbuddy"]);
 
 const livePsProbeChildren = new Set();
 let psProbeExitHookInstalled = false;
@@ -3602,6 +3669,54 @@ export function createAgentMetricsCollector(options = {}) {
       }
     }
     return out;
+  }
+
+  // Answers whether one of the agent's main processes existed before the
+  // direct switch. Rows whose command line was unreadable stay candidates for
+  // their image's bucket because they cannot be dismissed as helpers. true: a
+  // qualifying process is alive; false: a complete scan proves none is alive;
+  // null: the probe is unavailable/incomplete and the caller must keep the old
+  // client admitted.
+  function hasLiveMainProcessStartedBefore(agentId, startedBefore) {
+    try {
+      const cutoff = Number(startedBefore);
+      if (!Number.isFinite(cutoff) || cutoff <= 0) return false;
+      const fields = TAKEOVER_MAIN_PROCESS_FIELDS[agentId];
+      if (!fields) return null;
+      if (!hasProcessScanResult) return null;
+      const counts = cachedProcessCounts;
+      if (!counts) return null;
+      const pids = new Set();
+      for (const field of fields) {
+        const set = counts[field];
+        if (set instanceof Set) for (const pid of set) pids.add(pid);
+      }
+      const opaqueByBucket = counts.unreadablePidsByBucket;
+      if (opaqueByBucket instanceof Map) {
+        for (const bucket of TAKEOVER_PROCESS_BUCKETS[agentId] ?? []) {
+          const opaque = opaqueByBucket.get(bucket);
+          if (opaque instanceof Set) for (const pid of opaque) pids.add(pid);
+        }
+      }
+      const starts = counts.startTimeByPid instanceof Map ? counts.startTimeByPid : null;
+      let known = 0;
+      let before = 0;
+      for (const pid of pids) {
+        const at = starts?.get(pid);
+        if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) continue;
+        known += 1;
+        if (at <= cutoff) before += 1;
+      }
+      if (before > 0) return true;
+      // Any main process whose start time could not be read may be from the
+      // protected generation; do not cut it off without positive evidence.
+      if (known < pids.size) return null;
+      if (counts.countsAuthoritative !== true) return null;
+      if (NODE_FORM_ENDPOINTS.has(agentId) && (counts.unclaimedNodeRows ?? 0) > 0) return null;
+      return false;
+    } catch {
+      return null;
+    }
   }
 
   async function scanProcesses() {
@@ -5641,7 +5756,6 @@ export function createAgentMetricsCollector(options = {}) {
     // 必须存活；恢复的旧实例行（无活 pid）由既有逐行淘汰自行收走。
     // 有「node.exe 跑包路径」形态的端点（node 桶五组谓词的认领面，见
     // createEmptyProcessScan 上方）：它们读零时第三道护栏要复核。
-    const NODE_FORM_ENDPOINTS = new Set(["claude", "dsh", "pi", "kimi", "workbuddy"]);
     // 端点名下还有没有活 pid 的实例行：pid 形行看全表生死（scanPidLiveness），
     // claude 另计 claudeSessions 活行——reporter 建的会话行不走实例桶。
     function endpointHasLivePidRow(bucket) {
@@ -6944,6 +7058,9 @@ export function createAgentMetricsCollector(options = {}) {
     // Terminal-session attribution: live agent client pids + ancestor chains
     // from the cached scan (see the function's note above).
     getDetectedClientProcesses,
+    // 直连切换的主进程代际判据：返回 true/false/null（null＝探测不可用，
+    // 调用侧按仍在保护放行）。只读缓存扫描，不触发进程探测。
+    hasLiveMainProcessStartedBefore,
     // 守卫形状的全表（pid → ppid / 命令行 / 镜像名），与切换守卫现探的那张同形。
     // 只给测试与运维核对用：判定本身已经随 detected feed 下发，消费侧不需要表。
     getProcessTableForGuard,

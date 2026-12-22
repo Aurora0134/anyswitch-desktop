@@ -672,12 +672,22 @@ export function createOpenAIRelayServer(deps) {
         return;
       }
       if (!deps.metricsCollector) {
-        sendJson(res, 200, { ok: true, agents: [] });
+        let protectedIds = null;
+        try { protectedIds = deps.getModelTakeoverProtected?.() ?? null; } catch { /* telemetry only */ }
+        sendJson(res, 200, {
+          ok: true, agents: [],
+          ...(Array.isArray(protectedIds) ? { modelTakeoverProtected: protectedIds } : {}),
+        });
         return;
       }
       try {
         const agents = await deps.metricsCollector.getAgentsStatus();
-        sendJson(res, 200, { ok: true, agents });
+        let protectedIds = null;
+        try { protectedIds = deps.getModelTakeoverProtected?.() ?? null; } catch { /* telemetry only */ }
+        sendJson(res, 200, {
+          ok: true, agents,
+          ...(Array.isArray(protectedIds) ? { modelTakeoverProtected: protectedIds } : {}),
+        });
       } catch (err) {
         sendJson(res, 500, openAIError("api_error", `failed to get agent metrics: ${err.message}`));
       }
@@ -972,6 +982,14 @@ export function createOpenAIRelayServer(deps) {
     // Leave unattributed traffic, health checks and terminal operations alone.
     function rejectDirectAgent(id) {
       if (!id || !deps.isAgentManaged || deps.isAgentManaged(id)) return false;
+      // A client that was alive when its agent switched to direct keeps its
+      // Relay access for that main-process generation. Unknown liveness is
+      // treated as alive: never cut off a client because a probe failed.
+      if (deps.isAgentProtected) {
+        let protectedAgent = true;
+        try { protectedAgent = deps.isAgentProtected(id) !== false; } catch { protectedAgent = true; }
+        if (protectedAgent) return false;
+      }
       // Unauthenticated requests keep the protocol handler’s normal 401.
       if (!relayTokenAccepted(deps, extractPresentedToken(req.headers))) return false;
       sendJson(res, 409, errorBody("invalid_request_error", "此 Agent 已切换为直连，请重启客户端以加载原生配置。"));

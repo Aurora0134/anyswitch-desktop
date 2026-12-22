@@ -878,7 +878,7 @@ async function api(method, path, body, signal) {
       trackAgentRunReset(res.agents);
       res.agents.forEach(renderIfChanged);
       agentBoard.setUnavailable(res.frame.source === "relay-stale");
-      agentBoard.applyFrame(res.agents);
+      agentBoard.applyFrame(res.agents, res.modelTakeoverProtected);
       markBoardLive();
       notifyBoardRendered();
       if (boardWasPending && boardVisible() && !document.documentElement.hasAttribute("data-startup")) {
