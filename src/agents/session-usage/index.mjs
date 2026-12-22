@@ -112,6 +112,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
     if (!turns.length || state.managed) active.delete(source.key);
     else active.set(source.key, turns.map(t => ({
       agentId: source.agent, session: t.session ?? state.thread, start: t.start, last: t.last,
+      timed: source.agent === "codex" ? state.turn?.start === t.start : !!state.open,
     })));
   }
 
@@ -136,7 +137,10 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       if (stored) {
         const old = JSON.parse(stored.value);
         // Claude and Qoder can append partial projections of the same response.
-        if (row.agentId !== "claude" && row.agentId !== "qoder" && row.agentId !== "kimi") return;
+        if (row.agentId !== "claude" && row.agentId !== "qoder" && row.agentId !== "kimi") {
+          if (row.timing) annotate(row.rid, row.timing);
+          return;
+        }
         row.ts = Math.min(row.ts, old.ts);
         row.model ??= old.model;
         row.prompt = Math.max(row.prompt, old.prompt);
@@ -160,7 +164,8 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       const stored = previous.get(rid);
       if (!stored) return;
       const row = JSON.parse(stored.value);
-      const value = JSON.stringify({ ...row, timing });
+      const fields = Object.entries(timing).filter(([, v]) => v != null);
+      const value = JSON.stringify({ ...row, timing: { ...row.timing, ...Object.fromEntries(fields) } });
       if (stored.value === value) return;
       write.run(rid, row.ts, value);
       dirty.add(dayKey(row.ts));
@@ -170,13 +175,17 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
     for (const source of sources(roots, cutoff, failed, changes)) {
       const cursor = cursors ? cursors.get(source.key) : JSON.parse(readCursor.get(source.key)?.value ?? "null");
       cursors?.delete(source.key);
-      if (cursor?.revision === source.revision) {
+      // Upgrade existing DB marks once. Large, unchanged archives can
+      // wait for their next write before replaying the file for timing.
+      const upgrade = cursor && !cursor.timingVersion;
+      if (cursor?.revision === source.revision && !(upgrade && source.database)) {
         updateActivity(source, cursor);
         continue;
       }
       db.exec("BEGIN");
       try {
-        const next = readSource(source, cursor, insert, cutoff, annotate);
+        const next = readSource(source, upgrade ? null : cursor, insert, cutoff, annotate);
+        next.timingVersion = 1;
         save.run(source.key, JSON.stringify(next));
         db.exec("COMMIT");
         updateActivity(source, next);

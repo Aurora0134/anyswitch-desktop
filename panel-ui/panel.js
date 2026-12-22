@@ -978,7 +978,7 @@ async function api(method, path, body, signal) {
     setPill("BriefTps", !staleMode && tps !== null, tps !== null ? `${tps.toFixed(1)} tok/s` : "");
     setPill("BriefTtft", !staleMode && ttft !== null, ttft !== null ? `<i class="lamp lamp-${ttftColor}"></i> ${(ttft / 1000).toFixed(2)}s` : "");
     setPill("BriefCache", !staleMode && hit !== null, hit !== null ? `缓存 ${hit.toFixed(1)}%` : "");
-    setPill("BriefDuration", durationText !== "—", `工作 ${durationText}`);
+    setPill("BriefDuration", durationText !== "-", `工作 ${durationText}`);
   }
 
   // 端点详情折叠（仅 qoder 保留旧机制）：运行中默认收起——详细遥测四宫格换成
@@ -1179,7 +1179,7 @@ async function api(method, path, body, signal) {
       cacheHitRate: (typeof hit === "number") ? hit : null,
       activeDurationMs: m.activeDurationMs === null ? null : dur,
       lastSeen: m.lastSeen ?? sess.lastSeen ?? null,
-      sparkHistory: m.sparkHistory, working: d.directMetrics?.working, group: m.group,
+      sparkHistory: m.sparkHistory, working: d.directMetrics?.working, group: m.group, direct: m.direct,
     };
   }
 
@@ -1266,7 +1266,7 @@ async function api(method, path, body, signal) {
   }
 
   function boardTokens(tokens) {
-    const cached = tokens.cached === null ? "—" : formatTokens(tokens.cached);
+    const cached = tokens.cached === null ? "-" : formatTokens(tokens.cached);
     return `Prompt: ${formatTokens(tokens.prompt)} · Completion: ${formatTokens(tokens.completion)} · Cached: ${cached}`;
   }
 
@@ -1300,6 +1300,11 @@ async function api(method, path, body, signal) {
       // 陈旧行：速率类三格置 — 压暗、折线停绘，胶囊行换成最后活动时间；累计量不动。
       const stale = isInstanceStale(inst);
       const staleCls = stale ? " inst-stale" : "";
+      // A local session reports its last measured sample even while idle.
+      const measured = !stale || inst.direct;
+      const hasTtft = measured && ttft > 0;
+      const hasTps = measured && tps > 0;
+      const hasCache = measured && typeof hit === "number";
 
       // 简要行：名称行（「会话 #x」编号 + 面徽标（showSurface 时）+ 状态徽标 + 请求数徽标）
       // + tokens 行 + 胶囊行。
@@ -1358,9 +1363,9 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <i class="lamp lamp-${!stale && ttft > 0 ? ttftColor : "gray"}"></i>
-              <span>${!stale && ttft > 0 ? (ttft / 1000).toFixed(2) : "-"}</span>
-              <span class="telemetry-unit">s</span>
+              <i class="lamp lamp-${hasTtft ? ttftColor : "gray"}"></i>
+              <span>${hasTtft ? (ttft / 1000).toFixed(2) : "-"}</span>
+              ${hasTtft ? '<span class="telemetry-unit">s</span>' : ""}
             </div>
           </div>
         </div>
@@ -1371,8 +1376,8 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${!stale && tps > 0 ? tps.toFixed(1) : "-"}</span>
-              <span class="telemetry-unit">tok/s</span>
+              <span>${hasTps ? tps.toFixed(1) : "-"}</span>
+              ${hasTps ? '<span class="telemetry-unit">tok/s</span>' : ""}
             </div>
           </div>
         </div>
@@ -1383,8 +1388,8 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${!stale && typeof hit === "number" ? hit.toFixed(1) : "-"}</span>
-              <span class="telemetry-unit">%</span>
+              <span>${hasCache ? hit.toFixed(1) : "-"}</span>
+              ${hasCache ? '<span class="telemetry-unit">%</span>' : ""}
             </div>
           </div>
         </div>
@@ -1394,7 +1399,7 @@ async function api(method, path, body, signal) {
           </div>
           <div class="telemetry-content">
             <div class="telemetry-num">
-              <span>${escapeHtml(durText ?? "—")}</span>
+              <span>${escapeHtml(durText ?? "-")}</span>
             </div>
           </div>
         </div>
@@ -1921,7 +1926,7 @@ async function api(method, path, body, signal) {
     const metrics = {
       ...relay,
       ...(latest ? {
-        lastTtftMs: direct.lastTtftMs, ttftColor: direct.ttftColor, tps: direct.tps,
+        direct: true, lastTtftMs: direct.lastTtftMs, ttftColor: direct.ttftColor, tps: direct.tps,
         cacheHitRate: direct.cacheHitRate, sparkHistory: direct.sparkHistory,
       } : {}),
       lastSeen: Math.max(lastSeen, direct.lastAt),
@@ -1932,7 +1937,7 @@ async function api(method, path, body, signal) {
         completion: (tokens.completion || 0) + direct.tokens.completion,
         cached: direct.tokens.cached == null ? null : (tokens.cached || 0) + direct.tokens.cached,
       },
-      activeDurationMs: relay.totalRequests || busy ? relay.activeDurationMs : direct.activeDurationMs,
+      activeDurationMs: latest ? direct.activeDurationMs : relay.activeDurationMs,
     };
     return {
       ...agent, metrics,
@@ -2089,23 +2094,27 @@ async function api(method, path, body, signal) {
       endpointStaleFlags.qoder = stale;
       dimEndpointRateCards("qoder", stale);
       const ttft = m.lastTtftMs === undefined ? p.lastTtftMs : m.lastTtftMs;
-      if (!stale && typeof ttft === "number" && ttft > 0) {
+      const measured = !stale || m.direct;
+      if (measured && typeof ttft === "number" && ttft > 0) {
         $("qoderTtftVal").textContent = (ttft / 1000).toFixed(2);
         $("qoderTtftUnit").textContent = "s";
         const color = m.ttftColor || "green";
         $("qoderTtftLamp").className = "lamp lamp-" + color;
       } else {
         $("qoderTtftVal").textContent = "-";
+        $("qoderTtftUnit").textContent = "";
         $("qoderTtftLamp").className = "lamp lamp-gray";
       }
 
       const tps = m.tps !== undefined ? m.tps : p.tps;
-      $("qoderTpsVal").textContent = (!stale && typeof tps === "number" && tps > 0) ? tps.toFixed(1) : "-";
+      $("qoderTpsUnit").textContent = measured && tps > 0 ? "tok/s" : "";
+      $("qoderTpsVal").textContent = (measured && typeof tps === "number" && tps > 0) ? tps.toFixed(1) : "-";
 
       const hit = m.cacheHitRate !== undefined ? m.cacheHitRate : p.cacheHitRate;
-      $("qoderCacheVal").textContent = (!stale && typeof hit === "number") ? hit.toFixed(1) : "-";
+      $("qoderCacheUnit").textContent = measured && typeof hit === "number" ? "%" : "";
+      $("qoderCacheVal").textContent = (measured && typeof hit === "number") ? hit.toFixed(1) : "-";
 
-      const durationText = m.activeDurationMs === null ? "—" : formatDurationSeconds(m.activeDurationMs || p.activeDurationMs);
+      const durationText = m.activeDurationMs === null ? "-" : formatDurationSeconds(m.activeDurationMs || p.activeDurationMs);
       $("qoderDurationVal").textContent = durationText;
 
       const tokens = m.tokens || sess.tokens || {};

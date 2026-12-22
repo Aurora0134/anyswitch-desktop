@@ -127,7 +127,7 @@ const hints = {
   codex: /"(?:session_meta|turn_context|token_usage_record|token_count|thread_settings_applied|task_started|task_complete|turn_aborted)"/,
   dsh: /"(?:turn\/start|turn\/end|step\/start|assistant\/attempt|llm\/retry|assistant\/message|compaction\/summary)"/,
   kimi: /"(?:usage\.record|agent\.turn\.(?:started|ended)|turn\.(?:prompt|ended|cancel)|prompt\.(?:aborted|completed)|context\.append_loop_event|(?:human\.)?agent\.message\.appended)"/,
-  grok: /"turn_completed"/,
+  grok: /"(?:turn_started|turn_completed|turn_cancelled|agent_message_chunk|agent_thought_chunk)"/,
   workbuddy: /"rawUsage"/,
 };
 
@@ -253,8 +253,8 @@ function scanDatabase(source, previous, emit, cutoff) {
           try { data = JSON.parse(row.data); } catch { continue; }
           // A migrated message keeps its ID. Prefer V2 on equal timestamps.
           if (!data || typeof data !== "object") continue;
-          const { role, time, status, modelID, model, providerID, tokens } = data;
-          latest.set(row.id, { ...row, data: { role, time, status, modelID, model, providerID, tokens } });
+          const { role, time, status, modelID, model, providerID, tokens, timing, durationMs, timeToFirstTokenMs, ttftMs, genDurationMs } = data;
+          latest.set(row.id, { ...row, data: { role, time, status, modelID, model, providerID, tokens, timing, durationMs, timeToFirstTokenMs, ttftMs, genDurationMs } });
         }
       }
       for (const row of latest.values()) consume(row);
@@ -279,12 +279,26 @@ function scanDatabase(source, previous, emit, cutoff) {
       marks.start = Math.min(last, running);
     } else if (agent === "mcode" && tables.includes("local_runtime_token_usage")) {
       marks.id = previous?.marks.id ?? 0;
-      const sql = "SELECT id, session_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens,"
-        + " cache_write_tokens FROM local_runtime_token_usage WHERE id > ? ORDER BY id";
+      const columns = table => new Set(db.prepare("PRAGMA table_info(" + table + ")").all().map(c => c.name));
+      const ingress = columns("local_runtime_turn_ingress");
+      const hasTurns = columns("local_runtime_token_usage").has("turn_id")
+        && ["turn_id", "session_id", "accepted_at_ms", "completed_at_ms", "status"].every(k => ingress.has(k));
+      const sql = "SELECT u.id, u.session_id, u.model, u.ts, u.input_tokens, u.output_tokens, u.reasoning_tokens,"
+        + " u.cache_read_tokens, u.cache_write_tokens"
+        + (hasTurns ? ", t.accepted_at_ms, t.completed_at_ms, t.status" : "")
+        + " FROM local_runtime_token_usage u"
+        + (hasTurns ? " LEFT JOIN local_runtime_turn_ingress t ON t.turn_id=u.turn_id AND t.session_id=u.session_id" : "")
+        + " WHERE u.id > ? ORDER BY u.id";
+      // A turn can close after its last token row, with no new usage id.
+      let pending = Infinity;
       for (const row of db.prepare(sql).iterate(marks.id)) {
         consume(row);
+        if (row.status === "accepted" && row.completed_at_ms == null && row.accepted_at_ms >= cutoff) {
+          pending = Math.min(pending, row.id - 1);
+        }
         marks.id = row.id;
       }
+      marks.id = Math.min(marks.id, pending);
     }
     const expires = Date.now() - ACTIVITY_TTL;
     for (const [key, turn] of Object.entries(state.open ?? {})) {

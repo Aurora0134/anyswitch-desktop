@@ -50,15 +50,44 @@ function elapsed(start, end) {
   return start && end ? millis(end - start) : null;
 }
 
+// Only combine measurements from the same response. Never use gaps
+// between adjacent messages (they can include tools or user input).
+function responseTiming(record, duration, firstToken) {
+  const t = record?.timing ?? record;
+  const ttftMs = millis(t?.ttftMs ?? t?.timeToFirstTokenMs ?? t?.time_to_first_token_ms ?? t?.ttft_ms ?? firstToken);
+  let durationMs = millis(t?.durationMs ?? t?.duration_ms ?? duration);
+  let genDurationMs = millis(t?.genDurationMs ?? t?.generationDurationMs ?? t?.generation_duration_ms);
+  if (ttftMs != null && durationMs != null && ttftMs > durationMs) return { durationMs };
+  if (durationMs != null && genDurationMs > durationMs) return { durationMs, ttftMs };
+  if (durationMs == null && ttftMs != null && genDurationMs != null) durationMs = ttftMs + genDurationMs;
+  if (genDurationMs == null && ttftMs != null && durationMs != null) genDurationMs = durationMs - ttftMs;
+  return { ttftMs, durationMs, genDurationMs };
+}
+
+function streamEdge(chunk, end) {
+  const at = parseTimestampMs(chunk?.time);
+  if (at) return at;
+  const start = parseTimestampMs(chunk?.time0);
+  if (!start || !Array.isArray(chunk.dt) || !chunk.dt.length) return null;
+  let t = start;
+  for (const delta of chunk.dt) {
+    if (millis(delta) == null) return null;
+    t += delta;
+    if (!end) break;
+  }
+  return t;
+}
+
 // A completed turn can span many tool calls. Attach its measurements to
 // the last usage record, never turn the whole interval into generation TPS.
-function finishTurn(state, annotate, id, duration, firstToken) {
+function finishTurn(state, annotate, id, duration, firstToken, endAt) {
   const turn = state.turn;
+  if (turn?.id && turn.id !== id) return;
   state.turn = null;
-  if (!turn?.rid || (turn.id && turn.id !== id)) return;
+  if (!turn?.rid) return;
   const ttftMs = millis(firstToken);
   const durationMs = millis(duration);
-  if (ttftMs != null || durationMs != null) annotate?.(turn.rid, { ttftMs, durationMs });
+  if (ttftMs != null || durationMs != null) annotate?.(turn.rid, { ttftMs, durationMs, endAt, turn: true });
 }
 
 // Activity is a local turn, never an inference about HTTP requests in flight.
@@ -95,11 +124,15 @@ function codex(record, state, put, annotate) {
   if (type === "event_msg") {
     trackTurn(state, timestamp, p.type === "task_started",
       p.type === "task_complete" || p.type === "turn_aborted", p.turn_id);
-    if (p.type === "task_started") state.turn = { id: p.turn_id && digest(p.turn_id) };
-    if (p.type === "turn_aborted" && (!p.turn_id || state.turn?.id === digest(p.turn_id))) state.turn = null;
+    if (p.type === "task_started") state.turn = { id: p.turn_id && digest(p.turn_id), start: ts };
+    if (p.type === "turn_aborted" && (!p.turn_id || state.turn?.id === digest(p.turn_id))) {
+      finishTurn(state, annotate, state.turn?.id, p.duration_ms ?? elapsed(state.turn?.start, ts), p.time_to_first_token_ms, ts);
+    }
   }
   if (type === "event_msg" && p.type === "task_complete") {
-    finishTurn(state, annotate, p.turn_id && digest(p.turn_id), p.duration_ms, p.time_to_first_token_ms);
+    const duration = millis(p.duration_ms) ?? elapsed(state.turn?.start, ts)
+      ?? elapsed(parseTimestampMs(p.started_at), parseTimestampMs(p.completed_at));
+    finishTurn(state, annotate, p.turn_id && digest(p.turn_id), duration, p.time_to_first_token_ms, ts);
     return;
   }
   if (type === "event_msg" && p.type === "thread_settings_applied") {
@@ -117,8 +150,8 @@ function codex(record, state, put, annotate) {
     if (state.forkTime && ts < state.forkTime) return;
     const model = label(p.model) ?? state.model;
     if (state.managed || managed(model)) return;
-    const rid = put(p.response_id || [state.thread, ts, usage], ts, model, usage, p.thread_id);
-    state.turn = { rid, id: p.turn_id ? digest(p.turn_id) : state.turn?.id };
+    const rid = put(p.response_id || [state.thread, ts, usage], ts, model, usage, p.thread_id, responseTiming(p));
+    state.turn = { rid, id: p.turn_id ? digest(p.turn_id) : state.turn?.id, start: state.turn?.start };
     return;
   }
   if (type !== "event_msg" || p.type !== "token_count" || !p.info) return;
@@ -141,7 +174,7 @@ function codex(record, state, put, annotate) {
   }
   if (!usage || paired === digest(usage.prompt, usage.completion) || (state.forkTime && ts < state.forkTime) || state.managed) return;
   const rid = put([state.thread, ts, signature], ts, p.info.model ?? state.model, usage);
-  state.turn = { rid, id: state.turn?.id };
+  state.turn = { rid, id: state.turn?.id, start: state.turn?.start };
 }
 
 function kimi(record, state, put) {
@@ -174,8 +207,8 @@ function kimi(record, state, put) {
   const managedProjection = key && state.managedSteps[key];
   if (managedProjection) delete state.managedSteps[key];
   // Kimi's stream duration excludes the wait for the first token.
-  const ttftMs = millis(meta.llmFirstTokenLatencyMs);
-  const genDurationMs = millis(meta.llmStreamDurationMs);
+  const ttftMs = millis(meta.llmFirstTokenLatencyMs) ?? millis(meta.llmServerFirstTokenMs);
+  const genDurationMs = millis(meta.llmStreamDurationMs) ?? millis(meta.llmServerDecodeMs);
   const durationMs = ttftMs != null && genDurationMs != null ? ttftMs + genDurationMs : null;
   put(id, time, model, tokens(u.inputOther, u.output, u.inputCacheRead, u.inputCacheCreation),
     null, { ttftMs, genDurationMs, durationMs }, managedProjection);
@@ -201,17 +234,29 @@ export function parseUsage(agent, r, state, emit, annotate) {
     case "kimi": return kimi(r, state, put);
     case "claude":
     case "qoder": {
-      if (agent === "claude" && r.type === "system" && r.subtype === "turn_duration") {
-        finishTurn(state, annotate, r.sessionId && digest(r.sessionId), r.durationMs);
+      if (r.type === "api-request" && r.id) {
+        state.request = { key: digest(r.id), start: parseTimestampMs(r.timestamp) };
         return;
       }
-      if (agent === "claude" && r.type === "user") state.turn = null;
+      if (r.type === "system" && r.subtype === "turn_duration") {
+        finishTurn(state, annotate, r.sessionId && digest(r.sessionId), r.durationMs, r.timeToFirstTokenMs, parseTimestampMs(r.timestamp));
+        return;
+      }
+      if (r.type === "user") {
+        state.turn = null;
+        state.request = null;
+      }
       const m = r.message;
       const u = m?.usage;
       if (r.type !== "assistant" || r.isApiErrorMessage || !u || m.model === "<synthetic>") return;
+      const end = parseTimestampMs(r.timestamp);
+      const start = r.requestRef && state.request?.key === digest(r.requestRef) ? state.request.start : null;
+      const timing = responseTiming(m.timing ?? r.timing ?? m);
+      timing.durationMs ??= elapsed(start, end);
+      if (timing.durationMs != null) timing.endAt = end;
       const rid = put(m.id || r.requestId || r.uuid, r.timestamp, m.model,
-        tokens(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens), r.sessionId);
-      if (agent === "claude") state.turn = { rid, id: r.sessionId && digest(r.sessionId) };
+        tokens(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens), r.sessionId, timing);
+      state.turn = { rid, id: r.sessionId && digest(r.sessionId) };
       break;
     }
     case "pi": {
@@ -221,7 +266,7 @@ export function parseUsage(agent, r, state, emit, annotate) {
       const u = m?.usage;
       if (!u || managedProvider(m.provider) || m.stopReason === "aborted") return;
       put(m.responseId || r.id, r.timestamp ?? m.timestamp, m.responseModel ?? m.model,
-        tokens(u.input, u.output, u.cacheRead, u.cacheWrite, true, u.totalTokens));
+        tokens(u.input, u.output, u.cacheRead, u.cacheWrite, true, u.totalTokens), null, responseTiming(m));
       break;
     }
     case "workbuddy": {
@@ -232,7 +277,7 @@ export function parseUsage(agent, r, state, emit, annotate) {
       const cached = cacheFields.find(n => n > 0) ?? cacheFields.find(n => n === 0);
       put(r.id || data.messageId, r.timestamp, data.model || data.requestModelId,
         tokens(u.prompt_tokens ?? u.input_tokens, u.completion_tokens ?? u.output_tokens,
-          cached, u.cache_creation_input_tokens, u.prompt_tokens == null, u.total_tokens), r.sessionId);
+          cached, u.cache_creation_input_tokens, u.prompt_tokens == null, u.total_tokens), r.sessionId, responseTiming(data));
       break;
     }
     case "dsh": {
@@ -247,11 +292,14 @@ export function parseUsage(agent, r, state, emit, annotate) {
       const source = d.message?.source ?? d;
       if (managedProvider(source.provider)) return;
       let timing;
-      if (r.type === "assistant/message" && Array.isArray(d.stream)) {
+      if (r.type === "assistant/message") {
         const start = state.step && state.step.turn === d.turn && state.step.step === d.step ? state.step.start : null;
-        const first = parseTimestampMs(d.stream[0]?.time);
-        const last = parseTimestampMs(d.stream.at(-1)?.time);
-        timing = { ttftMs: elapsed(start, first), genDurationMs: elapsed(first, last), durationMs: elapsed(start, last) };
+        const stream = Array.isArray(d.stream) ? d.stream : [];
+        const first = streamEdge(stream[0], false);
+        const last = streamEdge(stream.at(-1), true);
+        const end = last ?? parseTimestampMs(r.time);
+        timing = { ttftMs: elapsed(start, first), genDurationMs: elapsed(first, last), durationMs: elapsed(start, end) };
+        if (timing.durationMs != null) timing.endAt = end;
         state.step = null;
       }
       put(d.message?.id || d.compactionId, r.time, source.model,
@@ -260,14 +308,33 @@ export function parseUsage(agent, r, state, emit, annotate) {
     }
     case "grok": {
       const update = r.params?.update;
-      const u = update?.usage;
-      if (update?.sessionUpdate !== "turn_completed" || !u) return;
+      if (!update) return;
+      const at = parseTimestampMs(r.timestamp ?? update.ts ?? update.timestamp);
+      const id = update.prompt_id && digest(update.prompt_id);
+      if (update.sessionUpdate === "turn_started") {
+        state.turn = { id, start: at };
+        return;
+      }
+      const turn = !id || !state.turn?.id || id === state.turn.id ? state.turn : null;
+      if (turn && ["agent_message_chunk", "agent_thought_chunk"].includes(update.sessionUpdate)) {
+        turn.first ??= at;
+      }
+      if (!["turn_completed", "turn_cancelled"].includes(update.sessionUpdate)) return;
+      if (turn) state.turn = null;
+      const u = update.usage;
+      if (update.sessionUpdate !== "turn_completed" || !u) return;
+      let timing = {
+        durationMs: millis(update.durationMs ?? u.durationMs) ?? elapsed(turn?.start, at),
+        ttftMs: millis(update.timeToFirstTokenMs) ?? elapsed(turn?.start, turn?.first),
+      };
       const models = Object.entries(u.modelUsage ?? {});
       if (!models.length) models.push([null, u]);
       for (const [model, item] of models) {
         if (!item) continue;
-        put([state.thread, update.prompt_id || r.timestamp, model], r.timestamp, model,
-          tokens(item.inputTokens, item.outputTokens, item.cachedReadTokens, 0, false, item.totalTokens));
+        const rid = put([state.thread, update.prompt_id || r.timestamp || at, model], at, model,
+          tokens(item.inputTokens, item.outputTokens, item.cachedReadTokens, 0, false, item.totalTokens),
+          null, timing);
+        if (rid) timing = null;
       }
       break;
     }
@@ -290,7 +357,8 @@ export function parseUsage(agent, r, state, emit, annotate) {
         : (r.type ?? m.role) !== "assistant" || !m.time?.completed) return;
       put(r.id, m.time?.completed ?? m.time?.created ?? r.time_created, m.modelID ?? m.model?.id ?? m.model,
         tokens(u.input, count(u.output) + count(u.reasoning), u.cache?.read, u.cache?.write), r.session_id,
-        { durationMs: elapsed(parseTimestampMs(m.time?.created), parseTimestampMs(m.time?.completed)) });
+        responseTiming(m, elapsed(parseTimestampMs(m.time?.created), parseTimestampMs(m.time?.completed)),
+          elapsed(parseTimestampMs(m.time?.created), parseTimestampMs(m.time?.firstToken))));
       break;
     }
     case "zcode": {
@@ -313,8 +381,10 @@ export function parseUsage(agent, r, state, emit, annotate) {
     }
     case "mcode": {
       if (managed(r.model)) return;
+      const durationMs = elapsed(millis(r.accepted_at_ms), millis(r.completed_at_ms));
       put(r.id, r.ts, label(r.model)?.replace(/^[^/]+\//, ""),
-        tokens(r.input_tokens, count(r.output_tokens) + count(r.reasoning_tokens), r.cache_read_tokens, r.cache_write_tokens), r.session_id);
+        tokens(r.input_tokens, count(r.output_tokens) + count(r.reasoning_tokens), r.cache_read_tokens, r.cache_write_tokens), r.session_id,
+        durationMs == null ? null : { durationMs, endAt: r.completed_at_ms, turn: true });
       break;
     }
   }

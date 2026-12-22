@@ -1415,14 +1415,10 @@ export function createPanelRouter({
     const choices = modelTakeoverStatus();
     return agents.map(agent => {
       if (agent.status !== "running") return agent;
-      let directMetrics = sessionUsage.boardMetrics(agent.id, agent.runStartedAt);
-      if (!directMetrics) return agent;
       // Unlabelled turn markers can also be written by managed clients.
-      if (directMetrics.working && (choices?.[agent.id] !== false || protectedIds?.includes(agent.id))) {
-        if (!directMetrics.recordCount) return agent;
-        directMetrics = { ...directMetrics, working: false,
-          instances: directMetrics.instances.map(row => ({ ...row, working: false })) };
-      }
+      const allowActivity = choices?.[agent.id] === false && !protectedIds?.includes(agent.id);
+      const directMetrics = sessionUsage.boardMetrics(agent.id, agent.runStartedAt, allowActivity);
+      if (!directMetrics) return agent;
       return { ...agent, directMetrics };
     });
   }

@@ -9,51 +9,64 @@ function cacheRate(sample) {
   return sample.cached == null ? null : sampleCacheHitRate(sample);
 }
 
-function terminalSnapshot(samples, sinceMs) {
+function usageSnapshot(samples, sinceMs, board = false, liveStart = Infinity) {
   const last = samples.at(-1);
   if (!last) return null;
-  const turn = last.agentId === "codex" || last.agentId === "claude";
+  const turn = !board && (last.agentId === "codex" || last.agentId === "claude");
   const tokens = { prompt: 0, completion: 0, cached: 0 };
+  // Turn end events can be later than the response carrying their usage.
+  const timed = board ? samples.slice().sort((a, b) => (a.endAt ?? a.ts) - (b.endAt ?? b.ts)) : samples;
   let workMs = null;
   // Walk backwards by end time to count overlapping work just once.
-  let boundary = Infinity;
+  let boundary = liveStart;
   for (let i = samples.length - 1; i >= 0; i--) {
-    const s = samples[i];
+    const s = timed[i];
     tokens.prompt += s.prompt;
     tokens.completion += s.completion;
     if (s.cached == null) tokens.cached = null;
     else if (tokens.cached != null) tokens.cached += s.cached;
     if (turn || s.durationMs == null) continue;
-    const start = Math.max(sinceMs, s.ts - s.durationMs);
-    workMs = (workMs ?? 0) + Math.max(0, Math.min(s.ts, boundary) - start);
+    const end = s.endAt ?? s.ts;
+    const start = Math.max(sinceMs, end - s.durationMs);
+    workMs = (workMs ?? 0) + Math.max(0, Math.min(end, boundary) - start);
     boundary = Math.min(boundary, start);
   }
   const recent = samples.slice(-DEFAULT_SPARK_WINDOW_POINTS);
+  // Timing fields can be sparse. Only measured samples enter each window.
+  const latency = (board ? timed : recent).filter(s => s.ttftMs > 0).slice(-DEFAULT_SPARK_WINDOW_POINTS);
+  const speed = board ? samples.filter(s => sampleTps(s) != null) : samples;
   return {
     lastAt: last.ts, model: last.model === "未知模型" ? null : last.model,
-    ttftMs: last.ttftMs, tps: windowTps(samples), cacheHitRate: cacheRate(last),
+    ttftMs: board ? latency.at(-1)?.ttftMs ?? null : last.ttftMs,
+    tps: windowTps(speed), cacheHitRate: cacheRate(last),
     workMs: turn ? last.durationMs : workMs, turn, tokens,
     requestCount: last.group ? null : samples.length,
     sparkHistory: {
-      ttft: recent.filter(s => s.ttftMs != null).map(s => Number((s.ttftMs / 1000).toFixed(2))),
-      tps: recent.map(sampleTps).filter(n => n != null),
+      ttft: latency.map(s => Number((s.ttftMs / 1000).toFixed(2))),
+      tps: speed.slice(-DEFAULT_SPARK_WINDOW_POINTS).map(sampleTps).filter(n => n != null),
       cache: recent.map(cacheRate).filter(n => n != null),
     },
   };
 }
 
-// Use the same samples as the terminal. A whole turn's duration is not
-// request busy time, and must not become a generation-speed measurement.
-function boardRow(samples, sinceMs) {
-  const m = terminalSnapshot(samples, sinceMs);
-  if (m.turn) m.sparkHistory.ttft = [];
+// TTFT and wall time may come from a completed turn. Only a measured
+// generation window for the same output tokens can supply TPS.
+function boardRow(samples, sinceMs, turns) {
+  const liveStart = turns.reduce((at, t) => t.timed ? Math.min(at, t.start) : at, Infinity);
+  const m = usageSnapshot(samples, sinceMs, true, liveStart);
   return {
+    direct: true, liveStart, working: turns.length > 0,
     group: !!samples.at(-1).group,
     requests: samples.length, tokens: m.tokens, lastSeen: m.lastAt,
     cacheHitRate: m.cacheHitRate, sparkHistory: m.sparkHistory,
-    lastTtftMs: m.turn ? null : m.ttftMs, ttftColor: getTtftColor(m.ttftMs),
-    tps: m.tps, activeDurationMs: m.turn ? null : m.workMs,
+    lastTtftMs: m.ttftMs, ttftColor: getTtftColor(m.ttftMs),
+    tps: m.tps, activeDurationMs: m.workMs,
   };
+}
+
+function liveRow({ liveStart, ...row }, now) {
+  if (Number.isFinite(liveStart)) row.activeDurationMs = (row.activeDurationMs ?? 0) + Math.max(0, now - liveStart);
+  return row;
 }
 
 // Only the resident panel starts a worker. Terminal samples are a separate
@@ -128,14 +141,16 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
     },
     // Share the reconciled rows with Stats. Cache by run boundary, not by
     // process count or takeover preference (both can change during a run).
-    boardMetrics(agentId, sinceMs) {
+    boardMetrics(agentId, sinceMs, allowActivity = true) {
       if (!agentId || !Number.isFinite(sinceMs) || sinceMs <= 0) return null;
       // Expire abandoned turns even if the file never changes again.
       const now = Date.now();
-      const turns = activity.filter(t => t.agentId === agentId && t.start >= sinceMs
+      const turns = activity.filter(t => allowActivity && t.agentId === agentId && t.start >= sinceMs
         && t.last <= now + 60_000 && t.last >= now - ACTIVITY_TTL);
       const prefix = agentId + ":";
-      if (board.get(agentId)?.sinceMs !== sinceMs) {
+      const turnKey = JSON.stringify(turns.map(t => [t.start, t.session, t.timed]));
+      const cached = board.get(agentId);
+      if (cached?.sinceMs !== sinceMs || cached.turnKey !== turnKey) {
         const from = dayKey(sinceMs);
         const groups = new Map();
         const samples = [];
@@ -157,23 +172,24 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         samples.sort((a, b) => a.ts - b.ts);
         const last = samples.at(-1);
         const value = last && {
-          ...boardRow(samples, sinceMs), lastAt: last.ts, model: last.model,
+          ...boardRow(samples, sinceMs, turns), lastAt: last.ts, model: last.model,
           recordCount: samples.length,
         };
         const instances = [];
         for (const [key, rows] of groups) {
-          if (rows.at(-1).ts < now - ACTIVITY_TTL) continue;
-          instances.push({ key, row: { ...boardRow(rows, sinceMs),
-            id: "direct-" + digest(key, sinceMs), firstSeen: rows[0].ts } });
+          const active = turns.filter(t => prefix + t.session === key);
+          if (!active.length && rows.at(-1).ts < now - ACTIVITY_TTL) continue;
+          instances.push({ ...boardRow(rows, sinceMs, active),
+            id: "direct-" + digest(key, sinceMs), firstSeen: rows[0].ts });
         }
-        board.set(agentId, { sinceMs, value, instances });
+        board.set(agentId, { sinceMs, turnKey, value, instances });
       }
       const { value, instances } = board.get(agentId);
       if (!value && !turns.length) return null;
       return {
-        ...value, working: turns.length > 0,
-        instances: instances.filter(({ row }) => row.lastSeen >= now - ACTIVITY_TTL)
-          .map(({ key, row }) => ({ ...row, working: turns.some(t => prefix + t.session === key) })),
+        ...(value ? liveRow(value, now) : { working: true }),
+        instances: instances.filter(row => row.working || row.lastSeen >= now - ACTIVITY_TTL)
+          .map(row => liveRow(row, now)),
       };
     },
     terminalMetrics(agentId, conversationId, sinceMs) {
@@ -190,7 +206,7 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
           if (row.ts >= sinceMs) samples.push({ ...row, ...ref });
         }
       }
-      const value = terminalSnapshot(samples, sinceMs);
+      const value = usageSnapshot(samples, sinceMs);
       snapshots.set(key, { sinceMs, value });
       return value;
     },
