@@ -1757,16 +1757,17 @@
   .main-col { container: endpoints / inline-size; }
   @container endpoints (width < 700px) {
     .telemetry-grid, .instance-telemetry-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    /* 中等宽度按内容折行，给长模型名和多枚徽标留出整行。 */
+    .agent-top-bar { flex-wrap: wrap; }
+    .agent-actions { margin-inline-start: auto; max-width: 100%; }
+  }
+  @container endpoints (width < 520px) {
     /* 窄卡的品牌和模式开关保留在首行，模型徽标与展开按钮另起一行。 */
     .agent-top-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
     .agent-actions { display: contents; }
     .agent-actions .agent-mode { grid-area: 1 / 2; }
     .agent-actions .agent-detail-fold { justify-self: end; }
     .agent-headings h3 { overflow-wrap: anywhere; }
-    .session-row { flex-wrap: wrap; }
-    .session-main, .session-tags-line { width: 100%; min-width: 0; }
-    .session-tokens-line { overflow-wrap: anywhere; }
-    .session-tags-line { flex-wrap: wrap; }
   }
   @container endpoints (width < 360px) {
     .telemetry-grid, .instance-telemetry-grid { grid-template-columns: minmax(0, 1fr); }
@@ -1819,7 +1820,7 @@
     overflow: hidden;
   }
   .session-row {
-    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px;
     padding: 10px 14px; border-top: 1px solid var(--divider); font-size: 12px;
   }
   .session-row:first-child { border-top: none; }
