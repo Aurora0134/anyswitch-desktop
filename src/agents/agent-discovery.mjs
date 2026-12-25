@@ -1,5 +1,5 @@
 import { join, isAbsolute, basename, delimiter } from "node:path";
-import { existsSync, readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, statSync, openSync, readSync, closeSync } from "node:fs";
 
 function absoluteOverride(base, key) {
   const override = base[key];
@@ -139,6 +139,71 @@ export function resolveCodexExecutable(base = process.env, io = { readdirSync, e
   }
   candidates.sort((a, b) => io.statSync(b).mtimeMs - io.statSync(a).mtimeMs);
   return candidates[0];
+}
+
+// Codex 的 Microsoft Store（MSIX）桌面形态在包内自带一份 CLI 副本：
+//   <包根>\app\resources\codex.exe
+// Store-only 机器没有 %LOCALAPPDATA%\OpenAI\Codex\bin，不能靠 resolveCodexExecutable
+// 的 CLI 落点判断在装。包根从执行别名反推：%LOCALAPPDATA%\Microsoft\WindowsApps\
+// OpenAI.Codex_<pfn>\<别名>.exe 是指向 <包根>\app\... 的符号链接。只读文件系统，
+// 不 spawn PowerShell——同步闸门在每次 store 变更后都会调用。只用于安装判定，
+// 不作为 CLI 执行体：别名的命令行启动行为未经证实，CLI 解析保持原样。
+export function resolveCodexStoreDesktopExecutable(
+  base = process.env,
+  io = { readdirSync, readlinkSync, statSync },
+) {
+  const local = base.LOCALAPPDATA ?? join(base.USERPROFILE ?? "", "AppData", "Local");
+  const aliasRoot = join(local, "Microsoft", "WindowsApps");
+  let entries;
+  try {
+    entries = io.readdirSync(aliasRoot);
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error?.code)) return null;
+    throw error;
+  }
+  const candidates = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    if (!/^OpenAI\.Codex_[a-z0-9]+$/i.test(entry)) continue;
+    const aliasDir = join(aliasRoot, entry);
+    let links;
+    try {
+      links = io.readdirSync(aliasDir);
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error?.code)) continue;
+      throw error;
+    }
+    for (const link of links) {
+      if (!/\.exe$/i.test(link)) continue;
+      let target;
+      try {
+        target = io.readlinkSync(join(aliasDir, link));
+      } catch (error) {
+        // 别名目录里不全是符号链接；不是链接的条目直接略过，其余异常照常上抛。
+        if (!["EINVAL", "ENOENT", "ENOTDIR"].includes(error?.code)) throw error;
+        continue;
+      }
+      if (target.startsWith("\\\\?\\")) target = target.slice(4);
+      const absoluteTarget = isAbsolute(target) ? target : join(aliasDir, target);
+      const match = /^(.*[\\/]WindowsApps[\\/]OpenAI\.Codex_[^\\/]+)[\\/]app[\\/]/i.exec(absoluteTarget);
+      if (!match) continue;
+      const executable = join(match[1], "app", "resources", "codex.exe");
+      if (seen.has(executable)) continue;
+      let stats;
+      try {
+        stats = io.statSync(executable);
+      } catch (error) {
+        // 该包没有可用的内置副本，继续找下一个候选；其余异常让安装判定走 uncertain。
+        if (!["ENOENT", "ENOTDIR"].includes(error?.code)) throw error;
+        continue;
+      }
+      if (!stats.isFile()) continue;
+      seen.add(executable);
+      candidates.push({ executable, mtimeMs: stats.mtimeMs });
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.executable ?? null;
 }
 
 // opencode 的包名与目录布局由上游发包决定：1.x 是 opencode-ai 加 opencode-windows-*，
@@ -500,10 +565,11 @@ export function resolveMcodeDesktopExecutable(base = process.env) {
 // agent-sync 闸门的安装形态表：每端点「任意一份形态在盘就算在装」的解析器清单。
 // 与 environment-service 的 CLIENTS 接线是同一批形态的两侧消费，改端点形态时
 // 两侧同步动；端点覆盖面由 agent-discovery.test.mjs 与 AGENT_ENDPOINTS 互钉。
-// 表里只收纯路径形态：codex 的 Store MSIX 桌面形态要靠 PowerShell 查询，不进
-// 本表——同步子进程 store 一变就跑，spawn 探测会把探测进程喂进 relay 扫描
-// （qoder 幽灵卡的病根）；codex 桌面版自带 CLI 副本落 %LOCALAPPDATA%\OpenAI\Codex\bin，
-// resolveCodexExecutable 的原生分支已覆盖桌面-only 机器，无需求助 MSIX。
+// 表里只收纯路径/文件系统形态：codex 的 Store MSIX 桌面形态不进
+// environment-service 的 PowerShell 查询，而由 resolveCodexStoreDesktopExecutable
+// 读执行别名链接目标定位包内的 app\resources\codex.exe——同步子进程 store 一变
+// 就跑，spawn 探测会把探测进程喂进 relay 扫描（qoder 幽灵卡的病根）。
+// resolveCodexExecutable 保持只认 npm shim 与原生 bin，CLI 执行体不因此改变。
 // claude 的同步步是 3p 配置密钥保鲜（agent-sync 第 10 步），安装判定交给
 // resolveClaudeExecutable：npm 包＋桌面托管引擎两形态都在里面，引擎扫描认
 // Claude-3p/Claude/.claude 三根，同样覆盖桌面-only 机器；MSIX 桌面形态不进表。
@@ -516,7 +582,7 @@ export const AGENT_INSTALL_FORMS = Object.freeze({
   pi: Object.freeze([resolvePiExecutable]),
   kimi: Object.freeze([resolveKimiExecutable, resolveKimiDesktopExecutable]),
   qoder: Object.freeze([resolveQoderCliExecutable, resolveQoderDesktopExecutable, resolveQoderCnCliExecutable, resolveQoderCnDesktopExecutable]),
-  codex: Object.freeze([resolveCodexExecutable]),
+  codex: Object.freeze([resolveCodexExecutable, resolveCodexStoreDesktopExecutable]),
   opencode: Object.freeze([resolveOpencodeExecutable]),
   grok: Object.freeze([resolveGrokExecutable]),
   workbuddy: Object.freeze([resolveWorkbuddyExecutable, resolveWorkbuddyDesktopExecutable]),
