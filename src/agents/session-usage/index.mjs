@@ -23,23 +23,41 @@ function relayFiles(dir, first) {
 }
 
 const WINDOW = 90_000;
-function relayIndex(day, files) {
-  const start = shift(day, 0);
-  const end = shift(day, 1);
+const MCODE_ANCHOR_VERSION = 1;
+
+function validMcodeRequest(r) {
+  return r.ok === true && Number.isSafeInteger(r.prompt) && r.prompt >= 0
+    && Number.isSafeInteger(r.completion) && r.completion >= 0 && r.prompt + r.completion > 0
+    && (r.cached == null || (Number.isSafeInteger(r.cached) && r.cached >= 0));
+}
+
+function relayIndex(start, end, files, output) {
   const buckets = new Map();
-  for (const date of [dayKey(start - 1), day, dayKey(end)]) {
+  for (let time = shift(dayKey(start), -1); time <= end; time = shift(dayKey(time), 1)) {
+    const date = dayKey(time);
     const file = files.get(date);
     if (!file) continue;
     for (const line of readFileSync(file.path, "utf8").split("\n")) {
       let r;
       try { r = JSON.parse(line); } catch { continue; }
-      if (typeof r?.agentId !== "string" || !Number.isFinite(r.ts) || r.ts < start - WINDOW || r.ts >= end + WINDOW) continue;
+      if (typeof r?.agentId !== "string" || !Number.isFinite(r.ts)) continue;
+      // MCode records request starts. A slow response may finish in the next
+      // journal file well beyond midnight, even when its start is in range.
+      const durationMs = Number.isFinite(r.durationMs) && r.durationMs > 0 ? r.durationMs : null;
+      const matchAt = r.agentId === "mcode" ? r.ts - (durationMs ?? 0) : r.ts;
+      if (matchAt < start - WINDOW || matchAt >= end + WINDOW) continue;
+      if (r.agentId === "mcode") {
+        // Failed or unattributed requests also occupy the relay's wall clock.
+        if (durationMs) output.get(dayKey(matchAt))?.relayWork.push([matchAt, r.ts]);
+        if (!validMcodeRequest(r)) continue;
+      }
       const key = r.agentId + ":" + (r.agentId === "grok" ? "*" : r.completion);
       if (!buckets.has(key)) buckets.set(key, []);
       const prefix = r.agentId + "-sess-";
       const session = typeof r.instanceId === "string" && r.instanceId.startsWith(prefix)
         ? digest(r.instanceId.slice(prefix.length)) : null;
-      buckets.get(key).push({ ts: r.ts, prompt: r.prompt, cached: r.cached, model: r.model, session });
+      const { ts, prompt, completion, cached, model, ttftMs, stream } = r;
+      buckets.get(key).push({ ts, matchAt, prompt, completion, cached, model, session, ttftMs, durationMs, stream });
     }
   }
   return buckets;
@@ -47,19 +65,13 @@ function relayIndex(day, files) {
 
 // Match individual events, never an entire thread or the current takeover
 // setting. Consume one relay observation per match, including parallel calls.
-// Session anchors (MiniMax Code managed rows) pass ignoreModel: the row carries
-// the client's own model name while the relay records the resolved wire model,
-// and the exact prompt/completion check already identifies the observation.
-function matchesRelay(row, buckets, ignoreModel = false) {
+// MCode anchors carry a client alias, not the resolved wire model.
+function* relayCandidates(row, buckets) {
   const key = row.agentId + ":" + (row.group ? "*" : row.completion);
-  const candidates = buckets.get(key);
-  if (!candidates) return false;
-  let best = -1;
-  let distance = Infinity;
-  for (let i = 0; i < candidates.length; i++) {
-    const r = candidates[i];
-    const dt = Math.abs(row.ts - r.ts);
-    if (dt > WINDOW || dt >= distance) continue;
+  for (const r of buckets.get(key) ?? []) {
+    if (r.used) continue;
+    const dt = Math.abs(row.ts - r.matchAt);
+    if (dt > WINDOW) continue;
     const sameSession = row.session && row.session === r.session;
     if (r.session && row.session && !sameSession && row.agentId !== "workbuddy") continue;
     if (row.group) {
@@ -68,15 +80,52 @@ function matchesRelay(row, buckets, ignoreModel = false) {
     } else {
       if (r.prompt !== row.prompt && r.prompt !== row.prompt - row.cached
         && r.prompt !== row.prompt + (r.cached || 0)) continue;
-      if (!sameSession && !ignoreModel && row.model && r.model && row.model !== r.model
+      if (!sameSession && !row.relayAnchor && row.model && r.model && row.model !== r.model
         && !row.model.endsWith("/" + r.model) && !row.model.endsWith("~" + r.model) && dt > 5000) continue;
     }
-    best = i;
-    distance = dt;
+    yield { row, r, dt };
   }
-  if (best < 0) return false;
-  candidates.splice(best, 1);
-  return true;
+}
+
+function matchesRelay(row, buckets) {
+  let best;
+  for (const candidate of relayCandidates(row, buckets)) {
+    if (!best || candidate.dt < best.dt) best = candidate;
+  }
+  if (!best) return null;
+  best.r.used = true;
+  return best.r;
+}
+
+// Reserve successful requests for identified anchors before ordinary
+// deduplication. A nearby direct call can have the same token counts.
+function matchAnchors(entries, buckets) {
+  const pairs = [];
+  for (const row of entries) {
+    if (row.agentId !== "mcode" || !row.relayAnchor || !row.session) continue;
+    for (const pair of relayCandidates(row, buckets)) pairs.push(pair);
+  }
+  const matches = new Map();
+  for (const { row, r } of pairs.sort((a, b) => a.dt - b.dt)) {
+    if (r.used || matches.has(row)) continue;
+    r.used = true;
+    matches.set(row, r);
+  }
+  return matches;
+}
+
+// Board-only samples carry measurements from one request, never the local
+// turn duration, instance ID or other journal metadata.
+function anchorSample(r) {
+  const { durationMs } = r;
+  const ttftMs = Number.isFinite(r.ttftMs) && r.ttftMs > 0 ? r.ttftMs : null;
+  const genDurationMs = r.stream === true && ttftMs != null && durationMs > ttftMs
+    ? durationMs - ttftMs : null;
+  return {
+    agentId: "mcode", relayAnchor: true, startAt: r.matchAt, ts: r.ts, model: r.model ?? null,
+    prompt: r.prompt, completion: r.completion, cached: r.cached ?? null,
+    ttftMs, durationMs, genDurationMs,
+  };
 }
 
 function publicRow(row) {
@@ -85,7 +134,6 @@ function publicRow(row) {
     source: "direct", providerId: "@direct", model: row.model ?? "未知模型",
     prompt: row.prompt, completion: row.completion, cached: row.cached,
     ok: null, ttftMs: null, durationMs: null, ...(row.group ? { group: true } : {}),
-    ...(row.relayAnchor ? { relayAnchor: true } : {}),
   };
 }
 
@@ -103,13 +151,19 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
   const previous = db.prepare("SELECT value FROM events WHERE rid=?");
   const write = db.prepare("INSERT OR REPLACE INTO events VALUES (?, ?, ?)");
   const byTime = db.prepare("SELECT value FROM events WHERE ts>=? AND ts<? ORDER BY ts, rid");
+  // A request can compete with an event on the other side of midnight.
+  // Join those dates before matching, including after a late local insert.
+  const nearMidnight = db.prepare("SELECT 1 FROM events WHERE ts>=? AND ts<=?"
+    + " AND json_extract(value, '$.agentId')='mcode' LIMIT 1");
+  function touchesBoundary(time) {
+    return !!nearMidnight.get(time - WINDOW, time + WINDOW);
+  }
   const published = new Map();
   let relay = new Map();
   let firstPass = true;
   let lastDay;
   const dirty = new Set();
   const active = new Map();
-  const titles = new Map();
 
   function updateActivity(source, cursor) {
     const state = cursor.state;
@@ -182,7 +236,9 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       cursors?.delete(source.key);
       // Upgrade existing DB marks once. Large, unchanged archives can
       // wait for their next write before replaying the file for timing.
-      const upgrade = cursor && !cursor.timingVersion;
+      // Older MCode marks passed managed rows without indexing them.
+      const upgrade = cursor && (!cursor.timingVersion
+        || (source.agent === "mcode" && cursor.anchorVersion !== MCODE_ANCHOR_VERSION));
       if (cursor?.revision === source.revision && !(upgrade && source.database)) {
         updateActivity(source, cursor);
         continue;
@@ -190,15 +246,11 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       db.exec("BEGIN");
       try {
         const next = readSource(source, upgrade ? null : cursor, insert, cutoff, annotate);
-        const { titles: nextTitles, ...state } = next;
-        state.timingVersion = 1;
-        if (nextTitles instanceof Map) {
-          titles.clear();
-          for (const [key, value] of nextTitles) titles.set(key, value);
-        }
-        save.run(source.key, JSON.stringify(state));
+        next.timingVersion = 1;
+        if (source.agent === "mcode") next.anchorVersion = MCODE_ANCHOR_VERSION;
+        save.run(source.key, JSON.stringify(next));
         db.exec("COMMIT");
-        updateActivity(source, state);
+        updateActivity(source, next);
         stats.scanned++;
       } catch (err) {
         db.exec("ROLLBACK");
@@ -216,7 +268,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       if (turns.every(t => t.last < time - ACTIVITY_TTL)) active.delete(key);
     }
     stats.activity = [...active.values()].flat();
-    if (changes && !dirty.size) return { changed, ...stats, titles };
+    if (changes && !dirty.size) return { changed, ...stats };
     if (firstPass) {
       for (const { ts } of db.prepare("SELECT ts FROM events").iterate()) dirty.add(dayKey(ts));
       firstPass = false;
@@ -235,50 +287,50 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       changed.push({ day, rows: [] });
       published.delete(day);
     }
+    const processed = new Set();
     for (const day of dirty) {
-      if (day < first || day > today) continue;
-      const start = shift(day, 0);
-      const end = shift(day, 1);
-      // Include events at either boundary when consuming relay matches so a
-      // single request cannot suppress a second event on the next day.
-      const entries = byTime.all(start - WINDOW, end + WINDOW);
-      if (!entries.length && !published.has(day)) continue;
-      const buckets = relayIndex(day, files);
-      const rows = [];
-      // Point into the already reconciled rows. The digest and timing stay
-      // private to the board and terminal readers, including when a late relay match
-      // causes an entire day's references to be replaced.
-      const sessions = new Map();
-      for (const { value } of entries) {
-        const row = JSON.parse(value);
-        const matched = matchesRelay(row, buckets, row.relayAnchor === true);
-        if (row.relayAnchor) {
-          // 会话锚只在中继看到这笔请求时留行：它把中继流量归到所属对话（会话
-          // 引用供看板分会话行），自身不进直连账也不进请求日志。
-          if (!matched || row.ts < start || row.ts >= end) continue;
-          const key = row.agentId + ":" + (row.session ?? "");
-          if (!sessions.has(key)) sessions.set(key, []);
-          sessions.get(key).push({ index: rows.length, relayAnchor: true, ...row.timing });
-          rows.push(publicRow(row));
-          continue;
-        }
-        if (matched || row.ts < start || row.ts >= end) continue;
+      if (day < first || day > today || processed.has(day)) continue;
+      let start = shift(day, 0);
+      let end = shift(day, 1);
+      while (start > cutoff && touchesBoundary(start)) start = shift(dayKey(start), -1);
+      while (end <= time && touchesBoundary(end)) end = shift(dayKey(end), 1);
+      const output = new Map();
+      for (let at = start; at < end; at = shift(dayKey(at), 1)) {
+        const date = dayKey(at);
+        processed.add(date);
+        output.set(date, { rows: [], sessions: new Map(), relayWork: [] });
+      }
+      const entries = byTime.all(start - WINDOW, end + WINDOW).map(({ value }) => JSON.parse(value));
+      const buckets = relayIndex(start, end, files, output);
+      const anchors = matchAnchors(entries, buckets);
+      for (const row of entries) {
+        const anchor = anchors.get(row);
+        if (row.relayAnchor && !anchor) continue;
+        if (!row.relayAnchor && matchesRelay(row, buckets)) continue;
+        const target = output.get(dayKey(anchor?.matchAt ?? row.ts));
+        if (!target) continue;
+        const { rows, sessions } = target;
+        // Keep the digest and timing private to board and terminal readers.
         if (!row.managedProjection) {
           const key = row.agentId + ":" + (row.session ?? "");
           if (!sessions.has(key)) sessions.set(key, []);
-          sessions.get(key).push({ index: rows.length, ...row.timing });
+          const ref = anchor ? { relayAnchor: true } : row.timing;
+          sessions.get(key).push({ index: rows.length, ...ref });
         }
-        rows.push(publicRow(row));
+        rows.push(anchor ? anchorSample(anchor) : publicRow(row));
       }
-      if (!rows.length && !published.has(day)) continue;
-      const signature = digest(rows, [...sessions]);
-      if (published.get(day) === signature) continue;
-      if (rows.length) published.set(day, signature);
-      else published.delete(day);
-      changed.push({ day, rows, sessions });
+      for (const [date, { rows, sessions, relayWork }] of output) {
+        const empty = !rows.length && !relayWork.length;
+        if (empty && !published.has(date)) continue;
+        const signature = digest(rows, [...sessions], relayWork);
+        if (published.get(date) === signature) continue;
+        if (empty) published.delete(date);
+        else published.set(date, signature);
+        changed.push({ day: date, rows, sessions, relayWork });
+      }
     }
     dirty.clear();
-    return { changed, ...stats, titles };
+    return { changed, ...stats };
   }
   return { sync, close: () => db.close() };
 }

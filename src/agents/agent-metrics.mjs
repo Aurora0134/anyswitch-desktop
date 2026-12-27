@@ -1156,6 +1156,20 @@ const WORKBUDDY_FAMILY_MEMBER_RE = /--type=|--daemon-app-server-entry\.js|--side
 // 开着」：--type= 辅助子进程在 GUI 退出后会短暂残留，按家族在场判定会挂出幽灵卡。
 const MCODE_IMAGE = "minimax code.exe";
 
+// 每对话引擎在父进程退出后仍可能存活。只认独立的 Node 参数，不把桌面打开的
+// 路径或引号内的文本当成参数；探针已将命令行转为小写。
+function isMcodeConversationEngine(commandLine) {
+  if (!commandLine?.includes("--input-type=module")) return false;
+  let moduleInput = false;
+  for (const [token] of commandLine.matchAll(/(?:[^\s"]+|"[^"]*")+/g)) {
+    const arg = token.replaceAll('"', "");
+    if (arg === "--") break;
+    if (arg === "--input-type=module") moduleInput = true;
+    if (arg === "--eval" || arg.startsWith("--eval=")) return moduleInput;
+  }
+  return false;
+}
+
 // 本实例的 GUI 主进程：同镜像、读得到命令行、无 `--type=`、且不是 CLI 入口。
 // 它拥有会话进程，但本身不是会话（kimi 的主进程是会话属主，这里不是）。
 function isWorkbuddyGuiMain(pid, counts) {
@@ -1556,8 +1570,8 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
   // 祖链裁决只能等 ppidByPid 收全后统一做。
   const nativePiPids = new Set();
   const piNodeCandidates = [];
-  // mcode 家族里不带 --type= 的同镜像行（每对话引擎、租约看护等）在循环里先按
-  // 主进程候选计数，循环后按父进程裁决（父行可能排在子行之后）。
+  // mcode 家族里靠参数无法排除的同镜像行先按主进程候选计数，
+  // 循环后按父进程裁决（父行可能排在子行之后）。
   const mcodeRootCandidates = [];
 
   // 本轮的 kimi 家目录口径：isKimiNode 的家目录豁免（isUnderKimiCodeHome）
@@ -1873,13 +1887,10 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
         if (pid) result.workbuddyEnginePids.add(pid);
       }
     } else if (bucket === "mcode") {
-      // MiniMax Code 官方桌面 Electron 包（'Kimi Code.exe' 同型）：一个 app 一个
-      // 家族根（桌面主进程），--type= 辅助子进程照 kimi 的口径只进家族集不计数；
-      // 不带 --type= 的同镜像子进程（每对话引擎、租约看护等）也是家族成员，循环后
-      // 按父进程裁决，只有家族根算会话。NetworkService 可持有中继连接，归属按父链
-      // 折到家族根。命令行读不出时只按连续性认（qoder 的 priorCountedIn 形态：
-      // 降级轮整轮没有命令行，凭镜像名直接计数会把辅助进程全误算成会话）。
-      if (commandLine?.includes("--type=")) {
+      // Electron 辅助与每对话引擎只进家族集，连接沿父链折到桌面主进程。
+      // 其他同镜像子进程（租约看护等）留到循环后按父进程裁决。命令行读不出时
+      // 只延续上一轮已确认的主进程，避免把辅助进程误算成会话。
+      if (commandLine?.includes("--type=") || isMcodeConversationEngine(commandLine)) {
         if (pid) {
           result.mcodePids.add(pid);
           if (/(?:^|\s)--type=utility(?:\s|$)/.test(commandLine)
@@ -6809,11 +6820,8 @@ export function createAgentMetricsCollector(options = {}) {
       }
       return !sawReadable;
     })();
-    // mcode：与 workbuddy 同一判据同一理由。家族集 mcodePids 两种行都收（桶分支
-    // 按命令行分流），--type= 辅助在 GUI 退出后会残留，当在场处理会挂出一张没有
-    // 窗口的幽灵卡；主进程形状只能靠命令行分辨——镜像对、命令行读得出、且不含
-    // --type=（mcode 本接入面仅桌面形态，家族里没有别的合法主进程形状）。整轮
-    // 命令行读不出（tasklist 兜底）时没有分辨能力，按家族在场处理。
+    // mcode：只认扫描确认的桌面主进程。辅助和每对话引擎在 GUI 退出后可能残留。
+    // 整轮命令行读不出（tasklist 兜底）时按连续性保留的家族成员判断。
     const mcodeDesktopPresent = (() => {
       const pids = procCounts.mcodePids;
       if (!(pids instanceof Set) || pids.size === 0) return false;
@@ -7301,6 +7309,8 @@ export function createAgentMetricsCollector(options = {}) {
       appAlive: mcodeDesktopPresent,
       instances: instanceSnapshots("mcode", new Map([...instanceBuckets.mcode].filter(([, row]) => !row.pendingOwner))),
     });
+    // 并发请求共享同一段忙碌时间，首个请求结束后仍沿用原起点。
+    if (mcodeState.activeWallStart !== null) mcodeAgent.metrics.activeSince = mcodeState.activeWallStart;
 
     const agents = [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent, mcodeAgent];
     for (const agent of agents) {

@@ -266,6 +266,7 @@ window.createAgentBoard = function ({
   // 偏好只影响模式按钮。仍在运行的旧进程可能继续产生真实请求。
   function generating(agent) {
     return agent.metrics?.activeRequests > 0 || agent.activeRequests > 0 ||
+      (agent.id === "mcode" && agent.inFlight?.length > 0) ||
       (agent.instances ?? agent.sessions ?? []).some(row => row.activeRequests > 0 || row.status === "active");
   }
 
@@ -288,7 +289,7 @@ window.createAgentBoard = function ({
     state.textContent = retrying ? "重试中" : active ? "生成中" : working ? "工作中" : "运行中";
     card.classList.toggle("card-collapsed", !running);
     card.classList.toggle("no-telemetry", running && !active && !retrying && !hasRequests(agent));
-    renderTelemetry(agent);
+    renderTelemetry(agent, { active, retrying });
   }
 
   function applyFrame(agents, takeoverProtected) {

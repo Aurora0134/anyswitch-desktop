@@ -9,9 +9,9 @@
 
 统计页合并中继日志与客户端会话用量。两者都保存在用户数据目录的 `usage/` 下，查询范围为含今天的 90 个本地自然日。中继继续按日写入 `requests-YYYY-MM-DD.jsonl` 和 `sessions-YYYY-MM-DD.jsonl`。面板在独立工作线程中维护 `session-usage.sqlite`，为统计页提供去重后的会话用量。虚拟终端可按当前会话补充本地指标。看板按 Agent 汇总本次运行的直连用量，与中继共用会话行、模型胶囊和全局汇总。直连会话行保留最近 5 分钟有记录的会话，较早的记录和缺少会话标识的记录仍计入全局汇总。四项指标只使用有对应测量的样本，不把轮次耗时当作逐请求耗时。状态检测、在途请求、重试和模型路由只使用中继数据。
 
-看板从当前主进程中最早的启动时间起算，有重叠的进程延续同一窗口，无法获取启动时间时从首次检测到运行起算。计数、输入、输出和缓存为窗口累计，模型、缓存命中率和活动时间取最近记录，缓存数据不完整时累计缓存显示 `-`。Grok Build 按模型汇总条数展示。Codex、DeepSeek Harness、Kimi Code 的轮次事件及 OpenCode、ZCode 的未完成记录可触发「工作中」，不推算 HTTP 在途数。结束、中断、进程退出或活动信号超过 5 分钟未更新时解除。接管和等待重启期间不据本地轮次判断忙闲。
+看板从当前主进程中最早的启动时间起算，有重叠的进程延续同一窗口，无法获取启动时间时从首次检测到运行起算。计数、输入、输出和缓存为窗口累计，模型、缓存命中率和活动时间取最近记录，缓存数据不完整时累计缓存显示 `-`。Grok Build 按模型汇总条数展示。Codex、DeepSeek Harness、Kimi Code 的轮次事件及 OpenCode、ZCode 的未完成记录可触发「工作中」，不推算 HTTP 在途数。结束、中断、进程退出或活动信号超过 5 分钟未更新时解除。接管和等待重启期间不据本地轮次改变端点状态。MiniMax Code 的行级活动见 R-30。
 
-MiniMax Code 接管时按桌面主进程识别客户端，看板实例行按对话拆分：每条有中继流量的对话一行，行名取 `local_runtime_sessions.title`（缺省按「会话 #N」）。中继按进程父链把 NetworkService 与同家族子进程的请求折到桌面主进程；`--type=` 辅助与不带 `--type=` 的同镜像子进程（每对话引擎、租约看护等）只算家族成员，不计数、不起实例行。会话行的数据来自 `local_runtime_token_usage`：经本机中继的用量行只作会话锚，与中继日志按端点、Token 数和前后 90 秒一对一配对，命中才留行；卡片请求数与 Token 以中继为准，锚行不再叠加。扫描尚未确认归属时，端点先统计请求，确认后补到实例行；还没有会话行时维持一行主进程行兜底，网络服务换进程不重置该行。
+MiniMax Code 按桌面主进程识别客户端，按对话显示会话行。中继把网络服务和同家族子进程的请求归到桌面主进程。对话引擎、辅助进程和租约看护不单独计数，网络服务换代不重置累计。会话归属与收行规则见 R-30。
 
 看板直连计时按会话或当前运行窗口计算，缺测显示 `-`。首字响应取最近一次有效测量，Codex 可取轮次结束时的 `time_to_first_token_ms`。生成速度沿用 `windowTps` 的有效采样窗，按同次响应的输出量和生成时长计算，排除首字等待。整轮包含工具执行，不能用整轮耗时折算速度。工作时长取有计时的时段并集，在运行窗口起点截断，计入可确认的在途时段。看板计时独立于统计页的中继质量指标。
 
@@ -33,11 +33,11 @@ MiniMax Code 接管时按桌面主进程识别客户端，看板实例行按对�
 | Grok Build | 普通和归档会话内每轮完成事件，按模型记一条汇总。模型缺失时使用整轮总量。 |
 | OpenCode | 只读查询 opencode.db，合并两代消息表中的已结束回复和压缩记录。 |
 | ZCode | 只读查询 model_usage，跳过运行中和已取消的请求。 |
-| MiniMax Code | 只读查询 runtime-state.sqlite 的 local_runtime_token_usage，会话标题取 local_runtime_sessions。经本机中继的用量行作会话锚，与中继日志一对一配对，账记在中继行上。 |
+| MiniMax Code | 只读查询 runtime-state.sqlite 的 local_runtime_token_usage，按需关联 local_runtime_turn_ingress，不读取会话标题。 |
 
 `src/agents/session-usage/` 下的 `sources.mjs` 定位数据源，用完整行、完整压缩帧或数据库更新时间和行号续读。`events.mjs` 把缓存命中纳入输入总量，按客户端字段定义处理推理输出。索引保留时间、端点、模型、用量、标识摘要与解析进度，文件路径、会话标识使用散列，不写对话正文、命令、工具结果或凭据。已入账记录随 90 天窗口到期清理，删除客户端会话不会同时清除用量。
 
-`index.mjs` 在同一事务内写入会话用量与读取进度。按响应或事件标识防止重复导入，跳过识别出的托管记录；MiniMax Code 的托管用量行留作会话锚，只有中继日志有对应请求时才呈现，锚行不进直连账、请求日志与日汇总。剩余记录与前后 90 秒内的中继记录按端点、会话、模型和 Token 数匹配，中继优先，每笔匹配只使用一次。Grok Build 的每轮汇总按时间和模型排除对应中继活动。中继日志变动会触发相邻日期复核。缺失唯一标识、映射模型、日志延迟和并行请求可能影响归属，直连请求数仅表示可识别的用量记录数。
+`index.mjs` 在同一事务内写入会话用量与读取进度。按响应或事件标识防止重复导入，跳过识别出的托管记录（MiniMax Code 例外见 R-30）。剩余记录与前后 90 秒内的中继记录按端点、会话、模型和 Token 数匹配，中继优先，每笔匹配只使用一次。Grok Build 的每轮汇总按时间和模型排除对应中继活动。中继日志变动会触发相邻日期复核。缺失唯一标识、映射模型、日志延迟和并行请求可能影响归属，直连请求数仅表示可识别的用量记录数。
 
 聚合：usage-stats.mjs `createUsageStats().getState({ days, source })` **只合并窗口内的日汇总**，不逐行扫日志。日汇总由 usage-rollup.mjs 维护：每个日文件折叠一次（按本地小时分桶的渠道/端点/型号 token 与请求数、TTFT 样本、TPS 分子分母、端点活动点与忙区间、当日总量），文件签名（大小/mtime）不变直接复用、变了只读新增尾巴（journal `listDayFiles` / `readDayTail`，半行不消费）；只有最近 9 天保留小时级明细，更早的只留当日总量（热力图口径）。窗口边界全部落在本地整点，所以按小时合并不丢精度。
 接口：`GET /panel/api/stats/state?days=1|7`（panel.mjs，days 经 clampStatDays 单点钳制；usage 块恒同时返回 24h+7d 双窗口，见 R-04）；请求日志子 tab：`GET /panel/api/stats/logs`（行级透传，口径见 R-23）。
@@ -189,10 +189,16 @@ TTFT 卡内榜按模型 `avg` **升序**（越快越前），并列按 key 字�
 - 锚点：panel.js `statsPhase`（idle/pending/loading/ready/error）/ `statsHintText` / `writeStatsHint` / `armStatsLoadingHint` / `showStatsLoadingNow` / `clearStatsLoadingTimer` / `STATS_LOADING_HINT_DELAY_MS = 200` / `STATS_LOADING_COPY` / `STATS_LOAD_FAILED_COPY` / `refreshStatsState` / `leaveStatsView`
 - 钉住：panel.test.mjs「五态真值表：只有 ready 才落暂无数据」「六个空态位全部经 statsHintText 收口」「refreshStatsState：仅无缓存时挂加载态…」「展示闸：200ms 内落地不画…」
 
-### R-30 MiniMax Code 实例=对话行，账记在中继
-看板实例行一条对话一行（id `mcode-sess-<会话摘要>`，行名取 `local_runtime_sessions.title`），数据来自 `local_runtime_token_usage` 的会话锚与中继日志一对一配对：托管用量行只在对应中继请求被看到时呈现，不进直连账、请求日志与日汇总；卡片请求数、Token、TTFT 与 TPS 仍以中继为准，不叠加锚行。扫描只把家族根（桌面主进程）算作会话，`--type=` 辅助与同镜像子进程只进家族集、不计数、不起实例行；mcode 也不起进程占位行（空闲时卡片走「全局汇总」伪行，首条流量到达后按对话出行）。有中继流量但还没有会话行时，回落一行主进程行。
-- 锚点：agent-metrics.mjs `mcodeFamilyAncestorPid` + mcode 家族根裁决；session-usage events.mjs `relayAnchor`；index.mjs 锚行配对；service.mjs `boardMetrics` 的 `mcode-sess-` 行与 `relayAnchored`；panel.js `boardTelemetry` 的 mcode 分支
-- 钉住：mcode-owner.test.mjs「per-conversation engine child is family, not a desktop session」「request attributed to an engine child folds to the desktop root」；mcode-sessions.test.mjs 三条
+### R-30 MiniMax Code 会话行与中继记账
+普通行按本卡显示顺序标为「会话 #N」，不展示标题或标识。直连和接管共用 `mcode-sess-<会话摘要>`，同一对话只出一行。没有请求的进程或轮次不占位。尚未建立对话归属时，近期有流量的主进程行可临时承载数据；会话全部收起后显示「全局汇总」。
+
+托管用量只提供归属。按端点、输入和输出量、请求开始时间前后 90 秒与成功的中继请求一对一配对。中继开始时间取日志结束时间减去请求耗时，缺少耗时时使用结束时间。跨日候选共同配对，按中继请求开始日归属。命中后，行内请求数、Token、首字响应、生成速度和工作时长取中继实测值；缺测留空。归属样本不进入直连统计、终端用量和请求日志。旧版读取进度按来源版本补扫一次。
+
+端点累计只加真实直连请求和 Token。混合流量的工作时长只加中继未覆盖的直连时段。中继空闲且直连记录更晚时，有效直连模型才替换中继模型与渠道；直连缺少首字响应或生成速度时，保留对应的中继测量和折线。
+
+会话连续 5 分钟没有新活动后收行，不扣减运行期累计。再次活动时恢复本次运行内的同一对话数据。近期接收且未结束的轮次、该轮新用量可使已有行显示「工作中」，不推断在途数或重试归属。中继的生成、重试和路由状态由端点保留。
+- 锚点：agent-metrics.mjs `mcodeFamilyAncestorPid`、`isMcodeConversationEngine`；session-usage/index.mjs `matchAnchors`、`MCODE_ANCHOR_VERSION`；service.mjs `boardMetrics`、`workDuration`；board.js `generating`；panel.js `boardTelemetry`、`renderInstanceRows`
+- 钉住：mcode-owner、mcode-index-upgrade、mcode-sessions、mcode-board-ui 本地回归用例
 
 ## 3. 阈值/参数镜像清单（改一处必须查另一处）
 
@@ -234,4 +240,4 @@ TTFT 卡内榜按模型 `avg` **升序**（越快越前），并列按 key 字�
 13. **请求日志页码位移**：5s 轮询下新行到达会把深页内容整体后移（OFFSET 分页固有）；已按「当前页超界一次性钳回末页」兜底空页，不防位移本身。行展开态以 `ts|providerId|model` 为键，同毫秒同渠道同模型的两行会串展开态（本地量级下近似不发生，已接受）。
 14. **面板进程重启后首次统计请求要重建**：日汇总常驻内存（不落盘），进程起来后第一次 `getState` 要把 90 天日志折一遍（本机 70 MB / 28 万行量级约 1–1.5 秒），之后每次调用只付窗口合并的几十毫秒。热态调用不受影响；若哪天嫌这次冷建慢，落盘成 sidecar 是另一笔改动（需带格式版本与清理）。
 15. **日汇总只保留 9 天小时级明细**（`DETAIL_DAYS`）：更早的日文件只留当日总量。当前 days 仅 1|7，窗口最远 8 个日历日，余量 1 天；若将来放开更长的窗口，必须同步调大该常量，否则长窗口的趋势/TTFT 会只剩热力图口径的当日总量、明细缺失。
-16. **MiniMax Code 会话行是启发式归属**：会话锚按端点、Token 数与 ±90 秒窗口配对中继请求，同一端点同一时刻出现 Token 完全相同的并发请求时可能错配；失败、重试与取消没有本地用量行，只进卡片端点总数、不进会话行，会话行合计因此可能略小于端点总数。对话改名后行名随下一次扫描更新。
+16. **MiniMax Code 会话归属**：并发请求用量相同且时间接近时可能错配。缺少标识或用量、未成功配对的请求无法拆到对话行。已收行的对话只留在运行期累计中，可见行之和不代表端点总量。

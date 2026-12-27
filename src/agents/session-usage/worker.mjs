@@ -21,22 +21,20 @@ const refreshWatches = watchSources(roots, (agent, path) => {
 });
 
 let activityKey;
-let titlesKey;
 function publish(batch) {
-  const { changed, errors, activity, titles } = index.sync(batch);
+  const { changed, errors, activity } = index.sync(batch);
   const key = JSON.stringify(activity);
-  const nextTitlesKey = JSON.stringify([...(titles ?? [])]);
-  if (batch && !changed.length && !errors && activityKey === key && titlesKey === nextTitlesKey) return;
+  if (batch && !changed.length && !errors && activityKey === key) return;
   activityKey = key;
-  titlesKey = nextTitlesKey;
   const cutoff = detailCutoff(dayKey(Date.now()));
   for (const day of changed) {
     day.fold = createRequestFold();
     // 会话锚与中继日志是同一笔流量：聚合只吃非锚行，锚行只作看板会话视图。
-    foldRequestRows(day.fold, day.rows.filter(row => !row.relayAnchor));
+    day.directRows = day.rows.filter(row => !row.relayAnchor);
+    foldRequestRows(day.fold, day.directRows);
     if (day.day < cutoff) trimRequestDetail(day.fold);
   }
-  parentPort.postMessage({ changed, errors, cutoff, activity, titles, incremental: !!batch });
+  parentPort.postMessage({ changed, errors, cutoff, activity, incremental: !!batch });
 }
 
 parentPort.on("message", () => {

@@ -1418,7 +1418,7 @@ export function createPanelRouter({
       if (agent.status !== "running") return agent;
       // Unlabelled turn markers can also be written by managed clients.
       const allowActivity = choices?.[agent.id] === false && !protectedIds?.includes(agent.id);
-      const directMetrics = sessionUsage.boardMetrics(agent.id, agent.runStartedAt, allowActivity);
+      const directMetrics = sessionUsage.boardMetrics(agent.id, agent.runStartedAt, allowActivity, agent.metrics?.activeSince);
       if (!directMetrics) return agent;
       return { ...agent, directMetrics };
     });
@@ -3920,10 +3920,7 @@ export function createPanelRouter({
           };
           const result = usageJournalLazy().readRequestsLog({
             ...selection,
-            // 会话锚行与中继日志是同一笔请求，日志表里只留中继那一行。
-            directRows: sessionUsage && source !== "relay"
-              ? sessionUsage.rows(dayKey(fromTs), dayKey(toTs - 1)).map(dayRows => dayRows.filter(row => !row.relayAnchor))
-              : [],
+            directRows: sessionUsage && source !== "relay" ? sessionUsage.rows(dayKey(fromTs), dayKey(toTs - 1)) : [],
             fromDay: dayKey(fromTs),
             toDay: dayKey(toTs - 1),
             fromTs,

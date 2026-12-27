@@ -795,6 +795,13 @@ async function api(method, path, body, signal) {
     }
   }
 
+  // 主进程可长驻。已有会话行，或中继会话已收起时，不再用进程代替对话。
+  function mcodeFallbackRows(agent) {
+    if (agent.directMetrics?.instances?.length || agent.directMetrics?.relayAnchored > 0) return [];
+    const cutoff = Date.now() - 5 * 60_000;
+    return (agent.instances || []).filter(row => row.requests > 0 && row.lastSeen >= cutoff);
+  }
+
   // 含陈旧行时把分钟桶混入指纹，「X 前」标注至多每分钟重渲染刷新一次。
   function agentStaleTick(agent) {
     const now = Date.now();
@@ -814,7 +821,8 @@ async function api(method, path, body, signal) {
   function renderIfChanged(agent) {
     const { id } = agent;
     const fp = routeChainsVer + "/" + msModelsCacheVer
-      + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "/" + flightTargets.has(id) + "|" + JSON.stringify(agent);
+      + "/" + sparkWindowPoints + "/" + agentStaleTick(agent) + "/" + flightTargets.has(id)
+      + (id === "mcode" ? "/" + mcodeFallbackRows(agent).length : "") + "|" + JSON.stringify(agent);
     if (agentRenderFp[id] === fp) return;
     agentBoard.renderCard(agent);
     agentRenderFp[id] = fp;
@@ -1278,7 +1286,7 @@ async function api(method, path, body, signal) {
   // showSurface：行上贴一枚 `inst.surface` 徽标。行号只能表达「第几行」，
   // 表达不了「这一行是哪个界面」——DSH 的 web 与每个 TUI 终端同属一个端点 id，
   // 徽标取后端从进程命令行读出的 profile 显示名，读不出就不贴（不猜）。
-  function renderInstanceRows({ prefix, listEl, instances, aggregateFallback, showSurface = false }) {
+  function renderInstanceRows({ prefix, listEl, instances, aggregateFallback, showSurface = false, unattributedBusy = false }) {
     if (!listEl) return;
     const list = (Array.isArray(instances) && instances.length > 0)
       ? instances
@@ -1311,19 +1319,16 @@ async function api(method, path, body, signal) {
       // 编号按本卡行显示顺序 1 起，纯渲染时按 idx 派生，不持久化；
       // 伪「全局汇总」行（__aggregate__）不是实例，不编号、不挂生成中/待命状态徽标。
       const isAggregate = iid === "__aggregate__";
-      // 直连会话行带标题时显示标题（MiniMax Code 的对话标题），其余维持序号。
-      const rowTitle = isAggregate ? escapeHtml(inst.title || iid)
-        : (inst.direct && typeof inst.title === "string" && inst.title !== ""
-          ? escapeHtml(inst.title.length > 26 ? inst.title.slice(0, 25) + "…" : inst.title)
-          : "会话 #" + (idx + 1));
+      const rowTitle = isAggregate ? escapeHtml(inst.title || iid) : "会话 #" + (idx + 1);
       const surfaceBadge = !isAggregate && showSurface && inst.surface
         ? `<span class="badge badge-neutral">${escapeHtml(String(inst.surface))}</span>`
         : "";
-      const stateBadge = isAggregate || (list.length === 1 && (isAct || inst.working || rowRetryingCount(inst))) ? "" : ((b) => `<span class="${b.cls}">${b.text}</span>`)(
-        // 行级三态：退避重试中的行转黄（retryingRequests 由 relay 在
-        // recordRetry 置位、真内容落地清零）；其余两态维持原口径。
-        retryingBadgeState(rowRetryingCount(inst) > 0, isAct, inst.working)
-      );
+      // 无法定位到对话的在途和重试只在卡头显示；行内仍可显示已确认的工作状态。
+      const retrying = rowRetryingCount(inst) > 0;
+      const hideState = isAggregate || (prefix === "mcode" ? unattributedBusy && !inst.working
+        : list.length === 1 && (isAct || inst.working || retrying));
+      const badge = retryingBadgeState(!unattributedBusy && retrying, !unattributedBusy && isAct, inst.working);
+      const stateBadge = hideState ? "" : `<span class="${badge.cls}">${badge.text}</span>`;
       const row = document.createElement("div");
       row.className = "session-row";
       row.dataset.instanceId = iid;
@@ -1538,7 +1543,9 @@ async function api(method, path, body, signal) {
       if (!agent.inFlight?.length) continue;
       const targets = [];
       const sessions = new Map();
-      (agent.instances ?? agent.sessions ?? []).forEach((s, i) => {
+      // MCode 在途请求只关联进程，不能用进程序号标注对话。
+      const rows = agent.id === "mcode" ? [] : (agent.instances ?? agent.sessions ?? []);
+      rows.forEach((s, i) => {
         sessions.set(s.id, i + 1);
         for (const pid of s.memberPids ?? []) sessions.set(agent.id + "-" + pid, i + 1);
       });
@@ -1915,58 +1922,62 @@ async function api(method, path, body, signal) {
     timeEl.textContent = latest.time ? new Date(latest.time).toLocaleTimeString() : "刚刚";
   }
 
+  function activeRelayRow(row) {
+    return row.activeRequests > 0 || row.status === "active";
+  }
+
   // 共用实例行和汇总。Claude 从会话合账，Qoder 有端点级指标，沿用各自的渲染。
   // Project local samples into the existing card only. Never mutate the
   // relay snapshot used for terminal attribution, flights or routing.
-  function boardTelemetry(agent) {
+  function boardTelemetry(agent, relayState) {
     const direct = agent.directMetrics;
-    if (!direct?.recordCount) return agent;
+    const mcode = agent.id === "mcode";
+    if (!mcode && !direct?.recordCount) return agent;
     const relayRows = agent.instances ?? (agent.id === "claude" ? agent.sessions : []) ?? [];
     const relay = agent.id === "claude" ? claudeAggregateMetrics(relayRows, agent.retiredMetrics) : agent.metrics || {};
     const lastSeen = relay.lastSeen ?? agent.sessions?.[0]?.lastSeen ?? 0;
-    const busy = relay.activeRequests || relayRows.some(r => r.activeRequests || r.status === "active") || endpointRetrying(agent);
-    // MiniMax Code 的会话锚与中继日志是同一笔流量：会话行只作按对话的视图，
-    // 卡片总数、Token 与耗时仍以中继为准，不把锚行再加一遍。
-    const anchored = direct.relayAnchored || 0;
-    const directCount = Math.max(0, direct.recordCount - anchored);
-    const anchorTokens = direct.anchorTokens || {};
-    const ownTokens = {
-      prompt: Math.max(0, direct.tokens.prompt - (anchorTokens.prompt || 0)),
-      completion: Math.max(0, direct.tokens.completion - (anchorTokens.completion || 0)),
-      cached: direct.tokens.cached == null ? null
-        : Math.max(0, direct.tokens.cached - (anchorTokens.cached || 0)),
-    };
-    const latest = !busy && directCount > 0 && direct.lastAt >= lastSeen;
+    const busy = relayState.retrying || (mcode ? relayState.active : relay.activeRequests || relayRows.some(activeRelayRow));
+    const rows = mcode ? mcodeFallbackRows(agent) : (relay.totalRequests || busy ? relayRows : []);
+    const instances = [...rows, ...(direct?.instances || [])];
+    if (!direct?.recordCount) return { ...agent, instances };
+
+    // 顶层直连样本已排除中继锚。MCode 同时完成时保留中继的渠道和计时。
+    const latest = !busy && (mcode ? direct.lastAt > lastSeen : direct.lastAt >= lastSeen);
+    // 直连可有新模型而没有请求计时。数值、灯色和折线取同一个有测量的来源。
+    const mixed = mcode && relay.totalRequests > 0;
+    const latestModel = latest && (!mixed || (direct.model && direct.model !== "未知模型"));
+    const latency = mixed && direct.lastTtftMs == null ? relay : direct;
+    const speed = mixed && direct.tps == null ? relay : direct;
     const tokens = relay.tokens ?? {};
     const metrics = {
       ...relay,
       ...(latest ? {
-        direct: true, lastTtftMs: direct.lastTtftMs, ttftColor: direct.ttftColor, tps: direct.tps,
-        cacheHitRate: direct.cacheHitRate, sparkHistory: direct.sparkHistory,
+        direct: true, lastTtftMs: latency.lastTtftMs, ttftColor: latency.ttftColor, tps: speed.tps,
+        cacheHitRate: direct.cacheHitRate,
+        sparkHistory: mixed ? {
+          ttft: latency.sparkHistory?.ttft, tps: speed.sparkHistory?.tps, cache: direct.sparkHistory?.cache,
+        } : direct.sparkHistory,
       } : {}),
       lastSeen: Math.max(lastSeen, direct.lastAt),
-      totalRequests: (relay.totalRequests || 0) + directCount,
+      totalRequests: (relay.totalRequests || 0) + direct.recordCount,
       group: direct.group && !relay.totalRequests,
       tokens: {
-        prompt: (tokens.prompt || 0) + ownTokens.prompt,
-        completion: (tokens.completion || 0) + ownTokens.completion,
-        cached: ownTokens.cached == null ? null : (tokens.cached || 0) + ownTokens.cached,
+        prompt: (tokens.prompt || 0) + direct.tokens.prompt,
+        completion: (tokens.completion || 0) + direct.tokens.completion,
+        cached: direct.tokens.cached == null ? null : (tokens.cached || 0) + direct.tokens.cached,
       },
-      activeDurationMs: latest ? direct.activeDurationMs : relay.activeDurationMs,
+      activeDurationMs: mixed && relay.activeDurationMs != null
+        ? relay.activeDurationMs + (direct.extraWorkMs ?? 0)
+        : latest ? direct.activeDurationMs : relay.activeDurationMs,
     };
     return {
-      ...agent, metrics,
-      ...(latest ? { lastModel: direct.model, lastProvider: null, lastViaAuto: false, lastChainKey: null } : {}),
-      // 有会话行的中继端点（MiniMax Code）用会话行替代应用主进程行；尚无用量的
-      // 会话等锚行落地，期间维持主进程行兜底。
-      instances: anchored > 0
-        ? [...(direct.instances || [])]
-        : [...(relay.totalRequests || busy ? relayRows : []), ...direct.instances],
+      ...agent, metrics, instances,
+      ...(latestModel ? { lastModel: direct.model, lastProvider: null, lastViaAuto: false, lastChainKey: null } : {}),
     };
   }
 
-  function renderAgentTelemetry(snapshot) {
-    const agent = boardTelemetry(snapshot);
+  function renderAgentTelemetry(snapshot, relayState) {
+    const agent = boardTelemetry(snapshot, relayState);
     if (agent.id === "claude") return renderClaude(agent);
     if (agent.id === "qoder") return renderQoder(agent);
     const prefix = agent.id === "zcode" ? "zc" : agent.id;
@@ -1984,15 +1995,17 @@ async function api(method, path, body, signal) {
     if (!running) return;
 
     const metrics = agent.metrics || {};
-    const active = metrics.activeRequests > 0 || agent.activeRequests > 0;
+    const mcode = prefix === "mcode";
+    const active = mcode ? relayState.active : metrics.activeRequests > 0 || agent.activeRequests > 0;
+    const retrying = mcode && relayState.retrying;
     const tokens = metrics.tokens || agent.sessions?.[0]?.tokens || {};
     renderInstanceRows({
-      prefix, listEl: el("InstancesList"), instances, showSurface,
+      prefix, listEl: el("InstancesList"), instances, showSurface, unattributedBusy: mcode && (active || retrying),
       aggregateFallback: prefix === "dsh" && !agent.directMetrics?.recordCount ? null : buildAggregateFallback(metrics, agent, active),
     });
     el("SessionTokens").textContent = boardTokens(tokens);
     el("SessionReqs").textContent = `${metrics.totalRequests || agent.totalRequests || 0} ${metrics.group ? "条汇总" : "次请求"}`;
-    el("ActiveTag").hidden = !active;
+    el("ActiveTag").hidden = !active || retrying;
     const models = agent.activeModels || (agent.currentModel ? [agent.currentModel] : []);
     el("LastModelTag").textContent = "模型: " + (models.join(", ") || agent.lastModel || "待命");
     applyDetailFold(prefix);

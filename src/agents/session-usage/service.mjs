@@ -9,27 +9,38 @@ function cacheRate(sample) {
   return sample.cached == null ? null : sampleCacheHitRate(sample);
 }
 
+// Walk backwards by end time. Intervals after the active relay start are
+// already on its live clock, including overlaps with completed requests.
+function workDuration(timed, sinceMs, boundary) {
+  let workMs = null;
+  for (let i = timed.length - 1; i >= 0; i--) {
+    const s = timed[i];
+    if (s.durationMs == null) continue;
+    const end = s.endAt ?? s.ts;
+    const start = Math.max(sinceMs, end - s.durationMs);
+    workMs = (workMs ?? 0) + Math.max(0, Math.min(end, boundary) - start);
+    boundary = Math.min(boundary, start);
+  }
+  return workMs;
+}
+
+function byEnd(a, b) {
+  return (a.endAt ?? a.ts) - (b.endAt ?? b.ts);
+}
+
 function usageSnapshot(samples, sinceMs, board = false, liveStart = Infinity) {
   const last = samples.at(-1);
   if (!last) return null;
   const turn = !board && (last.agentId === "codex" || last.agentId === "claude");
   const tokens = { prompt: 0, completion: 0, cached: 0 };
   // Turn end events can be later than the response carrying their usage.
-  const timed = board ? samples.slice().sort((a, b) => (a.endAt ?? a.ts) - (b.endAt ?? b.ts)) : samples;
-  let workMs = null;
-  // Walk backwards by end time to count overlapping work just once.
-  let boundary = liveStart;
-  for (let i = samples.length - 1; i >= 0; i--) {
-    const s = timed[i];
+  const timed = board ? samples.slice().sort(byEnd) : samples;
+  const workMs = turn ? last.durationMs : workDuration(timed, sinceMs, liveStart);
+  for (const s of samples) {
     tokens.prompt += s.prompt;
     tokens.completion += s.completion;
     if (s.cached == null) tokens.cached = null;
     else if (tokens.cached != null) tokens.cached += s.cached;
-    if (turn || s.durationMs == null) continue;
-    const end = s.endAt ?? s.ts;
-    const start = Math.max(sinceMs, end - s.durationMs);
-    workMs = (workMs ?? 0) + Math.max(0, Math.min(end, boundary) - start);
-    boundary = Math.min(boundary, start);
   }
   const recent = samples.slice(-DEFAULT_SPARK_WINDOW_POINTS);
   // Timing fields can be sparse. Only measured samples enter each window.
@@ -39,7 +50,7 @@ function usageSnapshot(samples, sinceMs, board = false, liveStart = Infinity) {
     lastAt: last.ts, model: last.model === "未知模型" ? null : last.model,
     ttftMs: board ? latency.at(-1)?.ttftMs ?? null : last.ttftMs,
     tps: windowTps(speed), cacheHitRate: cacheRate(last),
-    workMs: turn ? last.durationMs : workMs, turn, tokens,
+    workMs, turn, tokens,
     requestCount: last.group ? null : samples.length,
     sparkHistory: {
       ttft: latency.map(s => Number((s.ttftMs / 1000).toFixed(2))),
@@ -76,8 +87,6 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
   const snapshots = new Map();
   const board = new Map();
   let activity = [];
-  let titles = new Map();
-  let titlesVersion = 0;
   let worker;
   let timer;
   let closed = false;
@@ -97,20 +106,16 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         return;
       }
       let first = true;
-      worker.on("message", ({ changed, errors, cutoff, incremental, activity: turns, titles: nextTitles }) => {
+      worker.on("message", ({ changed, errors, cutoff, incremental, activity: turns }) => {
         activity = turns;
-        if (nextTitles instanceof Map) {
-          titles = nextTitles;
-          titlesVersion += 1;
-        }
         if (first || changed.length) {
           snapshots.clear();
           board.clear();
         }
         if (first) days.clear();
         first = false;
-        for (const { day, rows, fold, sessions } of changed) {
-          if (rows.length) days.set(day, { rows, fold, sessions });
+        for (const { day, rows, directRows, fold, sessions, relayWork } of changed) {
+          if (rows.length || relayWork?.length) days.set(day, { rows, directRows, fold, sessions, relayWork });
           else days.delete(day);
         }
         for (const [day, entry] of days) if (day < cutoff) trimRequestDetail(entry.fold);
@@ -143,32 +148,41 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
       return [...days].filter(([day]) => day >= from && day <= to).map(([, entry]) => entry.fold);
     },
     rows(from, to) {
-      return [...days].filter(([day]) => day >= from && day <= to).map(([, entry]) => entry.rows);
+      return [...days].filter(([day]) => day >= from && day <= to).map(([, entry]) => entry.directRows);
     },
     // Share the reconciled rows with Stats. Cache by run boundary, not by
     // process count or takeover preference (both can change during a run).
-    boardMetrics(agentId, sinceMs, allowActivity = true) {
+    boardMetrics(agentId, sinceMs, allowActivity = true, activeSince) {
       if (!agentId || !Number.isFinite(sinceMs) || sinceMs <= 0) return null;
       // Expire abandoned turns even if the file never changes again.
       const now = Date.now();
-      const turns = activity.filter(t => allowActivity && t.agentId === agentId && t.start >= sinceMs
-        && t.last <= now + 60_000 && t.last >= now - ACTIVITY_TTL);
+      const mcode = agentId === "mcode";
+      // MCode 可确认哪条对话正在工作，无法据此认领 HTTP 请求或计入中继工作时长。
+      const turns = activity.filter(t => (allowActivity || mcode) && t.agentId === agentId && t.start >= sinceMs
+        && t.last <= now + 60_000 && t.last >= now - ACTIVITY_TTL)
+        .map(t => mcode ? { ...t, timed: false } : t);
       const prefix = agentId + ":";
       const turnKey = JSON.stringify(turns.map(t => [t.start, t.session, t.timed]));
       const cached = board.get(agentId);
-      if (cached?.sinceMs !== sinceMs || cached.turnKey !== turnKey || cached.titlesVersion !== titlesVersion) {
+      const relayStart = mcode && Number.isFinite(activeSince) ? activeSince : Infinity;
+      if (cached?.sinceMs !== sinceMs || cached.turnKey !== turnKey || cached.relayStart !== relayStart) {
         const from = dayKey(sinceMs);
         const groups = new Map();
         const samples = [];
+        let relayAnchored = 0;
         for (const day of [...days.keys()].filter(d => d >= from).sort()) {
           const { rows, sessions } = days.get(day);
           for (const [key, refs] of sessions) {
             if (!key.startsWith(prefix)) continue;
             for (const ref of refs) {
               const row = rows[ref.index];
-              if (row.ts < sinceMs) continue;
+              // 运行窗口按请求起点划分；中继样本的 ts 留作完成时间和空闲计时。
+              if ((row.startAt ?? row.ts) < sinceMs) continue;
               const sample = { ...row, ...ref };
-              samples.push(sample);
+              if (sample.relayAnchor) {
+                if (key === prefix) continue;
+                relayAnchored++;
+              } else samples.push(sample);
               if (key === prefix) continue;
               if (!groups.has(key)) groups.set(key, []);
               groups.get(key).push(sample);
@@ -177,38 +191,42 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         }
         samples.sort((a, b) => a.ts - b.ts);
         const last = samples.at(-1);
-        // 会话锚（中继镜像）与直连行分开记账：看板卡片的总数只加真正的直连行。
-        const anchors = samples.filter(s => s.relayAnchor === true);
-        const anchorTokens = anchors.reduce((t, s) => {
-          t.prompt += s.prompt;
-          t.completion += s.completion;
-          t.cached = t.cached == null || s.cached == null ? null : t.cached + s.cached;
-          return t;
-        }, { prompt: 0, completion: 0, cached: 0 });
-        const value = last && {
-          ...boardRow(samples, sinceMs, turns), lastAt: last.ts, model: last.model,
+        // 端点已有中继账，卡片只补直连样本。中继请求只参与会话分组。
+        const value = last || relayAnchored ? {
+          ...(last ? { ...boardRow(samples, sinceMs, mcode ? [] : turns), lastAt: last.ts, model: last.model } : {}),
           recordCount: samples.length,
-          ...(anchors.length ? { relayAnchored: anchors.length, anchorTokens } : {}),
-        };
+          ...(relayAnchored ? { relayAnchored } : {}),
+        } : null;
+        if (mcode && value?.activeDurationMs != null) {
+          // 补入中继未覆盖的直连工时。未分配给对话的请求也占用中继时间。
+          const relay = [];
+          for (const [day, entry] of days) {
+            if (day < from) continue;
+            for (const [start, ts] of entry.relayWork) {
+              if (start >= sinceMs) relay.push({ ts, durationMs: ts - start });
+            }
+          }
+          const allMs = workDuration(relay.concat(samples).sort(byEnd), sinceMs, relayStart);
+          value.extraWorkMs = allMs - (workDuration(relay.sort(byEnd), sinceMs, relayStart) ?? 0);
+        }
         const instances = [];
         for (const [key, rows] of groups) {
           const active = turns.filter(t => prefix + t.session === key);
-          const relayView = agentId === "mcode" && rows.every(row => row.relayAnchor === true);
-          // 中继镜像的会话行跟中继运行窗同寿命，不按直连空闲档收行。
-          if (!relayView && !active.length && rows.at(-1).ts < now - ACTIVITY_TTL) continue;
+          // 中继以结束时间计，多个重叠请求的完成顺序可能与本地记录顺序不同。
+          if (mcode) rows.sort((a, b) => a.ts - b.ts);
+          if (!active.length && rows.at(-1).ts < now - ACTIVITY_TTL) continue;
           const sessionDigest = key.slice(prefix.length);
           instances.push({ ...boardRow(rows, sinceMs, active),
-            id: relayView ? "mcode-sess-" + sessionDigest : "direct-" + digest(key, sinceMs),
-            ...(relayView ? { relayView: true, title: titles.get(sessionDigest) ?? null } : {}),
+            id: mcode ? "mcode-sess-" + sessionDigest : "direct-" + digest(key, sinceMs),
             firstSeen: rows[0].ts });
         }
-        board.set(agentId, { sinceMs, turnKey, titlesVersion, value, instances });
+        board.set(agentId, { sinceMs, turnKey, relayStart, value, instances });
       }
       const { value, instances } = board.get(agentId);
-      if (!value && !turns.length) return null;
+      if (!value && (mcode || !turns.length)) return null;
       return {
         ...(value ? liveRow(value, now) : { working: true }),
-        instances: instances.filter(row => row.working || row.relayView || row.lastSeen >= now - ACTIVITY_TTL)
+        instances: instances.filter(row => row.working || row.lastSeen >= now - ACTIVITY_TTL)
           .map(row => liveRow(row, now)),
       };
     },
@@ -223,7 +241,7 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         const { rows, sessions } = days.get(day);
         for (const ref of sessions.get(key) ?? []) {
           const row = rows[ref.index];
-          if (row.ts >= sinceMs) samples.push({ ...row, ...ref });
+          if (!row.relayAnchor && row.ts >= sinceMs) samples.push({ ...row, ...ref });
         }
       }
       const value = usageSnapshot(samples, sinceMs);
