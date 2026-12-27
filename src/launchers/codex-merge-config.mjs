@@ -86,6 +86,8 @@ import { packChannelModelSlug, CHANNEL_MODEL_SEPARATOR } from "../channels/chann
 import { resolvePool } from "../channels/pool-routing.mjs";
 import { AGGREGATE_ENTRY_SEGMENT } from "../relay/openai-path.mjs";
 import { guardedClientEnv } from "../shared/desktop-client-guardrail.mjs";
+import { requestModelIsTextOnly } from "../catalog/text-models.mjs";
+import { imageHeuristicEnabled } from "../relay/relay-settings.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 
 const SIDECAR_FILENAME = "codex-sidecar.json";
@@ -210,7 +212,7 @@ export function collectCodexCatalogModels(providers) {
 //     OpenAI's own backend honors
 // multi_agent_version is forced to "v2" even though the template entry leaves
 // it null — without it codex disables the subagent tools.
-export function buildCodexModelCatalog(models, template, catalog = null) {
+export function buildCodexModelCatalog(models, template, catalog = null, imageHeuristic = true) {
   const entries = [];
   let index = 0;
   for (const [slug, collected] of models) {
@@ -237,6 +239,8 @@ export function buildCodexModelCatalog(models, template, catalog = null) {
     // ALLOWED_MODALITIES == codex's InputModality wire values).
     if (Array.isArray(model?.inputModalities) && model.inputModalities.length > 0) {
       entry.input_modalities = [...model.inputModalities];
+    } else if (requestModelIsTextOnly(model, modelId, imageHeuristic)) {
+      entry.input_modalities = ["text"];
     }
     // Reasoning levels are per-model: the template clone carries GPT-5.5's
     // frozen set, and every entry inheriting it would tell codex that a
@@ -778,8 +782,8 @@ function untouchedCatalog() {
 // landed, "unchanged" when the file already carried exactly this catalog (no
 // rewrite, no needless churn on a file codex may be reading), "removed" when
 // there is nothing to write at all.
-function writeCatalogFile(codexDir, catalogModels, template, effortCatalog = null) {
-  const catalog = buildCodexModelCatalog(catalogModels, template, effortCatalog);
+function writeCatalogFile(codexDir, catalogModels, template, effortCatalog, imageHeuristic) {
+  const catalog = buildCodexModelCatalog(catalogModels, template, effortCatalog, imageHeuristic);
   // Unreachable in practice (the "ours" pointer implies a non-empty model
   // set); treated as "removed" so the caller strips the now-dangling pointer
   // rather than leaving one behind.
@@ -868,7 +872,7 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
     // sync regenerates it as soon as the asset is readable again.
     catalogStatus = { state: "skipped", entries: 0, reason: CATALOG_REASON_SKIPPED };
   } else if (merged.catalogPointer === "ours") {
-    const written = writeCatalogFile(dirname(configPath), merged.catalogModels, catalogTemplate, merged.effortCatalog);
+    const written = writeCatalogFile(dirname(configPath), merged.catalogModels, catalogTemplate, merged.effortCatalog, imageHeuristicEnabled());
     catalogStatus = written.state === "removed"
       ? { state: "removed", entries: 0, reason: CATALOG_REASON_REMOVED }
       : { state: written.state, entries: written.entries };

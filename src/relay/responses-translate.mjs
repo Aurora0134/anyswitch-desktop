@@ -191,15 +191,27 @@ function appendResponsesInput(input, messages) {
     return;
   }
   const items = Array.isArray(input) ? input : isPlainObject(input) ? [input] : [];
-  const state = { pendingToolCalls: [], pendingReasoning: [], seenToolCallIds: new Set() };
+  const state = { pendingToolCalls: [], pendingReasoning: [], pendingPictures: [], seenToolCallIds: new Set() };
   for (const item of items) {
     if (isPlainObject(item)) appendResponsesItem(item, messages, state);
   }
   flushToolCalls(messages, state);
   flushReasoning(messages, state);
+  flushToolPictures(messages, state);
+}
+
+// All results for a parallel call group must precede the next user turn.
+// Keep call ids next to the pictures even when results arrive out of order.
+function flushToolPictures(messages, state) {
+  if (!state.pendingPictures.length) return;
+  messages.push({ role: "user", content: state.pendingPictures });
+  state.pendingPictures = [];
 }
 
 function appendResponsesItem(item, messages, state) {
+  if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output") {
+    flushToolPictures(messages, state);
+  }
   switch (item.type) {
     case "function_call": {
       const name = historyFunctionName(item);
@@ -233,16 +245,17 @@ function appendResponsesItem(item, messages, state) {
       if (!callId) return;
       flushToolCalls(messages, state);
       flushReasoning(messages, state);
+      const { text, pictures } = toolOutputContent(item.output);
       if (!state.seenToolCallIds.has(callId)) {
-        // Orphan output: no such call exists upstream-side, so degrade to
-        // user text instead of emitting a tool message that would 400.
-        messages.push({
-          role: "user",
-          content: `Function call output (${callId}): ${responseOutputText(item.output)}`,
-        });
-        return;
+        // Orphan results cannot be role:tool. Never stringify their image blocks.
+        state.pendingPictures.push({ type: "text", text: `Function call output (${callId}): ${text}` });
+      } else {
+        messages.push({ role: "tool", tool_call_id: callId, content: text });
       }
-      messages.push({ role: "tool", tool_call_id: callId, content: toolOutputContent(item.output) });
+      if (pictures.length) {
+        state.pendingPictures.push({ type: "text", text: `Images from tool result (${callId}):` });
+        for (const picture of pictures) state.pendingPictures.push(picture);
+      }
       return;
     }
     case "reasoning": {
@@ -311,6 +324,8 @@ function responsesContentToChatContent(content) {
         if (image) {
           parts.push(image);
           hasNonTextPart = true;
+        } else {
+          parts.push({ type: "text", text: "[Image unavailable]" });
         }
         break;
       }
@@ -323,32 +338,58 @@ function responsesContentToChatContent(content) {
 }
 
 function imagePartToChat(part) {
-  const raw = part?.image_url;
+  let raw = part?.image_url;
+  if (part?.type === "image") {
+    const source = part.source ?? part;
+    const mime = source.media_type ?? source.mimeType;
+    if (typeof source.data === "string" && /^image\/[\w.+-]+$/i.test(mime)) {
+      raw = `data:${mime};base64,${source.data}`;
+    } else {
+      raw = source.url;
+    }
+  }
   if (raw === undefined || raw === null) return null;
   const imageUrl = isPlainObject(raw) ? raw : { url: typeof raw === "string" ? raw : "" };
   if (!nonEmptyString(imageUrl.url)) return null;
-  return { type: "image_url", image_url: imageUrl };
+  const detail = part.detail ?? imageUrl.detail;
+  return { type: "image_url", image_url: { url: imageUrl.url, ...(detail ? { detail } : {}) } };
 }
 
-// Chat upstreams accept only string content on tool messages, so multi-part
-// tool output flattens to text; image blocks degrade to a placeholder (not
-// worth the machinery for tools that essentially never return images).
-function toolOutputContent(output) {
-  if (!Array.isArray(output)) return responseOutputText(output);
-  const hasImages = output.some((part) => part?.type === "input_image" || part?.type === "image_url");
-  if (!hasImages) return responseOutputText(output);
-  const texts = [];
-  let imageCount = 0;
-  for (const part of output) {
-    if (part?.type === "input_image" || part?.type === "image_url") {
-      imageCount += 1;
-      continue;
+function isToolPicture(part) {
+  return part?.type === "input_image" || part?.type === "image_url" || part?.type === "image";
+}
+
+// Some tools return a JSON-encoded block (or the URI alone). Only unwrap
+// recognized image shapes; ordinary strings and text arrays stay byte-stable.
+export function toolImageBlocks(output) {
+  let decoded = output;
+  if (typeof output === "string") {
+    if (/^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=_-]+$/i.test(output)) {
+      decoded = { type: "input_image", image_url: output };
+    } else if (/^\s*[[{]/.test(output) && /"(?:input_image|image_url|image)"/.test(output)) {
+      try { decoded = JSON.parse(output); } catch { /* plain tool text */ }
     }
-    const text = nonEmptyString(part?.text) ? part.text : canonicalJsonString(part);
-    if (text) texts.push(text);
   }
-  if (imageCount > 0) texts.push(imageCount === 1 ? "[image]" : `[${imageCount} images]`);
-  return texts.join("\n");
+  const blocks = Array.isArray(decoded) ? decoded : [decoded];
+  return blocks.some(isToolPicture) ? blocks : null;
+}
+
+function toolOutputContent(output) {
+  const blocks = toolImageBlocks(output);
+  if (!blocks) return { text: responseOutputText(output), pictures: [] };
+  const texts = [];
+  const pictures = [];
+  for (const part of blocks) {
+    if (isToolPicture(part)) {
+      const picture = imagePartToChat(part);
+      if (picture) pictures.push(picture);
+      else texts.push("[Image unavailable]");
+    } else {
+      const text = nonEmptyString(part?.text) ? part.text : canonicalJsonString(part);
+      if (text) texts.push(text);
+    }
+  }
+  return { text: texts.join("\n") || "[Image result]", pictures };
 }
 
 function responsesReasoningText(item) {

@@ -17,14 +17,8 @@ import { isChainFailoverStatus } from "../channels/chain-routing.mjs";
 import { wireIdToStatModel, wireIdToTargetId } from "./wire-id.mjs";
 import { isClaudeBackgroundMessagesRequest } from "./openai-server.mjs";
 
-const MAX_BODY_BYTES = 32 * 1024 * 1024;
-
-export class BodyTooLargeError extends Error {
-  constructor() {
-    super("request body too large");
-    this.name = "BodyTooLargeError";
-  }
-}
+import { BodyTooLargeError, readRelayBody } from "./request-body.mjs";
+export { BodyTooLargeError };
 
 export function generateToken() {
   // 256 bits, hex encoded.
@@ -33,30 +27,6 @@ export function generateToken() {
 
 function isLoopback(address) {
   return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    let tooLarge = false;
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        if (!tooLarge) {
-          tooLarge = true;
-          reject(new BodyTooLargeError());
-        }
-        chunk.fill(0);
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (!tooLarge) resolve(Buffer.concat(chunks).toString("utf8"));
-    });
-    req.on("error", reject);
-  });
 }
 
 // deps are the same injected IO surface handler.mjs takes, plus an optional
@@ -96,11 +66,11 @@ export function createRelayServer(deps) {
       }
 
       if (path === "/v1/messages" && req.method === "POST") {
-        const raw = await readBody(req);
         let body;
         try {
-          body = JSON.parse(raw);
-        } catch {
+          body = await readRelayBody(req, deps.logger);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
           sendJson(res, 400, errorBody("invalid_request_error", "request body is not valid JSON"));
           return;
         }

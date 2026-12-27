@@ -60,6 +60,68 @@ export function stripImages(body, marker = UNSUPPORTED_IMAGE_MARKER) {
   return touched ? { body: { ...body, messages: rewritten }, count } : { body, count };
 }
 
+// Only a real user image part may carry an inline image. In particular, JSON
+// embedded in tool output or arguments is still TEXT to the upstream tokenizer.
+// Sanitize at serialization time so retries and resumed streams use the same
+// rule, without mutating the shared history or a failover candidate's input.
+const INLINE_IMAGE = /data:image\\?\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,/gi;
+const IMAGE_BYTES = /(\\?"(?:data|b64_json|base64)\\?"\s*:\s*\\?")[A-Za-z0-9+/_=-]+(?=\\?")/gi;
+const IMAGE_HINT = /image\\?\/|"b64_json"|"type"\s*:\s*"image"/i;
+const OMITTED_TEXT_IMAGE = "[Inline image omitted from text]";
+
+function cleanImageText(value) {
+  // Match base64 runs separately so a long payload does not build a regex
+  // backtracking stack. Leave JSON closing quotes and their escapes intact.
+  const run = /[A-Za-z0-9+/_=-]+|\\\/|(?:\r?\n|\\r\\n|\\n)(?=[A-Za-z0-9+/_-]{16})/y;
+  let cursor = 0;
+  let text = "";
+  for (const match of value.matchAll(INLINE_IMAGE)) {
+    const start = match.index + match[0].length;
+    let end = start;
+    run.lastIndex = end;
+    while (run.test(value)) end = run.lastIndex;
+    if (end === start) continue;
+    text += value.slice(cursor, match.index) + OMITTED_TEXT_IMAGE;
+    cursor = end;
+  }
+  if (cursor) value = text + value.slice(cursor);
+  if (/"(?:media_type|mimeType|b64_json|base64)\\?"|"type"\s*:\s*"image"/i.test(value)) {
+    value = value.replace(IMAGE_BYTES, `$1${OMITTED_TEXT_IMAGE}`);
+  }
+  return value;
+}
+
+export function serializeChatRequest(body, logger = null) {
+  const imageUrls = new WeakSet();
+  let imageCount = 0;
+  for (const message of Array.isArray(body.messages) ? body.messages : []) {
+    if (message?.role !== "user" || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (isImagePart(part) && part.image_url && typeof part.image_url === "object") {
+        imageUrls.add(part.image_url);
+        imageCount++;
+      }
+    }
+  }
+  let removed = 0;
+  const wire = JSON.stringify(body, function (key, value) {
+    if (typeof value !== "string" || (key === "url" && imageUrls.has(this))) return value;
+    if (key === "b64_json" || (key === "data" && /^image\//i.test(this.media_type ?? this.mimeType))) {
+      removed++;
+      return OMITTED_TEXT_IMAGE;
+    }
+    if (!IMAGE_HINT.test(value)) return value;
+    const safe = cleanImageText(value);
+    if (safe !== value) removed++;
+    return safe;
+  });
+  if (removed || imageCount) {
+    const level = removed ? "warn" : "info";
+    logger?.[level]?.(`Chat outbound: bytes=${Buffer.byteLength(wire)} images=${imageCount} sanitized_fields=${removed}`);
+  }
+  return wire;
+}
+
 // ---------- process-internal degradation ledger ----------
 // 计数是进程级单例：两个 relay handler 共享同一份，重启清零（与 effort 的
 // 渠道拉黑表同一生命周期哲学）。日志与计数同源，供将来面板浮出时呈现

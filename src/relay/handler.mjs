@@ -40,7 +40,7 @@ import { anthropicToOpenAI, openAIToAnthropic, buildModelsResponse, clientEffort
 import { repairNonStreamThinking } from "./thinking-repair.mjs";
 import { defaultEffortInjector, looksLikeEffortRejection, readResponseText } from "../catalog/effort-injection.mjs";
 import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/text-models.mjs";
-import { requestHasImages, stripImages, noteImageFallback } from "./media-strip.mjs";
+import { requestHasImages, serializeChatRequest, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
 import { validateStore, migrateModelMappings } from "../store/store-schema.mjs";
 import { resolvePool, poolMembersWithModel, createStickyTable } from "../channels/pool-routing.mjs";
@@ -485,7 +485,7 @@ export function createHandler(deps) {
       {
         method: "POST",
         headers,
-        body: JSON.stringify(payload),
+        body: serializeChatRequest(payload, logger),
         signal: options.signal,
       },
       { bufferResponse: payload.stream !== true },

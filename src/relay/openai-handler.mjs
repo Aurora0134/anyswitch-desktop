@@ -10,7 +10,7 @@ import { activeMappings, resolveModelMapping, mappingProviders, planMapping } fr
 import { defaultEffortInjector, looksLikeEffortRejection, readResponseText, EFFORT_REQUEST_FIELD } from "../catalog/effort-injection.mjs";
 import { buildChannelModelSlugCatalog } from "../channels/channel-model-slug.mjs";
 import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/text-models.mjs";
-import { requestHasImages, stripImages, noteImageFallback } from "./media-strip.mjs";
+import { requestHasImages, serializeChatRequest, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { repairNonStreamThinking } from "./thinking-repair.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
 
@@ -52,7 +52,10 @@ export function buildResumeBody(originalBody, shadow) {
   // Anthropic wire: assistant prefill. The partial output is the last
   // assistant message, and the model continues from it. No continuation
   // instruction is needed — the prefill IS the continuation.
-  if (original.system !== undefined || messages.some((m) => m?.role === "user" && Array.isArray(m?.content))) {
+  // A Chat user message also has array content when it carries a picture.
+  const chatImage = messages.some((m) => m?.role === "user" && Array.isArray(m.content)
+    && m.content.some((part) => part?.type === "image_url"));
+  if (!chatImage && (original.system !== undefined || messages.some((m) => m?.role === "user" && Array.isArray(m?.content)))) {
     // Build the prefill content: text blocks for text, tool_use blocks for
     // completed calls. Reasoning is folded into the first text block (the
     // Anthropic wire has no separate reasoning content type on input).
@@ -470,7 +473,7 @@ export function createOpenAIHandler(deps) {
     // 图片降级预判：store 模态声明（不受开关控制）或内置名单命中（受预判子
     // 开关控制）时，send 前把图替换为占位标记——带图请求发给纯文本模型本来
     // 是整单 400、对话中断，占位后模型至少能答。此路径覆盖 openai 直传与
-    // responses 翻译体（tool 输出图的占位归 responses-translate，不重叠）。
+    // responses 翻译体（含从工具结果提取的图片）。
     const modelId = withUsage.model;
     let outboundBody = injectedBody;
     if (
@@ -493,7 +496,7 @@ export function createOpenAIHandler(deps) {
       {
         method: "POST",
         headers,
-        body: JSON.stringify(payload),
+        body: serializeChatRequest(payload, logger),
         signal: options.signal,
       },
       { bufferResponse: body.stream !== true },
