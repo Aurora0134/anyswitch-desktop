@@ -113,7 +113,7 @@ const RUN_ANCHOR_SCOPE = {
   opencode: "opencodePids",
   grok: "grokPids",
   workbuddy: "workbuddyPids",
-  mcode: "mcodePids",
+  mcode: "mcodeEnginePids",
 };
 
 // Sliding window of recent successful requests. TPS is computed from this
@@ -278,6 +278,24 @@ function opencodeServeAncestorPid(tailPid, agentId, clientPids, procSnapshot) {
   return null;
 }
 
+// Electron 的网络服务可以替多个窗口持有连接。只沿同一家族认领，
+// 父进程比子进程晚启动说明父 PID 已被复用。
+function mcodeNetworkAncestorPid(pid, scan) {
+  if (!scan?.mcodeNetworkPids?.has(pid)) return null;
+  const seen = new Set([pid]);
+  for (let depth = 0; depth < INSTANCE_LINEAGE_MAX_DEPTH; depth += 1) {
+    const parent = scan.ppidByPid?.get(pid);
+    if (!scan.mcodePids?.has(parent) || seen.has(parent)) return null;
+    const parentStart = scan.startTimeByPid?.get(parent);
+    const childStart = scan.startTimeByPid?.get(pid);
+    if (parentStart > childStart) return null;
+    if (scan.mcodeEnginePids?.has(parent)) return parent;
+    seen.add(parent);
+    pid = parent;
+  }
+  return null;
+}
+
 // Normalize a (already well-formed or not) instance id against a process-scan
 // snapshot-ish ({ [`${agentId}Pids`]: Set, ppidByPid: Map }, both optional; an
 // endpoint that tracks an engine subset folds against `${agentId}EnginePids`
@@ -309,7 +327,9 @@ function resolveInstanceId(agentId, rawId, procSnapshot = null) {
   const clientPids = procSnapshot?.[`${agentId}EnginePids`] ?? procSnapshot?.[`${agentId}Pids`];
   let clientPid = clientPids instanceof Set && clientPids.has(tailPid) ? tailPid : null;
   if (clientPid === null) {
-    clientPid = findDescendantClientPid(tailPid, clientPids, procSnapshot?.ppidByPid);
+    clientPid = agentId === "mcode"
+      ? mcodeNetworkAncestorPid(tailPid, procSnapshot)
+      : findDescendantClientPid(tailPid, clientPids, procSnapshot?.ppidByPid);
   }
   if (clientPid === null) {
     clientPid = opencodeServeAncestorPid(tailPid, agentId, clientPids, procSnapshot);
@@ -1444,7 +1464,7 @@ export function parseDshConsoleQueryOutput(out) {
 //   可信模式常关。自进程与裸 node 脚本的命令行不带 node_modules，不入计数；
 //   unclaimedNodeRows === 0 的轮次，护栏逐位等价于不存在。
 function createEmptyProcessScan() {
-  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshDesktopShellPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), codexGuiMainPids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddyMainPids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), mcodeEnginePids: new Set(), unreadablePidsByBucket: new Map(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map(), startTimeByPid: new Map() };
+  return { zcode: 0, claude: 0, opencode: 0, dsh: 0, pi: 0, kimi: 0, qoder: 0, codex: 0, grok: 0, workbuddy: 0, mcode: 0, zcodePids: new Set(), claudePids: new Set(), claudeDesktopPids: new Set(), claudeSurfaceByPid: new Map(), claudeSessionByPid: new Map(), opencodePids: new Set(), opencodeEnginePids: new Set(), opencodeServePids: new Set(), dshPids: new Set(), dshEnginePids: new Set(), dshDesktopHostPids: new Set(), dshDesktopShellPids: new Set(), dshProfileByPid: new Map(), piPids: new Set(), kimiPids: new Set(), kimiEnginePids: new Set(), kimiDesktopPids: new Set(), kimiSurfaceByPid: new Map(), qoderPids: new Set(), qoderEditions: new Set(), codexPids: new Set(), codexEnginePids: new Set(), codexGuiMainPids: new Set(), grokPids: new Set(), workbuddyPids: new Set(), workbuddyEnginePids: new Set(), workbuddyMainPids: new Set(), workbuddySurfaceByPid: new Map(), mcodePids: new Set(), mcodeEnginePids: new Set(), mcodeNetworkPids: new Set(), unreadablePidsByBucket: new Map(), ppidByPid: new Map(), countsAuthoritative: false, unclaimedNodeRows: 0, seenPids: new Set(), cmdByPid: new Map(), imageByPid: new Map(), startTimeByPid: new Map() };
 }
 
 // Claude 桌面形态的镜像路径分型。桌面壳是 MSIX 应用（包名 Claude，
@@ -1850,11 +1870,17 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
     } else if (bucket === "mcode") {
       // MiniMax Code 官方桌面 Electron 包（'Kimi Code.exe' 同型）：一个 app 一个
       // 主进程，--type= 辅助子进程照 kimi 的口径只进家族集不计数；主进程即会话
-      // 宿主（网络请求出自它，连接属主反查与行 id 同键）。命令行整行读不出时只按
+      // 宿主。NetworkService 可持有中继连接，归属按父链确定。命令行读不出时只按
       // 连续性认（qoder 的 priorCountedIn 形态：降级轮整轮没有命令行，凭镜像名
       // 直接计数会把辅助进程全误算成会话）。
       if (commandLine?.includes("--type=")) {
-        if (pid) result.mcodePids.add(pid);
+        if (pid) {
+          result.mcodePids.add(pid);
+          if (/(?:^|\s)--type=utility(?:\s|$)/.test(commandLine)
+            && /(?:^|\s)--utility-sub-type=network\.mojom\.networkservice(?:\s|$)/.test(commandLine)) {
+            result.mcodeNetworkPids.add(pid);
+          }
+        }
       } else if (isCommandLineUnreadable(commandLine) && !priorCountedIn(priorCounted, "mcode", pid)) {
         // helper / unclassifiable row, skip
       } else {
@@ -2429,6 +2455,8 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
 
   return {
     readFlight,
+    // 仅镜像迁移使用。请求的首字、重试与结束回调继续共享原有闭包。
+    rebindState: (next) => { state = next; },
     attachInstance() {},
     // 链归属快照（迟到挂载的镜像靠它重放，见 bindInstance）：memberId 是
     // 成员循环最近一次宣布的成员（null = 尚未宣布/非成员循环），resolver
@@ -2517,8 +2545,8 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       else if (info?.error || (typeof info?.status === "number" && info.status >= 400)) endedWithFault = true;
       clearRetrying();
       ended = true;
-      state.inFlight.delete(readFlight);
-      state.activeRequests = Math.max(0, state.activeRequests - 1);
+      const tracked = state.inFlight.delete(readFlight);
+      if (agentId !== "mcode" || tracked || background) state.activeRequests = Math.max(0, state.activeRequests - 1);
       if (state.activeRequests === 0) onTransition?.(0);
       // Decrement the key this request currently occupies — displayModel, not
       // meta.model, because setCurrentMember may have re-pointed a mapped
@@ -2553,6 +2581,10 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
         // Wall-clock union: settle the busy interval only when the LAST
         // concurrent request finishes — overlapping requests contributed the
         // same physical seconds exactly once.
+        if (state.mcodeIntervals) {
+          state.mcodeIntervals.push([state.activeWallStart, Math.max(endTime, state.activeWallStart + 1)]);
+          if (state.mcodeIntervals.length > 256) state.mcodeIntervals.shift();
+        }
         state.activeWallClockMs += Math.max(1, endTime - state.activeWallStart);
         state.activeWallStart = null;
       }
@@ -3510,6 +3542,7 @@ export function createAgentMetricsCollector(options = {}) {
           settleSessionRowFamilyMisses(counts);
         }
         cachedProcessCounts = counts;
+        if (counts.countsAuthoritative) reconcileMcodeRows(counts);
         // Stamped where the data lands, not when the probe started, so the age
         // math in scanProcesses() means "how fresh is what I'm serving".
         lastProcessScanTime = nowFn();
@@ -4380,6 +4413,7 @@ export function createAgentMetricsCollector(options = {}) {
   // 的旧锚在首轮可信扫描上做「续账 or 重开」判决——判决读的是旧锚，必须先于
   // refreshRunAnchors 的改写执行（见 land() 内的顺序注释）。
   const runAnchors = new Map(); // endpointId -> Set(pid)：本轮运行认下的家族 pid
+  let restoredMcode = null;
   const pendingRunVerdicts = new Map(); // endpointId -> Set(pid)：还原的旧锚，等首轮可信扫描
   // Claude 退役账：会话行消亡（正常退出过窗或 PID 被复用）时把行累计并入这个
   // 端点级累加器，卡片聚合 = 活行 + 退役账，行的历史不随行消亡。与端点账同生
@@ -4504,13 +4538,123 @@ export function createAgentMetricsCollector(options = {}) {
       const scopeKey = RUN_ANCHOR_SCOPE[id];
       const livePids = scopeKey !== undefined ? counts[scopeKey] : undefined;
       const continuing = livePids instanceof Set
-        && [...anchorPids].some((pid) => livePids.has(pid));
+        && [...anchorPids].some((pid) => livePids.has(pid) && (id !== "mcode"
+          || !(counts.startTimeByPid.get(pid) > restoredMcode?.at)));
+      if (id === "mcode" && restoredMcode) {
+        // 首轮扫描可能晚于新请求。只丢弃已结束的旧运行，保留本轮实时账。
+        if (continuing) {
+          mergeMcodeState(mcodeState, restoredMcode.state);
+          for (const [key, prior] of restoredMcode.rows) {
+            const live = instanceBuckets.mcode.get(key);
+            if (!live) instanceBuckets.mcode.set(key, prior);
+            else if (!(counts.startTimeByPid.get(Number(key.slice(6))) > prior.firstSeen)) {
+              mergeMcodeState(live.state, prior.state);
+            }
+          }
+        } else mcodeState.runResetAt = nowFn();
+        restoredMcode = null;
+        markMetricsDirty();
+        continue;
+      }
       if (continuing) {
         runAnchors.set(id, new Set(livePids));
         markMetricsDirty();
         continue;
       }
       resetEndpointRunAccount(id);
+    }
+  }
+
+  function mergeMcodeState(target, source) {
+    const keep = Math.max(recentSampleWindow, target.sparkWindowPoints);
+    const [older, newer] = (source.lastRequestAt ?? 0) < (target.lastRequestAt ?? 0)
+      ? [source, target] : [target, source];
+    const merged = createAggregateState(target.sparkWindowPoints);
+    const intervals = [];
+    for (const row of [older, newer]) {
+      absorbAggregateState(merged, row, keep);
+      for (const [from, to] of row.mcodeIntervals ?? []) {
+        merged.activeWallClockMs -= to - from;
+        intervals.push([from, to]);
+      }
+      if (row.activeWallStart !== null) intervals.push([row.activeWallStart, Infinity]);
+      merged.activeRequests += row.activeRequests;
+      merged.retryingRequests += row.retryingRequests;
+      if (row.retrySample) merged.retrySample = row.retrySample;
+      if (row.lastKeepAliveAt) merged.lastKeepAliveAt = row.lastKeepAliveAt;
+      for (const read of row.inFlight) merged.inFlight.add(read);
+      for (const [key, n] of row.activeModels) merged.activeModels.set(key, (merged.activeModels.get(key) ?? 0) + n);
+      for (const [key, item] of row.activeTargets) {
+        const prior = merged.activeTargets.get(key);
+        if (!prior) merged.activeTargets.set(key, { ...item });
+        else {
+          prior.count += item.count;
+          prior.autoCount += item.autoCount;
+          if (prior.chainKey !== item.chainKey) prior.chainKey = null;
+        }
+      }
+      if (row.activeRequests) {
+        merged.currentModel = row.currentModel;
+        merged.currentProvider = row.currentProvider;
+        merged.currentViaAuto = row.currentViaAuto;
+        merged.currentChainKey = row.currentChainKey;
+      }
+      for (const [key, error] of row.activeFaults) merged.activeFaults.set(key, error);
+      if (row.keylessFaultAt !== null) merged.keylessFaultAt = row.keylessFaultAt;
+    }
+    merged.errorActive = merged.activeFaults.size > 0 || merged.keylessFaultAt !== null;
+    // 未结束的区间以无穷大作右端点，最后还原为计时起点。
+    const union = [];
+    for (const [from, to] of intervals.sort((a, b) => a[0] - b[0])) {
+      const last = union.at(-1);
+      if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+      else union.push([from, to]);
+    }
+    if (union.at(-1)?.[1] === Infinity) merged.activeWallStart = union.pop()[0];
+    for (const [from, to] of union) merged.activeWallClockMs += to - from;
+    merged.mcodeIntervals = union.slice(-256);
+    Object.assign(target, merged);
+  }
+
+  // 按已确认的桌面宿主合并网络子进程的临时行。端点已有同一笔请求，不能再加一次。
+  function reconcileMcodeRows(scan) {
+    const rows = instanceBuckets.mcode;
+    for (const [id, entry] of rows) {
+      const match = /^mcode-(\d+)$/.exec(id);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const started = scan.startTimeByPid.get(pid);
+      const reused = started > entry.firstSeen;
+      if (scan.mcodeEnginePids.has(pid) && !reused) {
+        if (entry.pendingOwner && entry.state.activeRequests) publishActivity("mcode", id, entry.state.activeRequests);
+        entry.pendingOwner = false;
+        entry.bindings?.clear();
+        continue;
+      }
+      const host = reused ? null : mcodeNetworkAncestorPid(pid, scan);
+      if (host === null) {
+        if (entry.pendingOwner && !reused && (scan.unreadablePidsByBucket.get("mcode")?.has(pid)
+          || scan.mcodeNetworkPids.has(pid) || !scan.seenPids.has(pid))
+          && (entry.state.activeRequests || nowFn() - entry.firstSeen <= TRUSTED_FORM_CARRY_MS)) continue;
+        if (entry.pendingOwner || reused) {
+          rows.delete(id);
+          markMetricsDirty();
+        }
+        continue;
+      }
+      const owner = `mcode-${host}`;
+      const target = rows.get(owner) ?? entry;
+      if (target !== entry) mergeMcodeState(target.state, entry.state);
+      target.firstSeen = Math.min(target.firstSeen, entry.firstSeen);
+      target.pendingOwner = false;
+      rows.delete(id);
+      rows.set(owner, target);
+      for (const move of entry.bindings ?? []) move(owner, target);
+      entry.bindings?.clear();
+      if (entry.state.activeRequests) {
+        publishActivity("mcode", owner, target.state.activeRequests);
+      }
+      markMetricsDirty();
     }
   }
 
@@ -4530,6 +4674,7 @@ export function createAgentMetricsCollector(options = {}) {
         };
         // 桌面稳定行的账目代际锚随行落盘：relay 重启期间 App 若重启过，还原
         // 后的第一次结算要能认出「旧代全灭 + 新代出现」并重开账。
+        if (bucket === "mcode" && entry.pendingOwner) row.pendingOwner = true;
         if (entry.desktopGen) {
           row.desktopGen = {
             hostPids: [...entry.desktopGen.hostPids],
@@ -4556,6 +4701,12 @@ export function createAgentMetricsCollector(options = {}) {
     return {
       version: METRICS_SNAPSHOT_VERSION,
       savedAt: now,
+      ...(restoredMcode ? { pendingMcode: {
+        at: restoredMcode.at, pids: [...pendingRunVerdicts.get("mcode")],
+        state: serializeAggregateState(restoredMcode.state),
+        rows: [...restoredMcode.rows].map(([id, entry]) => ({ id, firstSeen: entry.firstSeen,
+          pendingOwner: entry.pendingOwner, state: serializeAggregateState(entry.state) })),
+      } } : {}),
       endpoints,
       instances,
       runPids,
@@ -4631,6 +4782,7 @@ export function createAgentMetricsCollector(options = {}) {
             label: typeof row.label === "string" ? row.label : null,
           };
           restoreAggregateState(entry.state, row.state, sampleKeep);
+          if (bucket === "mcode" && row.pendingOwner === true) entry.pendingOwner = true;
           // 代际锚容忍缺字段（旧版快照没写它）：缺了就当空锚，首次结算按
           // 「还没有账」收编，不触发重开。字段在就按数组还原，非数值项丢弃。
           if (row.desktopGen && Array.isArray(row.desktopGen.hostPids)) {
@@ -4692,9 +4844,30 @@ export function createAgentMetricsCollector(options = {}) {
     // getAgentsStatus read already evicts rows whose owning PID is dead (the
     // "<agentId>-<pid>" id-shape rule) and expires custom ids past the idle
     // TTL — duplicating that verdict here would fork its logic.
+    // 首轮扫描前再次保存时，待判定的旧账与已接收的新请求分别保留。
+    const prior = raw.pendingMcode;
+    if (Array.isArray(prior?.pids) && Array.isArray(prior.rows)) {
+      const state = createAggregateState(sparkWindowPoints);
+      restoreAggregateState(state, prior.state, sampleKeep);
+      const rows = new Map();
+      for (const row of prior.rows) {
+        if (!/^mcode-\d+$/.test(row?.id)) continue;
+        const saved = createAggregateState(sparkWindowPoints);
+        restoreAggregateState(saved, row.state, sampleKeep);
+        rows.set(row.id, { state: saved, firstSeen: snapshotFinite(row.firstSeen), label: null, pendingOwner: row.pendingOwner === true });
+      }
+      restoredMcode = { at: snapshotFinite(prior.at), state, rows };
+      pendingRunVerdicts.set("mcode", new Set(prior.pids.filter(Number.isInteger)));
+    }
+    return snapshotNullableNumber(raw.savedAt) ?? nowFn();
   }
 
-  restoreMetricsSnapshot();
+  const restoredAt = restoreMetricsSnapshot();
+  if (!restoredMcode && pendingRunVerdicts.has("mcode")) {
+    restoredMcode = { state: { ...mcodeState }, rows: new Map(instanceBuckets.mcode), at: restoredAt };
+    instanceBuckets.mcode.clear();
+    Object.assign(mcodeState, createAggregateState(sparkWindowPoints));
+  }
   const metricsSnapshotTimer = metricsSnapshotPath !== null
     ? setInterval(() => maybePersistMetricsSnapshot(), metricsSnapshotEveryMs)
     : null;
@@ -4977,7 +5150,7 @@ export function createAgentMetricsCollector(options = {}) {
 
     function bindInstance(norm) {
       if (instanceAttached || instMap === undefined || !norm) return composed;
-      const instanceId = norm.id;
+      let instanceId = norm.id;
       const isDesktopStableRow = instanceId === DSH_DESKTOP_INSTANCE_ID || instanceId === KIMI_DESKTOP_INSTANCE_ID;
       let entry = instMap.get(instanceId);
       if (entry !== undefined && isDesktopStableRow) {
@@ -5037,6 +5210,10 @@ export function createAgentMetricsCollector(options = {}) {
           : (Number.isInteger(meta.workbuddyClientPid) && meta.workbuddyClientPid > 0 ? meta.workbuddyClientPid : null);
         if (wbTrafficPid !== null) entry.wbTrafficPid = wbTrafficPid;
       }
+      if (bucketAgentId === "mcode") {
+        entry.state.mcodeIntervals ??= [];
+        entry.pendingOwner = norm.clientPid === null && /^mcode-\d+$/.test(instanceId);
+      }
       const mirror = trackAggregateRequest(entry.state, { ...effMeta, instanceId }, nowFn, recentSampleWindow, null, null, bucketAgentId,
         (count) => {
           // claude 会话折叠：帧落到折叠行（含成员在途合计）；id 是
@@ -5049,11 +5226,24 @@ export function createAgentMetricsCollector(options = {}) {
               return;
             }
           }
-          publishActivity(bucketAgentId, instanceId, count);
+          if (!entry.pendingOwner) publishActivity(bucketAgentId, instanceId, count);
         }, null, logger, primary.readFlight);
       instanceAttached = true;
       primary.setJournalInstanceId?.(instanceId);
       composed = composeInstanceTracker(primary, mirror);
+      if (bucketAgentId === "mcode" && entry.pendingOwner) {
+        // 绑定随请求结束释放，不能让历史行持有请求对象。
+        const bindings = entry.bindings ??= new Set();
+        const move = (id, target) => {
+          instanceId = id;
+          entry = target;
+          mirror.rebindState(target.state);
+          primary.setJournalInstanceId(id);
+        };
+        bindings.add(move);
+        const finish = composed.recordEnd;
+        composed.recordEnd = (info) => { bindings.delete(move); finish(info); };
+      }
       // 迟到挂载补标：链归属（resolver + 当前成员）只在请求开头的成员循环里
       // 宣布一次，netstat 快照补挂的镜像从创建起就错过了那次宣布，会把链服务
       // 请求整段错记为直连（实例镜像的链归因 autoCount 恒空）。挂载
@@ -5984,6 +6174,8 @@ export function createAgentMetricsCollector(options = {}) {
       const pidIdRe = new RegExp(`^${bucket}-(\\d+)$`);
       for (const [instId, entry] of instMap) {
         const pidMatch = instId.match(pidIdRe);
+        // 扫描缓存可能早于请求。未归属的网络 PID 只在新扫描落地时判定。
+        if (bucket === "mcode" && entry.pendingOwner && pidMatch) continue;
         const sessionRowPrefix = SESSION_ROW_PREFIXES[bucket] ?? null;
         const isSessionRow = sessionRowPrefix !== null && instId.startsWith(sessionRowPrefix);
         // WB 会话行的注册表生死三态：true＝注册表列着（会话开着）、false＝
@@ -6232,10 +6424,7 @@ export function createAgentMetricsCollector(options = {}) {
       // terminal panel (which reads its row by id) would show the empty one.
       if (bucket !== "codex" && bucket !== "opencode" && bucket !== "workbuddy" && bucket !== "zcode") {
         for (const pid of placeholderPids) {
-          // mcode 的家族集里还收着 --type= 辅助子进程：它们永不发请求（会话宿主
-          // 是主进程），给它们起占位行只会在卡上留一排永久 0 请求的幽灵行。挡它们
-          // 的就是上面的 placeholderPids——mcode 有引擎集，面已收窄到只含主进程，
-          // 命令行整行读不出的降级轮也照此收窄，不必再按命令行里的 --type= 过滤。
+          // MiniMax Code 仅给主进程占位，网络服务的请求并入所属主进程。
           // 桌面宿主（dsh 宿主引擎 / kimi 桌面主进程）的占位行挂稳定 id：起进
           // 程即可见的那一行，就是请求将要落的那一行——换代换 pid 不换行。其
           // 余引擎照旧逐 pid 占位。
@@ -7076,7 +7265,7 @@ export function createAgentMetricsCollector(options = {}) {
     };
 
     // MiniMax Code：只有桌面形态（无 CLI 入口），卡片与 grok 同型——无分面副行、
-    // 无预留行，实例桶里有什么就下发什么。appAlive 走主进程在场判定，不拿家族集
+    // 只展示已确认归属的实例。appAlive 走主进程在场判定，不拿家族集
     // 计数（--type= 辅助残留会让卡片停在「运行中」却没有窗口）。
     const mcodeAgent = buildAggregateAgentStatus({
       id: "mcode",
@@ -7086,7 +7275,7 @@ export function createAgentMetricsCollector(options = {}) {
       tpsWindow: recentSampleWindow,
       nowFn,
       appAlive: mcodeDesktopPresent,
-      instances: instanceSnapshots("mcode"),
+      instances: instanceSnapshots("mcode", new Map([...instanceBuckets.mcode].filter(([, row]) => !row.pendingOwner))),
     });
 
     const agents = [zcodeAgent, claudeAgent, dshAgent, piAgent, kimiAgent, qoderAgent, codexAgent, opencodeAgent, grokAgent, workbuddyAgent, mcodeAgent];

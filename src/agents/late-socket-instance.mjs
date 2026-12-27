@@ -29,7 +29,7 @@ import { sanitizeInstanceId } from "./agent-metrics.mjs";
 // 唯一的实例身份。行 id 形如 workbuddy-<pid>，与进程扫描的占位行同键。
 // mcode 与 workbuddy 同例：MiniMax Code 桌面 app GUI 双击启动不经过任何
 // Anyswitch 启动器、请求不注 x-agent-instance 头（端点身份走 URL 段前缀），
-// 连接属主进程反查是唯一实例身份，行 id 形如 mcode-<pid>。
+// 连接可能由 NetworkService 持有。采集器沿进程父链归到 mcode-<主进程 PID>。
 const SOCKET_FALLBACK_AGENT_IDS = new Set(["dsh", "kimi", "opencode", "pi", "codex", "grok", "qoder", "claude", "workbuddy", "mcode"]);
 
 // pi 的 x-agent-instance 头值对折进程身份没有贡献：models.json 落静态值
