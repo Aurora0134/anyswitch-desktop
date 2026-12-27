@@ -209,6 +209,7 @@ function flushToolPictures(messages, state) {
 }
 
 function appendResponsesItem(item, messages, state) {
+  if (item.type === "reasoning" && !nonEmptyString(responsesReasoningText(item))) return;
   if (item.type !== "function_call_output" && item.type !== "custom_tool_call_output") {
     flushToolPictures(messages, state);
   }
@@ -337,7 +338,7 @@ function responsesContentToChatContent(content) {
   return parts;
 }
 
-function imagePartToChat(part) {
+export function imagePartToChat(part) {
   let raw = part?.image_url;
   if (part?.type === "image") {
     const source = part.source ?? part;
@@ -356,7 +357,7 @@ function imagePartToChat(part) {
 }
 
 function isToolPicture(part) {
-  return part?.type === "input_image" || part?.type === "image_url" || part?.type === "image";
+  return part?.type === "input_image" || part?.type === "image_url" || (part?.type === "image" && imagePartToChat(part) !== null);
 }
 
 // Some tools return a JSON-encoded block (or the URI alone). Only unwrap

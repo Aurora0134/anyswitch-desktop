@@ -66,10 +66,30 @@ export function stripImages(body, marker = UNSUPPORTED_IMAGE_MARKER) {
 // rule, without mutating the shared history or a failover candidate's input.
 const INLINE_IMAGE = /data:image\\?\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,/gi;
 const IMAGE_BYTES = /(\\?"(?:data|b64_json|base64)\\?"\s*:\s*\\?")[A-Za-z0-9+/_=-]+(?=\\?")/gi;
-const IMAGE_HINT = /image\\?\/|"b64_json"|"type"\s*:\s*"image"/i;
+const IMAGE_HINT = /image\\?\/|"b64_json\\?"|"type\\?"\s*:\s*\\?"image\\?"/i;
 const OMITTED_TEXT_IMAGE = "[Inline image omitted from text]";
 
-function cleanImageText(value) {
+function isEncodedImageField(parent, key) {
+  return key === "b64_json" || ((key === "data" || key === "base64") &&
+    (parent.type === "image" || /^image\//i.test(parent.media_type ?? parent.mimeType)));
+}
+
+function cleanImageText(value, depth = 0) {
+  // Prefer the parsed object for nested tool envelopes: an image may also
+  // carry metadata objects. Only reserialize when a field actually changed.
+  if (depth < 4 && /^\s*[[{]/.test(value)) {
+    try {
+      let changed = false;
+      const json = JSON.stringify(JSON.parse(value), function (key, child) {
+        if (typeof child !== "string") return child;
+        const clean = isEncodedImageField(this, key) ? OMITTED_TEXT_IMAGE
+          : IMAGE_HINT.test(child) ? cleanImageText(child, depth + 1) : child;
+        if (clean !== child) changed = true;
+        return clean;
+      });
+      return changed ? json : value;
+    } catch { /* Mixed text and embedded JSON use the scanner below. */ }
+  }
   // Match base64 runs separately so a long payload does not build a regex
   // backtracking stack. Leave JSON closing quotes and their escapes intact.
   const run = /[A-Za-z0-9+/_=-]+|\\\/|(?:\r?\n|\\r\\n|\\n)(?=[A-Za-z0-9+/_-]{16})/y;
@@ -85,8 +105,13 @@ function cleanImageText(value) {
     cursor = end;
   }
   if (cursor) value = text + value.slice(cursor);
-  if (/"(?:media_type|mimeType|b64_json|base64)\\?"|"type"\s*:\s*"image"/i.test(value)) {
-    value = value.replace(IMAGE_BYTES, `$1${OMITTED_TEXT_IMAGE}`);
+  // Limit byte-field removal to the image object itself. A sibling tool
+  // result with its own `data` field must survive, even in embedded JSON.
+  if (value.includes("{")) {
+    value = value.replace(/\{[^{}]*\}/g, (block) => {
+      if (!/"(?:media_type|mimeType)\\?"\s*:\s*\\?"image\\?\/|"b64_json\\?"|"type\\?"\s*:\s*\\?"image\\?"/i.test(block)) return block;
+      return block.replace(IMAGE_BYTES, `$1${OMITTED_TEXT_IMAGE}`);
+    });
   }
   return value;
 }
@@ -106,7 +131,7 @@ export function serializeChatRequest(body, logger = null) {
   let removed = 0;
   const wire = JSON.stringify(body, function (key, value) {
     if (typeof value !== "string" || (key === "url" && imageUrls.has(this))) return value;
-    if (key === "b64_json" || (key === "data" && /^image\//i.test(this.media_type ?? this.mimeType))) {
+    if (isEncodedImageField(this, key)) {
       removed++;
       return OMITTED_TEXT_IMAGE;
     }

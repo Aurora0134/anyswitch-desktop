@@ -1,5 +1,5 @@
 import { StringDecoder } from "node:string_decoder";
-import { toolImageBlocks } from "./responses-translate.mjs";
+import { imagePartToChat, toolImageBlocks } from "./responses-translate.mjs";
 
 const MiB = 1024 * 1024;
 const MAX_BODY = 32 * MiB;
@@ -36,8 +36,8 @@ class ImageWindow {
   }
 
   omit({ parts, index }) {
-    parts[index] = { type: "input_text", text: this.compact
-      ? "[Image omitted for compaction]" : "[Image omitted: history image budget]" };
+    const reason = this.compact ? "compaction" : "history image budget";
+    parts[index] = { type: "input_text", text: `[Image omitted: ${reason}]` };
   }
 
   omitOldest() {
@@ -51,22 +51,29 @@ class ImageWindow {
     const parts = tool ? toolImageBlocks(item.output) : item?.content;
     if (!Array.isArray(parts)) return;
     if (tool) item.output = parts;
-    for (const [index, part] of parts.entries()) {
-      if (part?.type !== "input_image" && part?.type !== "image_url" && !(tool && part?.type === "image")) continue;
-      const source = part.source ?? part;
-      const url = part.image_url?.url ?? part.image_url ?? source.url ?? source.data;
-      const bytes = typeof url === "string" ? Buffer.byteLength(url) : 0;
-      this.count++;
-      this.totalBytes += bytes;
-      const slot = { parts, index, bytes };
-      if (this.compact || bytes > MAX_IMAGE_BYTES) {
-        this.omit(slot);
-        continue;
-      }
-      this.live.push(slot);
-      this.keptBytes += bytes;
-      while (this.live.length > MAX_IMAGES || this.keptBytes > MAX_IMAGE_BYTES) this.omitOldest();
+    for (const index of parts.keys()) this.acceptPart(parts, index, tool);
+  }
+
+  acceptPart(parts, index, tool) {
+    const part = parts[index];
+    if (part?.type !== "input_image" && part?.type !== "image_url" && !(tool && part?.type === "image")) return;
+    const url = imagePartToChat(part)?.image_url.url;
+    if (!url) return;
+    const bytes = Buffer.byteLength(url);
+    this.count++;
+    this.totalBytes += bytes;
+    const slot = { parts, index, bytes };
+    if (bytes > MAX_IMAGE_BYTES && !this.compact) {
+      parts[index] = { type: "input_text", text: `[Image omitted: larger than ${MAX_IMAGE_BYTES / MiB} MiB encoded]` };
+      return;
     }
+    if (this.compact) {
+      this.omit(slot);
+      return;
+    }
+    this.live.push(slot);
+    this.keptBytes += bytes;
+    while (this.live.length > MAX_IMAGES || this.keptBytes > MAX_IMAGE_BYTES) this.omitOldest();
   }
 
   finish(body, compact, wireBytes, logger) {
@@ -90,9 +97,9 @@ class ImageWindow {
   }
 }
 
-// Split only the top-level Responses input array. JSON.parse still validates
-// each complete item and the enclosing object. Never tokenize image bytes as
-// JS characters one at a time, or concatenate the entire wire body as UTF-16.
+// Split input[] and its content[] / output[] arrays at element boundaries.
+// JSON.parse validates each element and the remaining enclosing JSON. Escapes
+// and decoder state span chunks; large images need not share one parse buffer.
 class ResponsesReader {
   decoder = new StringDecoder("utf8");
   depth = 0;
@@ -100,9 +107,8 @@ class ResponsesReader {
   escape = false;
   pending = [];
   pendingBytes = 0;
-  input = null;
-  insideInput = false;
-  envelope = "";
+  frames = [];
+  fields = new Map();
 
   constructor(images) { this.images = images; }
 
@@ -118,6 +124,49 @@ class ResponsesReader {
     this.pending = [];
     this.pendingBytes = 0;
     return text;
+  }
+
+  openArray() {
+    const prefix = this.take();
+    const key = /(?:\{|,)\s*"(input|output|content)"\s*:\s*$/.exec(prefix)?.[1];
+    if (this.depth === 1 ? key !== "input" : key !== "content" && key !== "output") {
+      this.append(prefix);
+      return false;
+    }
+    if (this.fields.has(key)) throw new SyntaxError("duplicate array");
+    const items = [];
+    this.fields.set(key, items);
+    this.frames.push({ prefix, key, items, fields: this.fields, depth: this.depth + 1 });
+    this.fields = new Map();
+    return true;
+  }
+
+  parseRecord(raw) {
+    const record = JSON.parse(raw);
+    for (const [key, items] of this.fields) {
+      if (!Array.isArray(record?.[key]) || record[key].length) throw new SyntaxError("invalid array");
+      record[key] = items;
+    }
+    return record;
+  }
+
+  endElement(frame, closing) {
+    const raw = this.take();
+    if (!closing || frame.items.length || raw.trim()) {
+      const item = this.parseRecord(raw);
+      frame.items.push(item);
+      if (frame.key === "input") {
+        if (!this.fields.has("content") && !this.fields.has("output")) this.images.accept(item);
+      } else {
+        this.images.acceptPart(frame.items, frame.items.length - 1, frame.key === "output");
+      }
+      this.fields.clear();
+    }
+    if (closing) {
+      this.frames.pop();
+      this.fields = frame.fields;
+      this.append(frame.prefix + "[]");
+    }
   }
 
   write(chunk) {
@@ -139,27 +188,13 @@ class ResponsesReader {
         }
         continue;
       }
-      if (ch === "[" && this.depth === 1 && this.input === null) {
+      const frame = this.frames.at(-1);
+      if (ch === "[" && (this.depth === 1 || (this.depth === 3 && frame?.key === "input"))) {
         this.append(text.slice(start, i));
-        start = i;
-        const prefix = this.take();
-        if (/(?:\{|,)\s*"input"\s*:\s*$/.test(prefix)) {
-          this.envelope = prefix + "[]";
-          this.input = [];
-          this.insideInput = true;
-          start = i + 1;
-        } else {
-          this.append(prefix);
-        }
-      } else if (this.insideInput && this.depth === 2 && (ch === "," || ch === "]")) {
+        start = this.openArray() ? i + 1 : i;
+      } else if (frame && this.depth === frame.depth && (ch === "," || ch === "]")) {
         this.append(text.slice(start, i));
-        const raw = this.take();
-        if (ch !== "]" || this.input.length || raw.trim()) {
-          const item = JSON.parse(raw);
-          this.images.accept(item);
-          this.input.push(item);
-        }
-        if (ch === "]") this.insideInput = false;
+        this.endElement(frame, ch === "]");
         start = i + 1;
       }
       if (ch === "[" || ch === "{") this.depth++;
@@ -169,15 +204,10 @@ class ResponsesReader {
   }
 
   finish() {
-    if (this.insideInput) throw new SyntaxError("incomplete input");
+    if (this.frames.length) throw new SyntaxError("incomplete array");
     this.append(this.decoder.end());
-    const body = JSON.parse(this.envelope + this.take());
-    if (this.input) {
-      if (!Array.isArray(body.input) || body.input.length) throw new SyntaxError("invalid input array");
-      body.input = this.input;
-    } else {
-      this.images.accept(body?.input);
-    }
+    const body = this.parseRecord(this.take());
+    if (!this.fields.has("input")) this.images.accept(body?.input);
     return body;
   }
 }
@@ -214,7 +244,8 @@ export async function readRelayBody(req, logger, { compaction } = {}) {
   } catch (error) {
     req.resume();
     if (error instanceof BodyTooLargeError) {
-      logger?.warn?.(`413 ${responses ? "responses" : "messages/chat"} reason=${error.reason} limit=${error.limit} content_length=${Number.isFinite(declared) ? declared : "unknown"} bytes=${bytes} image_bytes=${images?.totalBytes ?? 0}`);
+      const protocol = responses ? "responses" : req.url?.split("?")[0].endsWith("/v1/messages") ? "messages" : "chat";
+      logger?.warn?.(`413 ${protocol} reason=${error.reason} limit=${error.limit} content_length=${Number.isFinite(declared) ? declared : "unknown"} bytes=${bytes} image_bytes=${images?.totalBytes ?? 0}`);
     }
     throw error;
   }
