@@ -278,7 +278,8 @@ async function stripCodex(ctx) {
         .map(row => row.slug).filter(slug => typeof slug === "string" && !slug.includes("~"));
     } catch { previous.aliases = []; }
   }
-  const restore = text => codexMerge.dropLegacyKeys(restoreNativeModel("codex", text, previous));
+  const restore = text => codexMerge.dropLegacyKeys(codexMerge.restoreCodexProvider(
+    restoreNativeModel("codex", text, previous), previous));
   if (!ctx.modelsOnly) {
     try {
       steps.push(syncStep(await codexMerge.writeCodexConfig({}, STRIP_PORT, STRIP_TOKEN, ctx.sidecarRoot, configPath, null, false)));
@@ -950,7 +951,7 @@ export function createUninstallDriver({
 // Relay lifecycle cleanup. No store, relay token, application discovery,
 // prompt injection, skill junctions, shim retirement or PATH changes. Sweep
 // even an uninstalled client if a previous sync left our entries behind.
-export async function withdrawAgentModels({ root, endpoints = null, base = process.env, logger = null }) {
+export async function withdrawAgentModels({ root, endpoints = null, base = process.env, logger = null, temporary = false }) {
   const env = guardedClientEnv(base);
   if (!isAbsolute(env.USERPROFILE ?? "") || !isAbsolute(root ?? "")) {
     return { ok: false, reason: "unresolved model configuration root" };
@@ -966,10 +967,12 @@ export async function withdrawAgentModels({ root, endpoints = null, base = proce
       continue;
     }
     try {
+      const resume = temporary && def.id === "codex" ? codexMerge.resumeAfterWithdrawal(root, codexMerge.codexConfigPath(env)) : null;
       const steps = await def.strip(ctx);
       const errors = steps.filter(step => !step.ok);
       if (errors.length) throw new Error(errors.map(step => step.error ?? step.step).join(", "));
-      if (def.sidecar) rmSync(def.sidecar(root), { force: true });
+      if (resume) codexMerge.writeSidecar(root, [], { resume });
+      else if (def.sidecar) rmSync(def.sidecar(root), { force: true });
       results[def.id] = { ok: true, unchanged: !steps.some(step => step.changed) };
     } catch (error) {
       results[def.id] = { ok: false, reason: error.message };

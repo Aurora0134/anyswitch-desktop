@@ -12,7 +12,8 @@ import { loadStore, storePaths as defaultStorePaths } from "../store/store-io.mj
 import { loadSettings, saveSettings, defaultSettingsPath, createLogLevelGate } from "../relay/relay-settings.mjs";
 import { logLevelAllows } from "../shared/logger.mjs";
 import { desktopBuild, desktopClientSyncAllowed, desktopMode, desktopPorts, fetchOwnedDesktopService, probeDesktopService } from "../shared/desktop-runtime.mjs";
-import { loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
+import { getTokenPath, loadOrGenerateToken } from "../launchers/pi-relay-token.mjs";
+import { CATALOG_POINTER_VALUE, codexConfigPath, inspectCodexMode } from "../launchers/codex-merge-config.mjs";
 import { AGENT_ENDPOINTS, readModelTakeover, isModelManaged } from "../agents/model-takeover.mjs";
 import { spawnAgentSync } from "../agents/agent-sync-spawn.mjs";
 import { readSyncStatus, writeSyncStatus, syncStatusFromResult } from "../shared/sync-status.mjs";
@@ -2455,6 +2456,28 @@ export function createPanelRouter({
     }
   }
 
+  let codexStatusCache;
+  function codexModeOnDisk(fresh = false) {
+    try {
+      const loaded = loadStoreCached();
+      if (!loaded.ok || !base.USERPROFILE) return "conflict";
+      const path = codexConfigPath(base);
+      const tokenPath = getTokenPath(relayRoot);
+      // Status polls every second. Cache only the verdict, never the parsed credentials.
+      const stamp = [path, tokenPath, join(dirname(path), CATALOG_POINTER_VALUE)].map(file => {
+        const stat = statSync(file, { throwIfNoEntry: false });
+        return stat ? [stat.ino, stat.ctimeMs, stat.mtimeMs, stat.size].join(":") : "missing";
+      }).join("|");
+      if (!fresh && codexStatusCache?.loaded === loaded && codexStatusCache.stamp === stamp) return codexStatusCache.mode;
+      const token = readFileSync(tokenPath, "utf8").trim();
+      const mode = inspectCodexMode(path, RELAY_PORT, token, loaded.store);
+      codexStatusCache = { loaded, stamp, mode };
+      return mode;
+    } catch {
+      return "conflict";
+    }
+  }
+
   async function handleModelTakeover(req, res) {
     if (!desktopClientSyncAllowed(RELAY_PORT)) {
       return sendJson(res, 403, { ok: false, error: "当前环境无法修改客户端配置" });
@@ -2475,10 +2498,14 @@ export function createPanelRouter({
       const { parseSyncSummaryLine } = await import("../agents/agent-sync.mjs");
       const summary = parseSyncSummaryLine(result.stdout);
       const modelTakeover = modelTakeoverStatus();
+      const codexMode = agentId === "codex" && enabled ? codexModeOnDisk(true) : undefined;
+      if (codexMode && codexMode !== "managed") {
+        return sendJson(res, 409, { ok: false, error: "Codex 接管未生效，请检查可用模型和配置后重试" });
+      }
       if (result.ok && summary?.ok && summary.synced.includes(agentId) && modelTakeover?.[agentId] === enabled) {
         // On first use, the store may have been created after panel startup.
         if (enabled) refreshLauncherShims();
-        return sendJson(res, 200, { ok: true, modelTakeover });
+        return sendJson(res, 200, { ok: true, modelTakeover, codexMode });
       }
       return sendJson(res, 409, { ok: false, error: "未能切换模型接管，请检查客户端安装和配置文件后重试" });
     } catch (error) {
@@ -2517,9 +2544,11 @@ export function createPanelRouter({
     } catch (err) {
       logger?.error("desktop status unavailable: " + err.message);
     }
+    const modelTakeover = desktopMode ? modelTakeoverStatus() : null;
     sendJson(res, 200, {
       ...desktopBuild,
-      ...(desktopMode ? { modelTakeover: modelTakeoverStatus(), canManageModels: desktopClientSyncAllowed(RELAY_PORT) } : {}),
+      ...(desktopMode ? { modelTakeover, canManageModels: desktopClientSyncAllowed(RELAY_PORT) } : {}),
+      ...(modelTakeover?.codex && relay.status === "running" ? { codexMode: codexModeOnDisk() } : {}),
       running: relay.status === "running",
       panelPort: desktopPorts.panel,
       pid: process.pid,

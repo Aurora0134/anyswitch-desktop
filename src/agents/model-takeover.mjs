@@ -118,7 +118,7 @@ export async function changeModelTakeover(root, { agentId, enabled }, apply, log
   if (!AGENT_ENDPOINTS.includes(agentId) || typeof enabled !== "boolean") throw new Error("Invalid model takeover request");
   const previous = readModelTakeover(root);
   const before = previous[agentId];
-  if (before === enabled) return { ok: true, results: { [agentId]: { ok: true, unchanged: true } } };
+  if (before === enabled && !(agentId === "codex" && enabled)) return { ok: true, results: { [agentId]: { ok: true, unchanged: true } } };
   const preferencePath = join(root, "model-takeover.json");
   const hadPreferences = existsSync(preferencePath);
   let preferencePublished = false;
@@ -142,9 +142,15 @@ export async function changeModelTakeover(root, { agentId, enabled }, apply, log
     }
   };
   try {
-    if (enabled) publish(true);
-    const result = await apply(enabled, [agentId]);
+    if (enabled && !before) publish(true);
+    const result = await apply(enabled, [agentId], { enableCodex: agentId === "codex" && enabled });
     const entry = result.results?.[agentId];
+    if (agentId === "codex" && enabled && !entry?.notInstalled && (!result.ok || !entry?.ok || entry.mode !== "managed")) {
+      if (preferencePublished) restorePreference();
+      // A failed repair must not strip the user's current configuration.
+      if (!before && entry?.unchanged === false) await rollbackClient();
+      return { ...result, ok: false, reason: "Codex 接管配置未生效" };
+    }
     if (!result.ok) {
       if (enabled) restorePreference();
       await rollbackClient();
@@ -154,12 +160,12 @@ export async function changeModelTakeover(root, { agentId, enabled }, apply, log
     // no Desktop gateway profile to refresh. Only a targeted toggle counts it.
     if (entry?.launcherOnly) delete entry.notInstalled;
     if (entry?.notInstalled) {
-      if (enabled) restorePreference();
+      if (preferencePublished) restorePreference();
       return result;
     }
     if (!entry?.ok) throw new Error("Client model configuration failed for " + agentId);
     if (!enabled) recordModelTakeoverDirectProtection(root, agentId, Date.now());
-    publish(enabled);
+    if (!enabled) publish(false);
     return result;
   } catch (error) {
     if (enabled && preferencePublished) {

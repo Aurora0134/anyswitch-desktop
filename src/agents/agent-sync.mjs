@@ -146,6 +146,7 @@ function skippedEndpointResult(name, logger) {
  */
 export async function syncAllAgentConfigs({
   store: maybeStore,
+  enableCodex = false,
   endpoints = AGENT_ENDPOINTS,
   port,
   token,
@@ -263,7 +264,7 @@ export async function syncAllAgentConfigs({
       ? relativeHomeFailure(codexPath)
       : agentInstallState("codex", base) === "absent"
         ? skippedEndpointResult("codex", logger)
-        : await writeCodexConfig(store, port, token, root, codexPath);
+        : await writeCodexConfig(store, port, token, root, codexPath, null, null, undefined, { enableCodex });
     results.codex = codexResult;
     if (!codexResult.ok) {
       logger?.warn?.(`codex config.toml not updated: ${codexResult.reason ?? "unknown"}`);
@@ -382,14 +383,14 @@ export async function syncAllAgentConfigs({
 // The worker calls this inside withModelSyncLock after probing the owned Relay.
 // A queued sync or withdrawal must never undo a newer choice or a restart.
 export async function syncManagedModels({ root, running, port, logger, base = process.env, withdraw = false, takeover = null }) {
-  async function apply(enabled, endpoints) {
+  async function apply(enabled, endpoints, { enableCodex = false } = {}) {
     if (!endpoints.length) return { ok: true, results: {} };
     if (!enabled) {
       const { withdrawAgentModels } = await import("../ops/uninstall-agent.mjs");
-      return withdrawAgentModels({ root, logger, endpoints, base });
+      return withdrawAgentModels({ root, logger, endpoints, base, temporary: withdraw && !takeover });
     }
     if (!running) throw new Error("Desktop Relay unavailable");
-    return syncAllAgentConfigs({ port, token: loadOrGenerateToken(root), root, logger, endpoints, base });
+    return syncAllAgentConfigs({ port, token: loadOrGenerateToken(root), root, logger, endpoints, base, enableCodex });
   }
 
   if (takeover) {

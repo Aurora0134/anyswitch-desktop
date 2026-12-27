@@ -15,6 +15,14 @@ window.createAgentBoard = function ({
   let installed = null;
   let selectedIcon = null;
   let choices = null;
+  let codexMode = null;
+  function needsRepair(id) {
+    return id === "codex" && choices?.codex === true && (codexMode === "direct" || codexMode === "conflict");
+  }
+  function activeMode(id) {
+    if (needsRepair(id)) return codexMode === "direct" ? false : null;
+    return choices?.[id];
+  }
   let protectedTakeover = new Set();
   let canManage = false;
   let relayReady = false;
@@ -57,14 +65,15 @@ window.createAgentBoard = function ({
   }
 
   function reflectMode(group, id) {
-    const value = pending.get(id) ?? choices?.[id];
+    const value = pending.get(id) ?? activeMode(id);
     group.setAttribute("aria-label", nameOf(id) + " 模型配置");
     group.setAttribute("aria-busy", String(pending.has(id)));
     for (const [i, button] of [...group.children].entries()) {
       const enabled = i === 1;
+      if (enabled && id === "codex") button.textContent = needsRepair(id) ? "重新接管" : "接管";
       button.setAttribute("aria-pressed", String(value === enabled));
       button.disabled = pending.has(id) || !canManage || !installed?.has(id)
-        || typeof value !== "boolean" || (enabled && !relayReady && !value);
+        || typeof choices?.[id] !== "boolean" || (enabled && !relayReady && !value);
     }
   }
 
@@ -75,17 +84,18 @@ window.createAgentBoard = function ({
       summary.push("运行中 " + ids.filter(id => boardLiveAgentIds.has(id)).length);
     }
     if (ids.length && ids.every(id => typeof choices?.[id] === "boolean")) {
-      summary.push("模型接管 " + ids.filter(id => choices[id]).length + " / " + ids.length);
+      summary.push("模型接管 " + ids.filter(id => activeMode(id)).length + " / " + ids.length);
     }
     $("boardSummary").textContent = summary.join("　·　");
     const warning = notice || (frameUnavailable ? "暂时无法获取运行状态" : "");
     $("boardNotice").hidden = !warning;
     $("boardNotice").textContent = warning;
     for (const [id, card] of cards) {
-      card.classList.toggle("direct", choices?.[id] === false);
+      card.classList.toggle("direct", activeMode(id) === false);
       reflectMode(card.querySelector(".agent-mode"), id);
-      card.querySelector(".agent-restart-pending").hidden =
-        !(choices?.[id] === false && protectedTakeover.has(id));
+      const hint = card.querySelector(".agent-restart-pending");
+      hint.hidden = !needsRepair(id) && !(choices?.[id] === false && protectedTakeover.has(id));
+      hint.textContent = needsRepair(id) ? (codexMode === "direct" ? "当前直连" : "配置不一致") : "重启后生效";
     }
     if (selectedIcon) reflectMode(control.querySelector(".agent-mode"), selectedIcon);
   }
@@ -100,8 +110,10 @@ window.createAgentBoard = function ({
       : !available ? "当前环境无法修改客户端配置"
       : !ready ? "中继暂不可用，无法开启接管"
       : relay.degraded ? "部分中继请求失败" : "";
-    if (message === notice && canManage === available && relayReady === ready
+    const mode = res ? res.codexMode ?? null : codexMode;
+    if (mode === codexMode && message === notice && canManage === available && relayReady === ready
         && order.every(id => choices?.[id] === next?.[id])) return;
+    codexMode = mode;
     choices = next;
     canManage = available;
     relayReady = ready;
@@ -110,12 +122,13 @@ window.createAgentBoard = function ({
   }
 
   async function switchMode(id, enabled) {
-    if (pending.has(id) || choices?.[id] === enabled) return;
+    if (pending.has(id) || (choices?.[id] === enabled && !needsRepair(id))) return;
     pending.set(id, enabled);
     reflectControls();
     try {
       const data = await api("POST", "/api/model-takeover", { agentId: id, enabled });
-      if (data.modelTakeover?.[id] !== enabled) throw new Error();
+      if (data.modelTakeover?.[id] !== enabled || (id === "codex" && enabled && data.codexMode !== "managed")) throw new Error();
+      if (id === "codex") codexMode = data.codexMode ?? null;
       // 并行切不同客户端时，每个响应只确认自己的那一项。
       choices = { ...choices, [id]: enabled };
       if (receivedFrame && !frameUnavailable && boardLiveAgentIds.has(id)) toast("重启 " + nameOf(id) + " 后生效");
@@ -465,7 +478,7 @@ window.createAgentBoard = function ({
 
   return {
     setInstalled(ids) { installed = ids; layout(); },
-    isDirect(id) { return choices?.[id] === false; },
+    isDirect(id) { return activeMode(id) === false; },
     updateStatus, renderCard, applyFrame, setUnavailable, playBoardEnter,
   };
 };

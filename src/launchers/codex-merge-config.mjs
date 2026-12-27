@@ -3,7 +3,7 @@
 // codex CLI / desktop app routes through the local relay's Responses API
 // surface (POST /openai/<seg>/v1/responses).
 //
-// Same pure-text surgery family as kimi-merge-config.mjs: no TOML parser, the
+// The merge preserves user text. Use TOML ranges for selector edits. The
 // managed block is regenerated wholesale on every merge and marked with
 // comment markers, and because the desktop app rewrites config.toml itself and
 // drops every comment line (the kimi :113-121 incident, same disease), any
@@ -67,6 +67,7 @@
 // and catalog in full on the next sync. The legacy "openai" +
 // openai_base_url manual pairing is NOT official mode and still migrates.
 
+import { getStaticTOMLValue, parseTOML, traverseNodes } from "toml-eslint-parser";
 import { nativeModelState, restoreNativeModel } from "./native-model.mjs";
 import { readFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -376,6 +377,34 @@ export function detectCodexOfficialMode(existingText) {
     || /^\s*\[model_providers\."?anyswitch-/m.test(text);
 }
 
+// Only change the top-level scalar. Preserve the key spelling, comments and profiles.
+function providerSelection(text) {
+  const tree = parseTOML(text);
+  const field = tree.body[0].body.find(node => node.type === "TOMLKeyValue" &&
+    node.key.keys.length === 1 && getStaticTOMLValue(node.key)[0] === "model_provider");
+  if (!field) return { value: null };
+  const value = getStaticTOMLValue(field.value);
+  if (typeof value !== "string" || !value || /[\x00-\x1f]/.test(value)) throw new Error("Invalid Codex provider");
+  const [start, end] = field.value.range;
+  return { value, replace: id => text.slice(0, start) + tomlString(id) + text.slice(end) };
+}
+
+// A Relay stop temporarily restores the native selector. Only resume when
+// that exact choice is still on disk; an intervening user edit takes priority.
+export function resumeAfterWithdrawal(root, path) {
+  const previous = readSidecar(root);
+  const current = providerSelection(readCodexConfigToml(path)).value;
+  if (current?.startsWith(MANAGED_ID_PREFIX)) return previous.nativeProvider ?? null;
+  return current && current === previous.resume ? current : null;
+}
+
+export function restoreCodexProvider(text, previous) {
+  const id = previous.nativeProvider;
+  if (typeof id !== "string" || !id || id.startsWith(MANAGED_ID_PREFIX) || /[\x00-\x1f]/.test(id)) return text;
+  const selection = providerSelection(text);
+  return selection.value?.startsWith(MANAGED_ID_PREFIX) ? selection.replace(id) : text;
+}
+
 // Fresh installs never carried a manual config, so codex resolves its
 // built-in "openai" provider and sends every catalog model to
 // api.openai.com — persistent "request timed out" (2026-11-20). Anchor the
@@ -615,10 +644,10 @@ function collapseTopLevelBlankRun(text) {
   return [...lines.slice(0, runStart), "", ...lines.slice(firstTable)].join("\n");
 }
 
-export function mergeCodexConfigToml(existingText, managedProviders, port, token, autoChannel = null, catalogTemplate = null, effortCatalog = null) {
+export function mergeCodexConfigToml(existingText, managedProviders, port, token, autoChannel = null, catalogTemplate = null, effortCatalog = null, { enableCodex = false } = {}) {
   // Official (direct) mode is judged on the raw text, before any strip — the
   // legacy openai_base_url residue must stay visible to the detector.
-  const official = detectCodexOfficialMode(existingText ?? "");
+  const official = !enableCodex && detectCodexOfficialMode(existingText ?? "");
   const preserved = dropLegacyKeys(stripManagedTables(stripManagedBlock(existingText ?? "")));
   // Rebuilding the block drops the shared provider after the last active mapping is removed.
   const providers = withAggregateChannel(managedProviders, autoChannel);
@@ -635,6 +664,12 @@ export function mergeCodexConfigToml(existingText, managedProviders, port, token
   let head = collapseTopLevelBlankRun(pointer.text);
   let catalogPointer = "none";
   if (!official) {
+    if (enableCodex && managed.length) {
+      const selection = providerSelection(head);
+      if (selection.value && !managed.map(managedProviderId).includes(selection.value)) {
+        head = selection.replace(managedProviderId(aggregateKey ?? managed[0]));
+      }
+    }
     head = anchorDefaultModelProvider(head, managed, aggregateKey);
     if (pointer.userPointer !== null) {
       catalogPointer = "user";
@@ -662,6 +697,42 @@ export function mergeCodexConfigToml(existingText, managedProviders, port, token
   }
   const protectedText = protectModelKey(protectModelProvider(merged, managed, aggregateKey), catalogModels, catalogPointer);
   return { text: protectedText, managed, catalogModels, catalogPointer, effortCatalog, official };
+}
+
+// Check the selected table, not just the presence of managed tables. Never return
+// parsed client data or parser diagnostics to the panel or sync log.
+export function inspectCodexMode(configPath, port, token, store) {
+  try {
+    const tree = parseTOML(readCodexConfigToml(configPath));
+    traverseNodes(tree, {
+      enterNode(node) {
+        if (node.type === "TOMLKey" && getStaticTOMLValue(node).some(key =>
+          ["__proto__", "constructor", "prototype"].includes(key))) throw new Error("Unsupported key");
+      },
+      leaveNode() {},
+    });
+    const config = getStaticTOMLValue(tree);
+    const id = config.model_provider;
+    if (id === undefined) return "conflict";
+    if (!id.startsWith(MANAGED_ID_PREFIX)) return "direct";
+    const channels = withAggregateChannel(extractManagedProviders(store), deriveCodexAggregateChannel(store));
+    const key = id.slice(MANAGED_ID_PREFIX.length);
+    if (!Object.hasOwn(channels, key)) return "conflict";
+    const segment = channels[key].baseUrlSegment ?? key;
+    const selected = config.model_providers?.[id];
+    if (!token || selected?.base_url !== `http://127.0.0.1:${port}/openai/${encodeURIComponent(segment)}/v1` ||
+        selected.wire_api !== "responses" || (selected.requires_openai_auth ?? false) !== false ||
+        selected.experimental_bearer_token !== token || selected.http_headers?.Authorization !== `Bearer ${token}` ||
+        selected.env_key !== undefined) return "conflict";
+    if (typeof config.model_catalog_json !== "string" || !config.model_catalog_json.trim()) return "conflict";
+    if (config.model_catalog_json === CATALOG_POINTER_VALUE) {
+      const { models } = JSON.parse(readFileSync(catalogFilePath(dirname(configPath)), "utf8"));
+      if (!Array.isArray(models) || !models.length || models.some(m => !m?.slug)) return "conflict";
+    }
+    return "managed";
+  } catch {
+    return "conflict";
+  }
 }
 
 export function readCodexConfigToml(filePath) {
@@ -740,13 +811,15 @@ function removeCatalogFile(codexDir) {
 // leaving it out (the only production form) reads the shipped asset.
 // Fail-closed: a config whose managed block cannot be parsed is reported,
 // never overwritten.
-export function writeCodexConfig(store, port, token, sidecarRoot, configPath = codexConfigPath(), catalog = null, effortsEnabled = null, catalogTemplateOverride = undefined) {
+export function writeCodexConfig(store, port, token, sidecarRoot, configPath = codexConfigPath(), catalog = null, effortsEnabled = null, catalogTemplateOverride = undefined, { enableCodex = false } = {}) {
   const managedProviders = extractManagedProviders(store);
   const autoChannel = deriveCodexAggregateChannel(store);
   const previous = readSidecar(sidecarRoot);
   const previousManaged = previous.providers;
+  const conflict = { ok: false, unchanged: true, mode: "conflict", reason: "Codex 配置无法接管，请检查配置和可用模型", catalog: untouchedCatalog() };
+  if (enableCodex && !autoChannel && !Object.keys(managedProviders).length) return conflict;
   if (Object.keys(managedProviders).length === 0 && !autoChannel && previousManaged.length === 0) {
-    return { ok: true, unchanged: true, reason: "no Anyswitch providers with models", catalog: untouchedCatalog() };
+    return { ok: true, unchanged: true, mode: "conflict", reason: "no Anyswitch providers with models", catalog: untouchedCatalog() };
   }
   let existing;
   try {
@@ -762,14 +835,17 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
     ? (catalog ?? catalogForRoot(sidecarRoot))
     : null;
   let merged;
+  let original;
   try {
-    merged = mergeCodexConfigToml(existing, managedProviders, port, token, autoChannel, catalogTemplate, effectiveCatalog);
-  } catch (error) {
-    if (error?.code === "UNPARSEABLE_CODEX_CONFIG") {
-      return { ok: false, unchanged: true, reason: error.message, catalog: untouchedCatalog() };
-    }
-    throw error;
+    original = providerSelection(existing).value;
+    if (original && original === previous.resume && (autoChannel || Object.keys(managedProviders).length)) enableCodex = true;
+    const input = !Object.keys(managedProviders).length && !autoChannel ? restoreCodexProvider(existing, previous) : existing;
+    merged = mergeCodexConfigToml(input, managedProviders, port, token, autoChannel, catalogTemplate, effectiveCatalog, { enableCodex });
+    parseTOML(merged.text);
+  } catch {
+    return conflict;
   }
+  if (enableCodex && merged.catalogPointer === "none") return conflict;
   // The catalog file lands before the config that points at it, so a codex
   // launch racing the sync can never meet a dangling model_catalog_json
   // pointer.
@@ -802,6 +878,10 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
     catalogStatus = { state: "removed", entries: 0, reason: CATALOG_REASON_REMOVED };
   }
   const state = merged.managed.length ? nativeModelState("codex", existing, previous, merged) : {};
+  if (merged.managed.length) {
+    if (original && !original.startsWith(MANAGED_ID_PREFIX)) state.nativeProvider = original;
+    else if (previous.nativeProvider) state.nativeProvider = previous.nativeProvider;
+  }
   if (!merged.managed.length) merged.text = restoreNativeModel("codex", merged.text, previous);
   const writeResult = writeCodexConfigToml(configPath, merged.text);
   if (writeResult.ok) {
@@ -813,5 +893,9 @@ export function writeCodexConfig(store, port, token, sidecarRoot, configPath = c
     // next sync.
     if (catalogStatus.state === "removed") removeCatalogFile(dirname(configPath));
   }
-  return { ...writeResult, catalog: catalogStatus };
+  const mode = inspectCodexMode(configPath, port, token, store);
+  if (enableCodex && mode !== "managed") {
+    return { ...writeResult, ok: false, mode, catalog: catalogStatus, reason: "Codex 接管配置未生效" };
+  }
+  return { ...writeResult, mode, catalog: catalogStatus };
 }

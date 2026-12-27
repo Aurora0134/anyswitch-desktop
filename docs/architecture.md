@@ -159,7 +159,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - Relay 启动、渠道变化、设置更新、令牌轮换与手动同步只写入已接管的 Agent。启动器对直连 Agent 沿用客户端环境，写配置前在同一把跨进程锁内复查接管状态和 Relay 可用性。退出时撤回托管模型并保留选择。切回直连时，切换前已存在且仍存活的 Agent 主进程在其生命周期内继续获准访问本机中继，避免正在进行的客户端会话被拒绝；这些主进程全部退出后恢复按直连拒绝，新启动的客户端使用原生配置。进程探测不可用或结果不完整时维持放行，只有确认旧主进程全部退出才恢复拒绝。Claude Desktop 的自设网关由用户管理，Anyswitch 仅在接管时刷新指向本机的网关令牌。
 - 内置终端在新建、续接、重开和切换 Agent 时读取当前选择。完整启动命令携带全新的环境变量变更集，直连传空集，避免保留上一会话的本地中继地址、令牌或对原生凭据的删除标记。
 - 撤回复用各客户端的托管条目识别逻辑，只恢复被接管的模型选择，保留用户后续修改、Skills、预设与启动器。
-- Codex 托管提供商只用本机 Relay 凭据，不要求 OpenAI 官方认证，避免启动时等待官方工作区查询。使用托管提供商时，官方账号及依赖该账号的云端功能不可用。同步不读写 Codex 的 `auth.json`；切回直连后撤下托管提供商和模型目录指针，由 Codex 按原生配置加载账号和模型。
+- Codex 托管提供商只用本机 Relay 凭据，不要求 OpenAI 官方认证，避免启动时等待官方工作区查询。使用托管提供商时，官方账号及依赖该账号的云端功能不可用。同步不读写 Codex 的 `auth.json`。看板区分接管偏好和磁盘配置：选择器缺失或托管配置校验失败时显示「配置不一致」，选用其他提供商时显示「当前直连」。点击「重新接管」会重新选择托管提供商，写后核对地址、认证和托管模型目录。切回直连时恢复被替换的原生提供商，保留用户后续改选。Relay 临时退出恢复原生提供商后，仅在该选择未变时恢复接管。
 - `src/launchers/codex-launcher.mjs` / `opencode-launcher.mjs` / `pi-launcher.mjs` / `zcode-launcher.mjs` / `dsh-launcher.mjs` / `kimi-launcher.mjs` / `qoder-launcher.mjs` / `grok-launcher.mjs` / `workbuddy-launcher.mjs` / `zcode-cli-launcher.mjs` — 各客户端启动器只为接管中的 Agent 连接 Relay，直连或连接失败时按原生环境启动。连接成功后同步托管配置，按各客户端约定提供鉴权与实例标识，并设置 NO_PROXY 后启动客户端。`src/launchers/zcode-cli-launcher.mjs` 使用独立槽位 `%LOCALAPPDATA%\Anyswitch Desktop\zcode-cli`。
 - `src/launchers/qoder-cdp-refresh.mjs` — Qoder 模型目录重载：带只绑 127.0.0.1 的 DevTools 端口拉起并通知渲染进程重载目录（尽力而为，不阻塞启动）。
 - opencode 启动器经 `writeOpencodeConfig` 同步 `~/.config/opencode/opencode.json`、注入 `ANYSWITCH_AGENT_INSTANCE`（`<cwd基名>-<launcher pid>`），直启无该环境变量时由 relay 走 socket→PID 兜底。
