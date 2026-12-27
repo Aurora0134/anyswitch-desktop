@@ -1,82 +1,159 @@
-import { isPlainObject, nonEmptyString, flatToolName, responseOutputText } from "./responses-common.mjs";
+import { isPlainObject, nonEmptyString, flatToolName, responseOutputText, responsesArgumentsToChat, ResponsesRequestError } from "./responses-common.mjs";
 
 // ── request tools ───────────────────────────────────────────────────────────
 
-function namespaceNestedToolKind(tool) {
-  if (typeof tool === "string") return "custom";
-  switch (tool?.type) {
-    case "function":
-      return "function";
-    case "custom":
-    case "web_search":
-    case "local_shell":
-    case "computer_use":
-      return "custom";
-    default:
-      return null;
-  }
+function toolKey(namespace, name, kind) {
+  return JSON.stringify([namespace, name, kind === "tool_search"]);
 }
 
-function namespaceToolEntries(tool) {
-  if (!isPlainObject(tool) || tool.type !== "namespace" || !nonEmptyString(tool.name) || !Array.isArray(tool.tools)) {
-    return [];
+function toolEntries(request) {
+  const entries = new Map();
+  const declared = Array.isArray(request.tools) ? request.tools : [];
+  const canSearch = declared.some(tool => tool?.type === "tool_search" && tool.execution === "client");
+  function add(tool, group, discovered) {
+    if (tool?.type === "namespace") {
+      if (!group && nonEmptyString(tool.name) && Array.isArray(tool.tools)) {
+        for (const nested of tool.tools) add(nested, tool, discovered);
+      }
+      return;
+    }
+    const namespace = group?.name ?? (nonEmptyString(tool?.namespace) ? tool.namespace : "");
+    let name = nonEmptyString(tool?.name) ? tool.name : tool?.function?.name;
+    let kind = "custom";
+    if (typeof tool === "string") {
+      name = tool;
+    } else if (tool?.type === "function") {
+      kind = "function";
+    } else if (tool?.type === "tool_search" && tool.execution === "client") {
+      kind = name = "tool_search";
+    } else if (["custom", "web_search", "local_shell", "computer_use"].includes(tool?.type)) {
+      if (!namespace && !name) name = tool.type;
+    } else {
+      return;
+    }
+    if (!nonEmptyString(name)) return;
+    const key = toolKey(namespace, name, kind);
+    const existing = entries.get(key);
+    if (existing) {
+      if (discovered) {
+        existing.deferred = false;
+        existing.groupDescription ??= group?.description;
+        // A deferred declaration may omit its schema until search returns it.
+        if (existing.kind === kind && isPlainObject(tool) && isPlainObject(existing.tool)) {
+          existing.tool = { ...tool, ...existing.tool };
+        }
+      }
+      return;
+    }
+    const deferred = canSearch && !discovered && (group?.defer_loading === true || tool.defer_loading === true);
+    entries.set(key, { tool, namespace, name, kind, deferred, groupDescription: group?.description });
   }
-  const entries = [];
-  for (const nested of tool.tools) {
-    const name = typeof nested === "string"
-      ? nested
-      : nonEmptyString(nested?.name)
-        ? nested.name
-        : nonEmptyString(nested?.function?.name)
-          ? nested.function.name
-          : "";
-    const kind = namespaceNestedToolKind(nested);
-    if (!name || !kind) continue;
-    entries.push({ namespace: tool.name, name, flatName: flatToolName(tool.name, name), tool: nested, kind });
+  for (const tool of declared) add(tool, null, false);
+  const input = Array.isArray(request.input) ? request.input : [request.input];
+  for (const item of input) {
+    if (item?.type !== "tool_search_output" || !Array.isArray(item.tools)) continue;
+    for (const tool of item.tools) add(tool, null, true);
   }
-  return entries;
+  for (const tool of allowedTools(request.tool_choice) ?? [request.tool_choice]) {
+    const choice = choiceTarget(tool);
+    if (!choice) continue;
+    const selected = entries.get(toolKey(choice.namespace, choice.name, choice.kind));
+    if (selected) selected.deferred = false;
+  }
+  return [...entries.values()].filter(entry => !entry.deferred);
+}
+
+// Reserve literal function names first, regardless of declaration order. The
+// request and response sides must make the same choice without splitting '__'.
+function toolMap(request) {
+  const entries = toolEntries(request);
+  const literal = entry => !entry.namespace && entry.kind !== "tool_search";
+  const used = new Set(entries.filter(literal).map(entry => entry.name));
+  const aliases = new Map();
+  for (const entry of entries) {
+    const { namespace, name } = entry;
+    if (literal(entry)) {
+      entry.flatName = name;
+      continue;
+    }
+    const base = flatToolName(namespace, name);
+    let flatName = base.slice(0, 64);
+    for (let index = 2; used.has(flatName); index++) {
+      const suffix = `__${index}`;
+      flatName = base.slice(0, 64 - suffix.length) + suffix;
+    }
+    used.add(flatName);
+    entry.flatName = flatName;
+    aliases.set(toolKey(namespace, name, entry.kind), flatName);
+  }
+  const lookup = (namespace, name, kind) => aliases.get(toolKey(namespace, name, kind)) ?? flatToolName(namespace, name);
+  return { entries, lookup };
+}
+
+function chatTool({ tool, kind, flatName, namespace, groupDescription }) {
+  if (kind === "tool_search") {
+    return functionToolToChat({
+      type: "function", name: flatName,
+      description: tool.description ?? "Search the client's available tools before calling them.",
+      parameters: tool.parameters ?? { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+    });
+  }
+  const converted = kind === "function"
+    ? functionToolToChat(tool)
+    : genericCustomProxyTool(flatName, typeof tool.description === "string" ? tool.description : "", tool.format);
+  converted.function.name = flatName;
+  if (nonEmptyString(groupDescription)) {
+    converted.function.description = [`Namespace ${namespace}: ${groupDescription}`, converted.function.description].filter(Boolean).join("\n\n");
+  }
+  return converted;
+}
+
+export function prepareResponseTools(body) {
+  if (Array.isArray(body.tools)) {
+    const server = body.tools.findIndex(tool => tool?.type === "tool_search" && (tool.execution ?? "server") === "server");
+    if (server >= 0) {
+      throw new ResponsesRequestError("Chat cannot execute server tool_search. Use client execution instead.", `tools[${server}].execution`);
+    }
+  }
+  const { entries, lookup } = toolMap(body);
+  // Server-executed searches can omit call_id on both history items.
+  const pendingSearches = [];
+  function history(item, index = 0) {
+    if (item?.type === "tool_search_call") {
+      const callId = item.call_id ?? item.id ?? `search_${index}`;
+      if (item.call_id == null) pendingSearches.push(callId);
+      return {
+        type: "function_call", call_id: callId,
+        name: lookup("", "tool_search", "tool_search"), arguments: responsesArgumentsToChat(item.arguments),
+      };
+    }
+    if (item?.type === "tool_search_output") {
+      const callId = item.call_id ?? pendingSearches.shift() ?? item.id ?? `search_${index}`;
+      return { type: "function_call_output", call_id: callId, output: JSON.stringify({ tools: item.tools ?? [] }) };
+    }
+    if ((item?.type === "function_call" || item?.type === "custom_tool_call") && nonEmptyString(item.namespace) && nonEmptyString(item.name)) {
+      const { namespace, ...call } = item;
+      return { ...call, name: lookup(namespace, item.name) };
+    }
+    return item;
+  }
+  return {
+    tools: entries.map(chatTool),
+    toolChoice: responsesToolChoiceToChat(body.tool_choice, lookup),
+    input: Array.isArray(body.input) ? body.input.map(history) : history(body.input),
+  };
 }
 
 export function responsesToolToChatTools(tool) {
-  if (typeof tool === "string") return tool ? [genericCustomProxyTool(tool, "")] : [];
-  switch (tool?.type) {
-    case "function": {
-      const chatTool = functionToolToChat(tool);
-      return chatTool ? [chatTool] : [];
-    }
-    case "custom":
-    case "web_search":
-    case "local_shell":
-    case "computer_use": {
-      const name = nonEmptyString(tool.name) ? tool.name : tool.type;
-      return [genericCustomProxyTool(name, typeof tool.description === "string" ? tool.description : "")];
-    }
-    case "namespace": {
-      const tools = [];
-      for (const entry of namespaceToolEntries(tool)) {
-        if (entry.kind === "function") {
-          const renamed = { ...entry.tool, name: entry.flatName };
-          if (isPlainObject(entry.tool.function)) {
-            renamed.function = { ...entry.tool.function, name: entry.flatName };
-          }
-          const chatTool = functionToolToChat(renamed);
-          if (chatTool) tools.push(chatTool);
-          continue;
-        }
-        const description = typeof entry.tool.description === "string" ? entry.tool.description : "";
-        tools.push(genericCustomProxyTool(entry.flatName, description));
-      }
-      return tools;
-    }
-    default:
-      return [];
-  }
+  return prepareResponseTools({ tools: [tool] }).tools;
 }
 
 function functionToolToChat(tool) {
   if (tool?.type !== "function") return null;
   if (isPlainObject(tool.function)) {
     const chatTool = { ...tool, function: { ...tool.function } };
+    delete chatTool.defer_loading;
+    delete chatTool.namespace;
     if (tool.strict !== undefined) {
       chatTool.function.strict ??= tool.strict;
       delete chatTool.strict;
@@ -95,18 +172,25 @@ function functionToolToChat(tool) {
 
 // Freeform custom tools ride upstream as a generic function taking one raw
 // text argument; the response side unwraps {"input": ...} back into text.
-function genericCustomProxyTool(name, description) {
+function genericCustomProxyTool(name, description, format) {
+  const instructions = [
+    description.trim() || `FREEFORM custom tool: ${name}.`,
+    'Pass a JSON object {"input":"..."}. Its input string must contain the raw tool text without extra JSON encoding or Markdown fences.',
+  ];
+  const input = { type: "string", description: "Raw freeform input for this custom tool." };
+  if (format?.type === "grammar" && nonEmptyString(format.definition)) {
+    if (format.syntax === "regex") input.pattern = format.definition;
+    instructions.push(`The decoded input string must follow this ${format.syntax} grammar:\n${format.definition}`);
+  }
   return {
     type: "function",
     function: {
       name,
-      description: description.trim().length === 0
-        ? `FREEFORM custom tool: ${name}. Put only the tool input text here.`
-        : `${description.trim()}\n\nThis is a FREEFORM tool. Do not wrap the input in JSON or markdown.`,
+      description: instructions.join("\n\n"),
       parameters: {
         type: "object",
         additionalProperties: false,
-        properties: { input: { type: "string", description: "Raw freeform input for this custom tool." } },
+        properties: { input },
         required: ["input"],
       },
     },
@@ -176,44 +260,41 @@ function inlineLocalRefs(root) {
   }
 }
 
-export function responsesToolChoiceToChat(toolChoice) {
-  if (toolChoice === undefined || toolChoice === null) return undefined;
-  if (isPlainObject(toolChoice) && (toolChoice.type === "function" || toolChoice.type === "custom")) {
-    const name = nonEmptyString(toolChoice.name) ? toolChoice.name : nonEmptyString(toolChoice.function?.name) ? toolChoice.function.name : "";
-    const namespace = nonEmptyString(toolChoice.namespace) ? toolChoice.namespace : nonEmptyString(toolChoice.function?.namespace) ? toolChoice.function.namespace : "";
-    return { type: "function", function: { name: flatToolName(namespace, name) } };
+function allowedTools(choice) {
+  return choice?.type === "allowed_tools" && Array.isArray(choice.tools) ? choice.tools : null;
+}
+
+function choiceTarget(choice) {
+  if (choice?.type === "tool_search") return { namespace: "", name: "tool_search", kind: "tool_search" };
+  if (choice?.type !== "function" && choice?.type !== "custom") return null;
+  const name = nonEmptyString(choice.name) ? choice.name : choice.function?.name ?? "";
+  const namespace = nonEmptyString(choice.namespace) ? choice.namespace : choice.function?.namespace ?? "";
+  return { namespace, name, kind: choice.type };
+}
+
+export function responsesToolChoiceToChat(toolChoice, lookup = flatToolName) {
+  function convert(choice) {
+    const target = choiceTarget(choice);
+    if (!target) return choice ?? undefined;
+    return { type: "function", function: { name: lookup(target.namespace, target.name, target.kind) } };
   }
-  return toolChoice;
+  const allowed = allowedTools(toolChoice);
+  if (allowed) return { type: "allowed_tools", allowed_tools: { mode: toolChoice.mode, tools: allowed.map(convert) } };
+  return convert(toolChoice);
 }
 
 // ── response context ────────────────────────────────────────────────────────
 
-// The response side needs two things from the original request: which tool
-// names are freeform custom proxies (their {"input": ...} arguments unwrap
-// back into text), and the fields echoed onto the response object. `ctx`
-// everywhere below is either the original Responses request body or
-// { request: <that body> }.
+// ctx is the original Responses request or { request: <that body> }.
 export function normalizeContext(ctx) {
   const request = isPlainObject(ctx?.request) ? ctx.request : isPlainObject(ctx) ? ctx : {};
   const customTools = new Set();
   const namespacedTools = new Map();
-  if (Array.isArray(request.tools)) {
-    for (const tool of request.tools) {
-      if (typeof tool === "string") {
-        if (tool) customTools.add(tool);
-        continue;
-      }
-      if (tool?.type === "custom" || tool?.type === "web_search" || tool?.type === "local_shell" || tool?.type === "computer_use") {
-        customTools.add(nonEmptyString(tool.name) ? tool.name : tool.type);
-        continue;
-      }
-      if (tool?.type === "namespace") {
-        for (const entry of namespaceToolEntries(tool)) {
-          namespacedTools.set(entry.flatName, { namespace: entry.namespace, name: entry.name, kind: entry.kind });
-          if (entry.kind === "custom") customTools.add(entry.flatName);
-        }
-      }
-    }
+  let toolSearchName;
+  for (const { namespace, name, kind, flatName } of toolMap(request).entries) {
+    if (namespace) namespacedTools.set(flatName, { namespace, name, kind });
+    if (kind === "custom") customTools.add(flatName);
+    if (kind === "tool_search") toolSearchName = flatName;
   }
   return {
     request,
@@ -221,6 +302,8 @@ export function normalizeContext(ctx) {
     hasCustomTools: customTools.size > 0,
     namespacedTools,
     hasNamespaceTools: namespacedTools.size > 0,
+    toolSearchName,
+    hasToolSearch: !!toolSearchName,
   };
 }
 
@@ -235,6 +318,7 @@ export function reconstructCustomToolInput(argumentsText) {
 }
 
 export function responseToolTarget(context, name) {
+  if (name && name === context.toolSearchName) return { name: "tool_search", namespace: "", kind: "tool_search" };
   const namespaced = context.namespacedTools?.get(name);
   if (namespaced) return namespaced;
   return { name, namespace: "", kind: context.customTools.has(name) ? "custom" : "function" };
@@ -243,6 +327,16 @@ export function responseToolTarget(context, name) {
 export function responseToolCallItem(callId, name, argumentsText, context) {
   const target = responseToolTarget(context, name);
   const namespace = target.namespace ? { namespace: target.namespace } : {};
+  if (target.kind === "tool_search") {
+    return {
+      id: `ts_${callId}`,
+      type: "tool_search_call",
+      execution: "client",
+      call_id: callId,
+      arguments: JSON.parse(responsesArgumentsToChat(argumentsText)),
+      status: "completed",
+    };
+  }
   if (target.kind === "custom") {
     return {
       id: `ctc_${callId}`,

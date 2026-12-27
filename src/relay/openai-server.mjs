@@ -4,6 +4,9 @@ import { parseOpenAIPath, buildOpenAIPath, AGENT_SEGMENT_SEPARATOR, AGGREGATE_EN
 import { createHandler, errorBody, extractPresentedToken } from "./handler.mjs";
 import { sendJson, runStreamWithKeepAlive, openAIStreamChannel, anthropicStreamChannel, responsesStreamChannel, appendFailoverContext, logIdentitySegment } from "./stream-pipe.mjs";
 import { translateResponsesRequest } from "./responses-translate.mjs";
+import { ResponsesRequestError } from "./responses-common.mjs";
+import { ResponsesState } from "./responses-state.mjs";
+import { FROM_RESPONSES } from "./responses-compat.mjs";
 import { validateStore } from "../store/store-schema.mjs";
 import { isPoolFailoverStatus, resolvePool } from "../channels/pool-routing.mjs";
 import { deriveVisibleChannels } from "../channels/pool-providers.mjs";
@@ -611,6 +614,7 @@ export function createOpenAIRelayServer(deps) {
   const routingDeps = { ...deps, mappingBalancer: deps.mappingBalancer ?? createLoadBalancer() };
   const handler = createOpenAIHandler(routingDeps);
   const anthropicHandler = createHandler(routingDeps);
+  const responseState = new ResponsesState();
 
   const server = createServer(async (req, res) => {
     if (!isLoopback(req.socket.remoteAddress)) {
@@ -1258,7 +1262,20 @@ export function createOpenAIRelayServer(deps) {
         // 会话 id 命中时迟绑定通道一并压住（视作 explicitId）。prompt_cache_key
         // 只用于归属：翻译层字段白名单不含它，绝不透给上游。
         const sessionInstanceId = codexBackground || openaiAgentId !== "codex" ? null : codexSessionInstanceId(body);
-        const chatBody = { ...translateResponsesRequest(body), stream: true };
+        const presented = extractPresentedToken(req.headers);
+        if (!presented || !relayTokenAccepted(deps, presented)) {
+          sendJson(res, 401, openAIError("authentication_error", presented ? "invalid relay token" : "missing Authorization header"));
+          return;
+        }
+        const responsesCtx = responseState.prepare(body, {
+          presented, route: parsedRoute.providerId, agent: openaiAgentId, instance: req.headers["x-agent-instance"],
+          compact: path.endsWith("/compact") || codexTurnMetadata(req, body)?.request_kind === "compaction",
+          logger: deps.logger,
+        });
+        // The translator echoes the original reference, but Chat gets only
+        // the materialized history, never an upstream-specific reference.
+        const { previous_response_id, ...resolved } = responsesCtx.request;
+        const chatBody = { ...translateResponsesRequest(resolved), stream: true, [FROM_RESPONSES]: true };
         // 提交窗在途桥（2026-11-17）：同 chat 路由的 clientPid 捎带（见彼处注）。
         // codex 后台流量按隔离口径连 pid 也不捎带——collector 侧本就排除，这里
         // 连反查都省掉。同一 socket 只反查一次：身份合成的兜底档复用这笔
@@ -1339,7 +1356,7 @@ export function createOpenAIRelayServer(deps) {
             // The original Responses body is the translator's ctx: freeform
             // custom-tool names and the request fields echoed onto the
             // response object both come from it.
-            responsesCtx: body,
+            responsesCtx,
             ...(memberPlan
               ? {
                   callUpstreams: memberPlan.members.map((member) => ({
@@ -1594,6 +1611,12 @@ export function createOpenAIRelayServer(deps) {
 
       sendJson(res, 404, openAIError("not_found_error", `unsupported endpoint ${req.method} ${path}`));
     } catch (error) {
+      if (error instanceof ResponsesRequestError && !res.headersSent) {
+        const body = openAIError("invalid_request_error", error.message);
+        body.error.param = error.param;
+        sendJson(res, 400, body);
+        return;
+      }
       if (error instanceof BodyTooLargeError) {
         if (!res.headersSent) {
           sendJson(res, 413, openAIError("invalid_request_error", "request body exceeds the maximum allowed size"));
@@ -1608,6 +1631,7 @@ export function createOpenAIRelayServer(deps) {
     }
   });
 
+  server.once("close", () => responseState.clear());
   return server;
 }
 

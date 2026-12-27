@@ -288,9 +288,10 @@ function omitReplayedCalls(frames, replayed) {
 export class OpenAIStreamGuard {
   constructor({
     fillChunkEnvelope = null, envelopeSeed = null, priorCalls = [], captureShadow = true,
-    retainOutput = false, limits, retainedBytes = 0, onUsage = null,
+    retainOutput = false, responses = false, limits, retainedBytes = 0, onUsage = null,
   } = {}) {
     this.captureShadow = captureShadow;
+    this.responses = responses;
     this.retainOutput = retainOutput || captureShadow;
     this.limits = { ...DEFAULT_LIMITS, ...limits };
     this.onUsage = onUsage;
@@ -323,6 +324,8 @@ export class OpenAIStreamGuard {
     this.pendingDone = ""; // [DONE] line withheld until the verdict
     this.holdBlank = false; // also withhold the blank line right after [DONE]
     this.calls = new Map(); // accumulated id, name and arguments per tool index
+    this.invalidToolFragment = false;
+    this.legacyCallId = null;
     this.pendingTools = null; // shared, byte-bounded hold for overlapping calls
     // Resume only from output actually released to the client.
     this.forwardedText = "";
@@ -350,7 +353,7 @@ export class OpenAIStreamGuard {
     this.sawContent = false; // some text/reasoning was proven mid-stream
     this.sawText = false; // the stream carried actual answer text
     this.sawReasoning = false; // the stream carried reasoning/thinking text
-    this.sawLengthFinish = false; // a choice carried finish_reason "length"
+    this.sawIncompleteFinish = false; // budget stop or Responses content filter
     this.sawMalformedJson = false; // a data: line looked like JSON but failed to parse
     this.finished = false;
   }
@@ -403,7 +406,7 @@ export class OpenAIStreamGuard {
       // Withhold the terminator until the verdict: a rejected stream must
       // not look like a normal completion.
       this.sawDone = true;
-      if (this.holding) this.hold(line);
+      if (this.holding && !this.responses) this.hold(line);
       else {
         this.pendingDone = line;
         this.holdBlank = true;
@@ -444,8 +447,26 @@ export class OpenAIStreamGuard {
       return "";
     }
 
+    // A gateway may interleave choices across separate frames or reorder
+    // them. Only choice zero supplies output; keep frame-level usage intact.
+    let filtered = false;
+    if (this.responses && Array.isArray(parsed.choices) && parsed.choices.length) {
+      const selected = parsed.choices.find(choice => choice?.index === 0)
+        ?? (parsed.choices[0]?.index == null ? parsed.choices[0] : null);
+      filtered = !selected || parsed.choices.length > 1;
+      if (filtered) parsed.choices = selected ? [selected] : [];
+    }
     const delta = parsed.choices?.[0]?.delta;
+    if (this.responses && delta?.function_call) {
+      // The legacy single function call has no id and can fragment its name.
+      if (!delta.tool_calls?.length) {
+        this.legacyCallId ??= `call_${randomUUID()}`;
+        delta.tool_calls = [{ index: 0, id: this.legacyCallId, function: delta.function_call }];
+      }
+      delete delta.function_call;
+    }
     if (this.retainOutput && delta) {
+      if (this.responses && hasText(delta.refusal)) this.charge(Buffer.byteLength(delta.refusal));
       for (const key of RETAINED_FIELDS) {
         if (typeof delta[key] === "string") this.charge(Buffer.byteLength(delta[key]));
       }
@@ -458,7 +479,12 @@ export class OpenAIStreamGuard {
     this.trackContent(parsed);
     // Route each delta exactly once, using the state at this frame. A later
     // tool name may lift the initial hold, but must not change earlier frames.
-    const forward = this.routeForward(rewriteDataLine(line, parsed, this.envelope, thinkingTouched), parsed);
+    // Responses tools are executable as soon as the client sees the item.
+    // Keep them in the per-index accumulator until the entire turn passes;
+    // text, reasoning and usage sharing the same frame can flow normally.
+    const heldCalls = this.responses && Array.isArray(delta?.tool_calls);
+    if (heldCalls) delete delta.tool_calls;
+    const forward = this.routeForward(rewriteDataLine(line, parsed, this.envelope, thinkingTouched || heldCalls || filtered), parsed);
     if (!this.holding) return forward;
     this.hold(forward);
     if (!this.isHealthy(parsed)) return "";
@@ -613,7 +639,7 @@ export class OpenAIStreamGuard {
     for (const choice of parsed.choices ?? []) {
       const delta = choice?.delta;
       if (!delta) continue;
-      if (typeof delta.content === "string" && delta.content.length > 0) this.sawText = true;
+      if (hasText(delta.content) || (this.responses && hasText(delta.refusal))) this.sawText = true;
       for (const field of REASONING_FIELDS) {
         if (typeof delta[field] === "string" && delta[field].length > 0) this.sawReasoning = true;
       }
@@ -623,10 +649,24 @@ export class OpenAIStreamGuard {
   trackToolCalls(parsed) {
     for (const choice of parsed.choices ?? []) {
       if (choice?.finish_reason) this.sawFinishReason = true;
-      if (choice?.finish_reason === "length") this.sawLengthFinish = true;
+      if (choice?.finish_reason === "length" || (this.responses && choice?.finish_reason === "content_filter")) {
+        this.sawIncompleteFinish = true;
+      }
       const calls = choice?.delta?.tool_calls;
       if (!Array.isArray(calls)) continue;
       for (const call of calls) {
+        if (this.responses) {
+          // An unindexed fragment is unambiguous only for a single call.
+          // Never silently drop a damaged continuation after an empty header.
+          if (call && typeof call === "object" && call.index == null && calls.length === 1 && this.calls.size <= 1) {
+            call.index = this.calls.keys().next().value ?? 0;
+          }
+          if (!Number.isSafeInteger(call?.index) || call.index < 0 ||
+              (call.function?.arguments !== undefined && typeof call.function.arguments !== "string")) {
+            this.invalidToolFragment = true;
+            continue;
+          }
+        }
         if (call === null || typeof call !== "object" || call.index == null) continue;
         let rec = this.calls.get(call.index);
         if (rec === undefined) {
@@ -638,8 +678,18 @@ export class OpenAIStreamGuard {
           checkLimit("tool count", this.calls.size + 1, this.limits.toolCalls);
           this.calls.set(call.index, rec);
         }
+        // A reused index cannot change owners. Fragments from different
+        // calls can accidentally concatenate into perfectly valid JSON.
+        if (this.responses && ((rec.id && hasText(call.id) && rec.id !== call.id)
+            || (rec.id !== this.legacyCallId && rec.name && hasText(call.function?.name) && rec.name !== call.function.name))) {
+          this.invalidToolFragment = true;
+          continue;
+        }
         if (hasText(call.id)) rec.id = call.id;
-        if (hasText(call.function?.name)) rec.name = call.function.name;
+        if (hasText(call.function?.name)) {
+          if (this.legacyCallId && rec.id === this.legacyCallId) rec.name += call.function.name;
+          else rec.name = call.function.name;
+        }
         if (typeof call.function?.arguments === "string") rec.args += call.function.arguments;
       }
     }
@@ -649,10 +699,11 @@ export class OpenAIStreamGuard {
   // tool call (id + name) also releases — the caller lifts the hold the
   // moment this returns true, so no turn is ever held past its first proof.
   isHealthy(parsed) {
+    if (this.responses && this.sawIncompleteFinish) return true;
     for (const choice of parsed.choices ?? []) {
       const delta = choice?.delta;
       if (!delta) continue;
-      if (typeof delta.content === "string" && delta.content.length > 0) return true;
+      if (hasText(delta.content) || (this.responses && hasText(delta.refusal))) return true;
       for (const field of REASONING_FIELDS) {
         if (typeof delta[field] === "string" && delta[field].length > 0) return true;
       }
@@ -688,7 +739,7 @@ export class OpenAIStreamGuard {
     // Responses translator already reports it as an "incomplete" response
     // (finish_reason "length"), and codex reads that as a normal
     // completion — flagging it here would turn a budget stop into a retry.
-    if (this.sawLengthFinish) return false;
+    if (this.sawIncompleteFinish) return false;
     // A turn with no terminator at all is a mid-word cut, not a think-only
     // turn — the truncation verdict owns that case.
     return this.sawDone || this.sawFinishReason;
@@ -749,6 +800,12 @@ export class OpenAIStreamGuard {
   // chunk() first is the caller's job.
   finish() {
     this.finished = true;
+    // A filter or budget stop is a valid incomplete response, not proof
+    // that even a syntactically valid tool header is ready to execute.
+    if (this.responses && this.sawIncompleteFinish) {
+      this.calls.clear();
+      this.invalidToolFragment = false;
+    }
     const openTail = this.releaseTools();
     const repairTail = this.flushThinkingRepair();
     const tail = openTail + (this.holding ? this.held : repairTail + this.pendingDone) + this.partial;
@@ -790,7 +847,9 @@ export class OpenAIStreamGuard {
           error: streamError(THINK_ONLY_MESSAGE, UPSTREAM_INCOMPLETE_CODE),
         };
       }
-      return { action: "empty", tail };
+      // Responses intentionally keeps a tool-only generation uncommitted
+      // until the termination and argument checks below have both passed.
+      if (!this.responses || (!this.calls.size && !this.invalidToolFragment)) return { action: "empty", tail };
     }
     if (this.sawUpstreamError) {
       // The gateway aborted the generation with an in-stream error frame —
@@ -811,6 +870,7 @@ export class OpenAIStreamGuard {
       };
     }
     if (this.hasIncompleteToolCall()) {
+      if (this.responses) return { action: "error", reason: "incomplete_tool_call", error: toolCallError() };
       return { action: "error", reason: "incomplete_tool_call", errorLine: toolCallErrorLine() };
     }
     if (this.sawMalformedJson) {
@@ -830,7 +890,7 @@ export class OpenAIStreamGuard {
     // look like a normal completion.
     if (!this.sawDone && !this.sawFinishReason) {
       return {
-        action: "error",
+        action: this.holding ? "reject" : "error",
         reason: "mid_word_truncation",
         truncated: true,
         error: streamError(MID_WORD_TRUNCATION_MESSAGE, UPSTREAM_INCOMPLETE_CODE),
@@ -840,9 +900,9 @@ export class OpenAIStreamGuard {
     }
     // The stream terminated cleanly but a tool call's arguments do not parse
     // as JSON: the argument string was silently truncated mid-way.
-    if (this.pendingTools || this.hasTruncatedToolArgs()) {
+    if (this.pendingTools || this.invalidToolFragment || this.hasTruncatedToolArgs()) {
       return {
-        action: "error",
+        action: this.holding ? "reject" : "error",
         reason: "truncated_tool_args",
         truncated: true,
         error: streamError(TRUNCATED_TOOL_ARGS_MESSAGE, UPSTREAM_INCOMPLETE_CODE),
@@ -861,6 +921,12 @@ export class OpenAIStreamGuard {
         errorLine: streamErrorLine(THINK_ONLY_MESSAGE, UPSTREAM_INCOMPLETE_CODE),
         tail,
       };
+    }
+    if (this.responses && this.calls.size) {
+      const tool_calls = Array.from(this.calls, ([index, { id, name, args }]) =>
+        ({ index, id, type: "function", function: { name, arguments: args } }));
+      const tools = `data: ${JSON.stringify({ choices: [{ delta: { tool_calls } }] })}\n\n`;
+      return { action: "pass", tail: this.held + repairTail + tools + this.pendingDone };
     }
     return { action: "pass", tail };
   }

@@ -1,3 +1,13 @@
+// Only fixed, client-safe descriptions belong in validation errors. Never
+// include the input, opaque state, tool arguments or attachment contents.
+export class ResponsesRequestError extends Error {
+  constructor(message, param) {
+    super(message);
+    this.name = "ResponsesRequestError";
+    this.param = param;
+  }
+}
+
 export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }

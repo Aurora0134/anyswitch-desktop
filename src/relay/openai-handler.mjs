@@ -12,6 +12,7 @@ import { buildChannelModelSlugCatalog } from "../channels/channel-model-slug.mjs
 import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/text-models.mjs";
 import { requestHasImages, serializeChatRequest, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { repairNonStreamThinking } from "./thinking-repair.mjs";
+import { FROM_RESPONSES, responsesFallback } from "./responses-compat.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
 
 // The optional `code` rides inside the error object. OpenAI's own error
@@ -26,17 +27,15 @@ export function openAIError(type, message, code = null) {
 }
 
 // The body the keep-alive loop re-issues when a truncated turn is resumed.
-// Everything the client has already seen goes back upstream as the
-// assistant's partial output: text, reasoning, and every completed tool
-// call. The resume instruction names the shape so the model does not start
-// over.
+// A generated call has no tool result yet. Do not append unmatched
+// tool_calls or imply that the client already executed it.
 //
 // The shape is chosen per wire: Anthropic gets a native assistant prefill
 // (the model continues from the partial turn), OpenAI-compatible upstreams
 // get an assistant turn plus a continuation hint. The caller passes the
 // original request body and the shadow; the result is a body the upstream
 // sees as one continued turn.
-export function buildResumeBody(originalBody, shadow) {
+export function buildResumeBody(originalBody, shadow, wire = null) {
   if (shadow === null || shadow === undefined) return originalBody;
 
   const text = typeof shadow.text === "string" ? shadow.text : "";
@@ -52,10 +51,12 @@ export function buildResumeBody(originalBody, shadow) {
   // Anthropic wire: assistant prefill. The partial output is the last
   // assistant message, and the model continues from it. No continuation
   // instruction is needed — the prefill IS the continuation.
-  // A Chat user message also has array content when it carries a picture.
-  const chatImage = messages.some((m) => m?.role === "user" && Array.isArray(m.content)
-    && m.content.some((part) => part?.type === "image_url"));
-  if (!chatImage && (original.system !== undefined || messages.some((m) => m?.role === "user" && Array.isArray(m?.content)))) {
+  // Both wires can carry arrays of text. Only infer from distinctive blocks
+  // when a caller has no explicit wire.
+  const anthropic = wire === "anthropic" || (wire === null && (original.system !== undefined ||
+    messages.some(m => Array.isArray(m?.content) && m.content.some(part =>
+      ["tool_result", "tool_use", "image", "document"].includes(part?.type)))));
+  if (anthropic) {
     // Build the prefill content: text blocks for text, tool_use blocks for
     // completed calls. Reasoning is folded into the first text block (the
     // Anthropic wire has no separate reasoning content type on input).
@@ -90,28 +91,16 @@ export function buildResumeBody(originalBody, shadow) {
   const assistantMessage = { role: "assistant" };
   if (reasoning) assistantMessage.reasoning_content = reasoning;
   if (text) assistantMessage.content = text;
-  if (calls.length > 0) {
-    assistantMessage.tool_calls = calls.map((call) => ({
-      id: call.id,
-      type: "function",
-      function: { name: call.name, arguments: call.args },
-    }));
-  }
-  if (text || reasoning || calls.length > 0) {
-    messages.push(assistantMessage);
-  }
+  if (text || reasoning) messages.push(assistantMessage);
   // The continuation hint: tell the model what was already emitted so it
   // continues instead of restarting. "已输出" 是给模型看的，不是给用户看的。
   const alreadyEmitted = [];
   if (text) alreadyEmitted.push(`正文「${text.slice(0, 50)}${text.length > 50 ? "…" : ""}」`);
   if (reasoning) alreadyEmitted.push("一段思考");
-  if (calls.length > 0) alreadyEmitted.push(`${calls.length} 个已完成的工具调用`);
+  if (calls.length > 0) alreadyEmitted.push(`工具请求（${calls.map(call => call.name).join("、")}，尚无结果）`);
   messages.push({
     role: "user",
-    content:
-      alreadyEmitted.length > 0
-        ? `上一段输出中${alreadyEmitted.join("、")}已发给用户。请从被打断处继续输出，不要重复已输出内容，也不要重新执行已完成的工具调用。`
-        : "请从被打断处继续输出，不要重复已输出内容。",
+    content: `上一段输出中${alreadyEmitted.join("、")}已发给用户。请从被打断处继续输出，不要重复已输出内容。`,
   });
 
   return { ...original, messages };
@@ -516,63 +505,35 @@ export function createOpenAIHandler(deps) {
     // 429/5xx 是上游的问题，不改变「我还能服务」这个事实。
     serviceHealth?.recordSuccess();
 
-    // The wire body carries an effort level in two flavors: the relay injected
-    // one, or the client named its own in the request body (codex's Responses
-    // translation puts reasoning.effort there directly). A 400/422 whose
-    // wording names the parameter is the channel saying it cannot take it at
-    // all, so the strip retry below must fire for either flavor — a
-    // client-chosen level used to fail the whole request instead of degrading
-    // to no level (responses-translate.mjs documents this exact contract).
-    const effortOnWire = EFFORT_REQUEST_FIELD in outboundBody;
-
-    // A gateway that does not take the parameter at all gets the same request
-    // back off without it, once; the channel is then left alone for the rest of
-    // this process's life. Injected or client-named, the removal is the same
-    // one-shot field strip — the latch only governs future INJECTION, a
-    // client's own field keeps arriving per request.
-    let firstRejectionDetail = null;
-    if (!upstream.ok && (effortOnWire || (requestHasImages(outboundBody) && imageFallbackGate()))) {
-      firstRejectionDetail = await readResponseText(upstream);
-    }
-
-    let effortRetried = false;
-    if (!upstream.ok && effortOnWire) {
-      if (looksLikeEffortRejection(upstream.status, firstRejectionDetail ?? "")) {
-        upstreamFetch.releaseResponse?.(upstream);
+    // Each retry consumes one feature of the last rejected body. A gateway
+    // may validate effort, summary, images and system position in any order.
+    // Never replay a rejected field or relax the requested output schema.
+    while (!upstream.ok && [400, 415, 422].includes(upstream.status)) {
+      const effort = EFFORT_REQUEST_FIELD in outboundBody;
+      const images = requestHasImages(outboundBody) && imageFallbackGate();
+      const translated = outboundBody[FROM_RESPONSES] && upstream.status !== 415;
+      if (!effort && !images && !translated) break;
+      const detail = await readResponseText(upstream);
+      let retry = translated ? responsesFallback(outboundBody, detail, logger) : null;
+      if (!retry && effort && looksLikeEffortRejection(upstream.status, detail)) {
         efforts.noteRejected(providerId);
-        try {
-          upstream = await send(efforts.withoutEffort(outboundBody));
-          effortRetried = true;
-        } catch (err) {
-          if (options.signal?.aborted) {
-            throw err;
-          }
-          return { status: 502, body: openAIError("api_error", "the upstream provider could not be reached") };
+        retry = efforts.withoutEffort(outboundBody);
+      }
+      if (!retry && images && looksLikeTextOnlyRejection(upstream.status, detail)) {
+        const { body: stripped, count } = stripImages(outboundBody);
+        if (count > 0) {
+          retry = stripped;
+          noteImageFallback({ providerId, modelId, count, via: "fallback", logger });
         }
       }
-    }
-
-    // 图片降级兜底：漏判（模型纯文本但声明与名单都没说中）时，上游 4xx 的措辞
-    // 自证「只支持文本」，把图替换为占位标记重试一次，仍失败才按原错误透传。
-    // 顺序先 effort 后图片、各至多一次；重试基体取产出本次拒绝的请求——effort
-    // 重试已发生时用去 effort 体，不把刚被拒的参数再放回线上。
-    if (!upstream.ok && requestHasImages(outboundBody) && imageFallbackGate()) {
-      const detail = effortRetried ? await readResponseText(upstream) : (firstRejectionDetail ?? "");
-      if (looksLikeTextOnlyRejection(upstream.status, detail)) {
-        const base = effortRetried ? efforts.withoutEffort(outboundBody) : outboundBody;
-        const { body: stripped, count } = stripImages(base);
-        if (count > 0) {
-          upstreamFetch.releaseResponse?.(upstream);
-          noteImageFallback({ providerId, modelId, count, via: "fallback", logger });
-          try {
-            upstream = await send(stripped);
-          } catch (err) {
-            if (options.signal?.aborted) {
-              throw err;
-            }
-            return { status: 502, body: openAIError("api_error", "the upstream provider could not be reached") };
-          }
-        }
+      if (!retry || retry === outboundBody) break;
+      upstreamFetch.releaseResponse?.(upstream);
+      outboundBody = retry;
+      try {
+        upstream = await send(outboundBody);
+      } catch (err) {
+        if (options.signal?.aborted) throw err;
+        return { status: 502, body: openAIError("api_error", "the upstream provider could not be reached") };
       }
     }
 

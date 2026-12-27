@@ -134,7 +134,7 @@ export function appendFailoverContext(result, attemptedMembers) {
 //            genuine gaps before forwarding. null (default) leaves the
 //            stream byte-identical for every other client.
 export async function pipeGuardedStream(res, upstreamBody, {
-  format, wireId, responsesCtx, onTier = false, tracker = null, abortController = null,
+  format, wireId, responsesCtx, responsesTranslator, onTier = false, tracker = null, abortController = null,
   fillChunkEnvelope = null, resumeState = null, drainTimeoutMs, readTimeoutMs = 180_000, logger, limits,
 }) {
   abortController ??= new AbortController();
@@ -149,9 +149,10 @@ export async function pipeGuardedStream(res, upstreamBody, {
   const guard = new OpenAIStreamGuard({
     captureShadow: onTier,
     retainOutput: isResponses,
+    responses: isResponses,
     retainedBytes: resumeState?.retainedBytes ?? 0,
     limits,
-    onUsage: isOpenAI ? usage => { usageExtracted = usage; } : null,
+    onUsage: isOpenAI || isResponses ? usage => { usageExtracted = usage; } : null,
     fillChunkEnvelope,
     envelopeSeed: resumeState?.envelope ?? null,
     // Calls the client already has from earlier segments: the guard drops a
@@ -160,7 +161,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
   });
   const translator = isOpenAI
     ? null
-    : resumeState?.translator ?? (isResponses ? new ResponsesSseTranslator(responsesCtx) : new StreamTranslator(wireId));
+    : resumeState?.translator ?? (isResponses ? responsesTranslator ?? new ResponsesSseTranslator(responsesCtx) : new StreamTranslator(wireId));
   if (resumeState?.translator) translator.markContinuing?.();
   const parser = isOpenAI ? null : new SSEParser();
   const decoder = new TextDecoder();
@@ -425,21 +426,17 @@ export async function pipeGuardedStream(res, upstreamBody, {
     const errorType = verdict.error?.error?.type || "api_error";
     const errorMessage = verdict.error?.error?.message
       || "the upstream stream was truncated after content was delivered";
-      // The numeric code (502) rides along so downstream agents that
-      // auto-retry on a status code can recognise this as an upstream fault
-      // instead of aborting the turn on an uncoded error.
-      const errorCode = verdict.truncated
-        ? (verdict.error?.error?.code ?? UPSTREAM_INCOMPLETE_CODE)
-        : null;
-      // A truncation that could have been resumed but wasn't (off tier, or
-      // the budget is spent) is still an upstream fault — the caller latches
-      // the 502 so the panel sees it.
-      if (verdict.truncated) {
-        tracker?.recordEnd?.({ status: 502, error: { status: 502, message: errorMessage }, usage: usageExtracted });
-      }
-    await write(isResponses
-      ? translator.fail(errorMessage, errorType, errorCode)
-      : sseEvent("error", errorBody(errorType, errorMessage, errorCode)));
+    const errorCode = verdict.error?.error?.code ?? UPSTREAM_INCOMPLETE_CODE;
+    if (isResponses) {
+      // Even a non-resumable malformed identity ends the response in failure.
+      // The channel's onSettled owns the single tracker end.
+      await write(translator.fail(errorMessage, errorType, errorCode));
+      return { outcome: "terminal", committed, memberFault: verdict.reason, error: errorMessage, usage: usageExtracted };
+    }
+    if (verdict.truncated) {
+      tracker?.recordEnd?.({ status: 502, error: { status: 502, message: errorMessage }, usage: usageExtracted });
+    }
+    await write(sseEvent("error", errorBody(errorType, errorMessage, verdict.truncated ? errorCode : null)));
     if (verdict.truncated) {
       // The content was cut (mid-word, or tool args that never parse). The
       // error event above replaces message_stop client-side; surface the
@@ -708,14 +705,14 @@ export async function runStreamWithKeepAlive(res, channel) {
           // Resume: the previous attempt's shadow is re-appended to the
           // original request, so the upstream continues from the partial
           // output instead of starting over.
-          const callOptions = resumeShadow !== null ? { overrideBody: buildResumeBody(channel.originalBody, resumeShadow) } : {};
+          const callOptions = resumeShadow !== null ? { overrideBody: buildResumeBody(channel.originalBody, resumeShadow, channel.resumeWire) } : {};
           result = await member.call(callOptions);
         } catch (err) {
           if (abortController.signal.aborted) {
             tracker?.recordEnd({ aborted: true });
             return;
           }
-          channel.onCallError(err);
+          await channel.onCallError(err);
           return;
         }
 
@@ -781,6 +778,7 @@ export async function runStreamWithKeepAlive(res, channel) {
           // Success or already committed/aborted/terminal. A committed stream
           // (real content bytes written) never fails over to another member.
           if (outcome.outcome === "ok") channel.onMemberSuccess?.(member);
+          else if (outcome.memberFault) channel.onMemberFault?.(member, outcome.memberFault);
           channel.onSettled(outcome, attempt, identity, { retries: totalRetries(), chain: chainIds() });
           return;
         }
@@ -949,6 +947,7 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
     onMemberFault,
     onMemberBegin,
     onMemberEnd,
+    resumeWire: "openai",
     logLabel: "request",
     pipe: (result, keepAliveConfig, resumeState = null) => {
       const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
@@ -1057,8 +1056,10 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
 // onMemberSuccess contract as the other channels.
 export function responsesStreamChannel({ res, tracker, abortController, deps, agentId, responsesCtx, originalBody = null, callUpstream, callUpstreams, shouldFailover, onMemberSuccess, onMemberFault, onMemberBegin, onMemberEnd }) {
   const logger = deps?.logger;
+  // Errors outside the pipe still belong to the response already on the wire.
+  const responsesTranslator = new ResponsesSseTranslator(responsesCtx);
   const writeFailedFrame = (message, type, code = null) =>
-    endStream(res, new ResponsesSseTranslator(responsesCtx).fail(message, type, code), abortController, logger);
+    endStream(res, responsesTranslator.fail(message, type, code), abortController, logger);
   return {
     deps,
     agentId,
@@ -1074,16 +1075,17 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
     onMemberFault,
     onMemberBegin,
     onMemberEnd,
+    resumeWire: "openai",
     logLabel: "responses request",
     pipe: (result, keepAliveConfig, resumeState = null) => {
       const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
-      return pipeGuardedStream(res, result.stream, { logger, format: "responses", responsesCtx, onTier, tracker, abortController, resumeState });
+      return pipeGuardedStream(res, result.stream, { logger, format: "responses", responsesTranslator, onTier, tracker, abortController, resumeState });
     },
     onCallError: (err) => {
       tracker?.recordEnd({ status: 500, error: { status: 500, message: err.message } });
-      if (!res.headersSent) {
-        sendJson(res, 500, openAIError("api_error", "the relay failed to handle this request"));
-      }
+      const message = "the relay failed to handle this request";
+      if (res.headersSent) return writeFailedFrame(message, "api_error", 500);
+      sendJson(res, 500, openAIError("api_error", message));
     },
     onTerminalResult: (result, member) => {
       if (result.status >= 400) {
@@ -1092,7 +1094,7 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
         tracker?.recordEnd({ status: result.status, usage: result.body?.usage });
       }
       if (res.headersSent) {
-        return writeFailedFrame(result.body?.error?.message || "Error", result.body?.error?.type);
+        return writeFailedFrame(result.body?.error?.message || "Error", result.body?.error?.type, result.body?.error?.code ?? result.status);
       } else {
         sendJson(res, result.status, result.body);
       }
@@ -1189,6 +1191,7 @@ export function anthropicStreamChannel({ res, tracker, abortController, deps, ag
     onMemberFault,
     onMemberBegin,
     onMemberEnd,
+    resumeWire: "anthropic",
     logLabel,
     pipe: (result, keepAliveConfig, resumeState = null) => {
       const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);

@@ -212,6 +212,20 @@ class ResponsesReader {
   }
 }
 
+// Stored turns were each within budget when first read. Apply the same
+// window to their combined history, including during remote compaction.
+export function limitResolvedHistory(body, compact, logger) {
+  const images = new ImageWindow(compact);
+  const bytes = Buffer.byteLength(JSON.stringify(body));
+  for (const item of body.input) images.accept(item);
+  try {
+    return images.finish(body, compact, bytes, logger);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) logger?.warn?.(`413 responses reason=resolved_history limit=${MAX_BODY} bytes=${bytes} image_bytes=${images.totalBytes}`);
+    throw error;
+  }
+}
+
 export async function readRelayBody(req, logger, { compaction } = {}) {
   const responses = typeof compaction === "function";
   const limit = responses ? MAX_RESPONSES_WIRE : MAX_BODY;

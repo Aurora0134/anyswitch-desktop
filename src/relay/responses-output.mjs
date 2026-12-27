@@ -1,5 +1,5 @@
 import { isPlainObject, nonEmptyString, responsesArgumentsToChat } from "./responses-common.mjs";
-import { normalizeContext, responseToolTarget, responseToolCallItem, reconstructCustomToolInput } from "./responses-tools.mjs";
+import { normalizeContext, responseToolTarget, responseToolCallItem } from "./responses-tools.mjs";
 import { sseEvent, REASONING_FIELDS } from "./stream.mjs";
 
 const THINK_OPEN = "<think>";
@@ -13,6 +13,7 @@ const RESPONSE_REQUEST_COPY_FIELDS = [
   "previous_response_id",
   "reasoning",
   "temperature",
+  "text",
   "tool_choice",
   "tools",
   "top_p",
@@ -26,26 +27,28 @@ export function responseIdFromChatId(id) {
   return base.startsWith("resp_") ? base : `resp_${base}`;
 }
 
+function serverResponseId(ctx) {
+  return isPlainObject(ctx?.request) && nonEmptyString(ctx.responseId) ? ctx.responseId : null;
+}
+
 export function chatUsageToResponsesUsage(usage) {
   if (!isPlainObject(usage)) return defaultResponsesUsage();
   const cachedTokens = num(usage.prompt_tokens_details?.cached_tokens)
     ?? num(usage.input_tokens_details?.cached_tokens)
     ?? num(usage.cache_read_input_tokens)
     ?? 0;
-  // prompt_tokens counts cached tokens in; a direct input_tokens does not.
-  let inputTokens = num(usage.prompt_tokens) ?? num(usage.input_tokens) ?? 0;
-  if (usage.prompt_tokens !== undefined && usage.input_tokens === undefined) {
-    inputTokens = Math.max(0, inputTokens - cachedTokens);
-  }
+  // Cached tokens are a subset of the input, not a third token category.
+  const inputTokens = num(usage.prompt_tokens) ?? num(usage.input_tokens) ?? 0;
   const outputTokens = num(usage.completion_tokens) ?? num(usage.output_tokens) ?? 0;
-  const totalTokens = num(usage.total_tokens) ?? inputTokens + outputTokens + cachedTokens;
+  const totalTokens = inputTokens + outputTokens || num(usage.total_tokens) || 0;
 
   const result = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens };
   if (cachedTokens > 0) result.input_tokens_details = { cached_tokens: cachedTokens };
   // codex parses output_tokens_details.reasoning_tokens as a required field;
   // upstreams omit the key (or the whole details object) when a response had
   // no reasoning, which fails response.completed parsing outright.
-  const details = isPlainObject(usage.completion_tokens_details) ? { ...usage.completion_tokens_details } : {};
+  const outputDetails = usage.completion_tokens_details ?? usage.output_tokens_details;
+  const details = isPlainObject(outputDetails) ? { ...outputDetails } : {};
   details.reasoning_tokens ??= 0;
   result.output_tokens_details = details;
   return result;
@@ -96,6 +99,14 @@ export function splitLeadingThinkBlock(text) {
   };
 }
 
+// At the end of a message an open think block contains no answer yet.
+function splitFinalThinkBlock(content) {
+  const split = splitLeadingThinkBlock(content);
+  if (split) return split;
+  const reasoning = stripLeadingThinkOpenTag(content);
+  return reasoning === null ? null : { reasoning, answer: "" };
+}
+
 // Reasoning text on a chat message/delta: the known reasoning fields first,
 // then a leading think block stripped out of string content.
 function chatReasoningText(message) {
@@ -108,7 +119,7 @@ function chatReasoningText(message) {
     }
   }
   if (typeof message?.content === "string") {
-    const split = splitLeadingThinkBlock(message.content);
+    const split = splitFinalThinkBlock(message.content);
     if (split && split.reasoning) return split.reasoning;
   }
   return null;
@@ -125,10 +136,10 @@ function chatReasoningToOutputItem(message, responseId) {
   };
 }
 
-function chatMessageToOutputItem(message, responseId) {
+function chatMessageToOutputItem(message, responseId, status) {
   const content = [];
   if (typeof message.content === "string") {
-    const text = splitLeadingThinkBlock(message.content)?.answer ?? message.content;
+    const text = splitFinalThinkBlock(message.content)?.answer ?? message.content;
     if (text.length > 0) content.push({ type: "output_text", text, annotations: [] });
   } else if (Array.isArray(message.content)) {
     for (const part of message.content) {
@@ -141,30 +152,31 @@ function chatMessageToOutputItem(message, responseId) {
   }
   if (nonEmptyString(message.refusal)) content.push({ type: "refusal", refusal: message.refusal });
   if (content.length === 0) return null;
-  return { id: `msg_${responseId}`, type: "message", status: "completed", role: "assistant", content };
+  return { id: `msg_${responseId}`, type: "message", status, role: "assistant", content };
 }
 
-function chatToolCallsToOutputItems(message, context) {
-  const items = [];
-  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : null;
-  if (toolCalls) {
-    toolCalls.forEach((toolCall, index) => {
-      items.push(responseToolCallItem(
-        nonEmptyString(toolCall?.id) ? toolCall.id : `call_${index}`,
-        nonEmptyString(toolCall?.function?.name) ? toolCall.function.name : "",
-        responsesArgumentsToChat(toolCall?.function?.arguments ?? {}),
-        context,
-      ));
-    });
-  } else if (isPlainObject(message.function_call)) {
-    items.push(responseToolCallItem(
-      nonEmptyString(message.function_call.id) ? message.function_call.id : "call_0",
-      nonEmptyString(message.function_call.name) ? message.function_call.name : "",
-      responsesArgumentsToChat(message.function_call.arguments ?? {}),
-      context,
-    ));
+function chatToolCallsToOutputItems(message, context, status) {
+  let calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  if (!calls.length && isPlainObject(message.function_call)) {
+    calls = [{ id: message.function_call.id, function: message.function_call }];
   }
-  return items;
+  return calls.map((call, index) => {
+    const args = call?.function?.arguments;
+    const item = responseToolCallItem(
+      nonEmptyString(call?.id) ? call.id : `call_${index}`,
+      nonEmptyString(call?.function?.name) ? call.function.name : "",
+      status === "incomplete" && typeof args === "string" ? args : responsesArgumentsToChat(args),
+      context,
+    );
+    item.status = status;
+    return item;
+  });
+}
+
+function incompleteReason(finishReason) {
+  if (finishReason === "length") return "max_output_tokens";
+  if (finishReason === "content_filter") return "content_filter";
+  return null;
 }
 
 function copyResponseRequestFields(response, request) {
@@ -176,28 +188,29 @@ function copyResponseRequestFields(response, request) {
 export function translateChatResponse(chatJson, ctx) {
   const context = normalizeContext(ctx);
   const choice = Array.isArray(chatJson?.choices) ? chatJson.choices[0] : null;
-  const message = choice?.message;
+  const reason = incompleteReason(choice?.finish_reason);
+  const message = choice?.message ?? (reason ? {} : null);
   if (!isPlainObject(message)) throw new Error("chat response missing choices[0].message");
 
-  const responseId = responseIdFromChatId(chatJson.id);
+  const responseId = serverResponseId(ctx) ?? responseIdFromChatId(chatJson.id);
+  const status = reason ? "incomplete" : "completed";
   const output = [];
-  const reasoning = chatReasoningToOutputItem(message, responseId);
+  const reasoning = context.request.reasoning?.summary === "none" ? null : chatReasoningToOutputItem(message, responseId);
   if (reasoning) output.push(reasoning);
-  const text = chatMessageToOutputItem(message, responseId);
+  const text = chatMessageToOutputItem(message, responseId, status);
   if (text) output.push(text);
-  output.push(...chatToolCallsToOutputItems(message, context));
+  output.push(...chatToolCallsToOutputItems(message, context, status));
 
-  const finishReason = nonEmptyString(choice.finish_reason) ? choice.finish_reason : null;
   const response = {
     id: responseId,
     object: "response",
     created_at: num(chatJson.created) ?? 0,
-    status: finishReason === "length" ? "incomplete" : "completed",
+    status,
     model: nonEmptyString(chatJson.model) ? chatJson.model : "",
     output,
     usage: chatUsageToResponsesUsage(chatJson.usage),
   };
-  if (finishReason === "length") response.incomplete_details = { reason: "max_output_tokens" };
+  if (reason) response.incomplete_details = { reason };
   copyResponseRequestFields(response, context.request);
   return response;
 }
@@ -213,7 +226,7 @@ export function translateChatResponse(chatJson, ctx) {
 //     + output_text.done + content_part.done + output_item.done)?
 //   (output_item.added + function_call_arguments.delta*
 //     + function_call_arguments.done + output_item.done)*   (per chat tool index)
-//   response.completed   (full output + final usage)
+//   response.completed or response.incomplete   (output + final usage)
 //   data: [DONE]
 //
 // An upstream error frame ends the stream with response.failed instead.
@@ -225,24 +238,22 @@ export class ResponsesSseTranslator {
   constructor(ctx) {
     const context = normalizeContext(ctx);
     this.request = context.request;
+    this.onCompleted = ctx?.onCompleted;
     this.toolContext = context;
-    this.customTools = context.customTools;
-    this.hasCustomTools = context.hasCustomTools;
-    this.hasNamespaceTools = context.hasNamespaceTools;
     this.started = false;
     this.finished = false;
-    this.responseId = "resp_compat";
+    this.responseId = serverResponseId(ctx);
     this.model = "";
     this.createdAt = 0;
     this.nextOutputIndex = 0;
-    // reasoning / text: { outputIndex, itemId, text, added, done }
     this.reasoning = { outputIndex: null, itemId: "", text: "", added: false, done: false };
-    this.text = { outputIndex: null, itemId: "", text: "", added: false, done: false };
+    this.text = { outputIndex: null, itemId: "", content: [], done: false };
     // inline <think> detection on streamed string content: "detecting" |
     // "reasoning" | "text", with an undecided prefix held in buffer.
     this.inlineThink = { mode: "detecting", buffer: "" };
     // chat tool_call index -> { outputIndex, itemId, callId, name, arguments, added, done }
     this.tools = new Map();
+    this.priorTools = [];
     this.outputItems = []; // [outputIndex, item]
     this.latestUsage = null;
     // Token baseline carried in from the segments already reported: a resume
@@ -258,12 +269,27 @@ export class ResponsesSseTranslator {
   // A resume re-enters the pipe with this translator: response.created must
   // not repeat, and the previously reported tokens become the baseline.
   markContinuing() {
-    this.carriedUsage = this.latestUsage === null ? null : { ...this.latestUsage };
+    this.carriedUsage = this.latestUsage;
+    // Chat tool indices restart at zero, but output indices span the response.
+    for (const state of this.tools.values()) {
+      state.incomplete = !!incompleteReason(this.finishReason) || !state.name;
+      if (!state.incomplete && state.arguments) {
+        try {
+          JSON.parse(state.arguments);
+        } catch {
+          state.incomplete = true;
+        }
+      }
+    }
+    this.priorTools.push(this.tools);
+    this.tools = new Map();
+    this.finishReason = null;
   }
 
   start() {
     if (this.started) return "";
     this.started = true;
+    this.responseId ??= responseIdFromChatId();
     let out = sseEvent("response.created", { type: "response.created", response: this.baseResponse("in_progress", []) });
     out += sseEvent("response.in_progress", { type: "response.in_progress", response: this.baseResponse("in_progress", []) });
     return out;
@@ -277,15 +303,16 @@ export class ResponsesSseTranslator {
 
   *chunkFrames(parsed) {
     if (this.finished) return;
+    if (!this.started) {
+      this.responseId ??= responseIdFromChatId(parsed?.id);
+      if (nonEmptyString(parsed?.model)) this.model = parsed.model;
+      this.createdAt = num(parsed?.created) ?? 0;
+      yield this.start();
+    }
     if (isPlainObject(parsed?.error)) {
       yield this.fail(parsed.error.message ?? "upstream stream error", parsed.error.type);
       return;
     }
-
-    if (nonEmptyString(parsed?.id)) this.responseId = responseIdFromChatId(parsed.id);
-    if (nonEmptyString(parsed?.model)) this.model = parsed.model;
-    if (num(parsed?.created) !== null) this.createdAt = parsed.created;
-    if (!this.started) yield this.start();
 
     if (isPlainObject(parsed?.usage)) {
       const segment = chatUsageToResponsesUsage(parsed.usage);
@@ -300,11 +327,20 @@ export class ResponsesSseTranslator {
     if (reasoningText !== null) yield this.pushReasoningDelta(reasoningText);
 
     if (nonEmptyString(delta.content)) yield* this.pushContentDelta(delta.content);
-
-    if (Array.isArray(delta.tool_calls)) {
+    if (nonEmptyString(delta.refusal)) {
       yield* this.flushInlineThinkAtBoundary();
       yield* this.finalizeReasoning();
-      for (const toolCall of delta.tool_calls) {
+      yield this.pushTextDelta(delta.refusal, "refusal");
+    }
+
+    const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
+    if (calls.length || isPlainObject(delta.function_call)) {
+      yield* this.flushInlineThinkAtBoundary();
+      yield* this.finalizeReasoning();
+      if (!calls.length) {
+        yield this.pushToolCallDelta({ index: 0, id: delta.function_call.id, function: delta.function_call }, true);
+      }
+      for (const toolCall of calls) {
         if (isPlainObject(toolCall)) yield this.pushToolCallDelta(toolCall);
       }
     }
@@ -364,12 +400,12 @@ export class ResponsesSseTranslator {
   }
 
   pushReasoningDelta(delta) {
+    if (this.request.reasoning?.summary === "none") return "";
     let out = "";
-    if (!this.reasoning.added) {
+    if (!this.reasoning.added || this.reasoning.done) {
       const outputIndex = this.nextOutputIndex++;
-      this.reasoning.outputIndex = outputIndex;
-      this.reasoning.itemId = `rs_${this.responseId}`;
-      this.reasoning.added = true;
+      const itemId = this.reasoning.done ? `rs_${this.responseId}_${outputIndex}` : `rs_${this.responseId}`;
+      this.reasoning = { outputIndex, itemId, text: "", added: true, done: false };
       out += sseEvent("response.output_item.added", {
         type: "response.output_item.added",
         output_index: outputIndex,
@@ -394,79 +430,72 @@ export class ResponsesSseTranslator {
     return out;
   }
 
-  pushTextDelta(delta) {
+  pushTextDelta(delta, type = "output_text") {
     let out = "";
-    if (!this.text.added) {
-      const outputIndex = this.nextOutputIndex++;
-      this.text.outputIndex = outputIndex;
+    if (!this.text.itemId) {
+      this.text.outputIndex = this.nextOutputIndex++;
       this.text.itemId = `msg_${this.responseId}`;
-      this.text.added = true;
       out += sseEvent("response.output_item.added", {
         type: "response.output_item.added",
-        output_index: outputIndex,
+        output_index: this.text.outputIndex,
         item: { id: this.text.itemId, type: "message", status: "in_progress", role: "assistant", content: [] },
       });
+    }
+    const { itemId, outputIndex, content } = this.text;
+    let index = content.findIndex((part) => part.type === type);
+    if (index < 0) {
+      const part = type === "refusal" ? { type, refusal: "" } : { type, text: "", annotations: [] };
+      index = content.push(part) - 1;
       out += sseEvent("response.content_part.added", {
-        type: "response.content_part.added",
-        item_id: this.text.itemId,
-        output_index: outputIndex,
-        content_index: 0,
-        part: { type: "output_text", text: "", annotations: [] },
+        type: "response.content_part.added", item_id: itemId, output_index: outputIndex, content_index: index, part,
       });
     }
-    this.text.text += delta;
-    out += sseEvent("response.output_text.delta", {
-      type: "response.output_text.delta",
-      item_id: this.text.itemId,
-      output_index: this.text.outputIndex ?? 0,
-      content_index: 0,
-      delta,
+    content[index][type === "refusal" ? "refusal" : "text"] += delta;
+    const event = `response.${type}.delta`;
+    return out + sseEvent(event, {
+      type: event, item_id: itemId, output_index: outputIndex, content_index: index, delta,
     });
-    return out;
   }
 
-  pushToolCallDelta(toolCall) {
+  pushToolCallDelta(toolCall, legacy = false) {
     const chatIndex = num(toolCall.index) ?? 0;
     let state = this.tools.get(chatIndex);
     if (!state) {
-      state = { outputIndex: null, itemId: "", callId: "", name: "", arguments: "", added: false, done: false };
+      const fallbackId = this.priorTools.length ? `call_${this.priorTools.length}_${chatIndex}` : `call_${chatIndex}`;
+      state = { outputIndex: null, itemId: "", callId: "", fallbackId, name: "", arguments: "", added: false, done: false };
       this.tools.set(chatIndex, state);
     }
-    if (nonEmptyString(toolCall.id)) state.callId = toolCall.id;
-    if (nonEmptyString(toolCall.function?.name)) state.name = toolCall.function.name;
+    if (!state.added) {
+      if (nonEmptyString(toolCall.id)) state.callId = toolCall.id;
+      if (nonEmptyString(toolCall.function?.name)) state.name += toolCall.function.name;
+    }
     const argsDelta = nonEmptyString(toolCall.function?.arguments) ? toolCall.function.arguments : "";
     state.arguments += argsDelta;
 
     if (!state.added) {
-      // A custom tool's id namespace is ctc_, and a namespace tool's call
-      // response needs the nested name, so when the request carries either
-      // kind the item cannot be added before the name arrives (the call id
-      // can precede it).
-      if ((!state.callId && !state.name) || ((this.hasCustomTools || this.hasNamespaceTools) && !state.name)) return "";
-      state.added = true;
-      if (!state.callId) state.callId = `call_${chatIndex}`;
-      if (!state.name) state.name = "unknown_tool";
-      state.outputIndex = this.nextOutputIndex++;
-      const target = this.toolTarget(state.name);
-      const namespace = target.namespace ? { namespace: target.namespace } : {};
-      state.itemId = `${target.kind === "custom" ? "ctc_" : "fc_"}${state.callId}`;
-      let out = sseEvent("response.output_item.added", {
-        type: "response.output_item.added",
-        output_index: state.outputIndex,
-        item: target.kind === "custom"
-          ? { id: state.itemId, type: "custom_tool_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, input: "" }
-          : { id: state.itemId, type: "function_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, arguments: "" },
-      });
-      if (state.arguments) out += this.toolCallArgumentsDelta(state, state.arguments);
-      return out;
+      // The name determines the item type, id prefix and namespace. It may
+      // arrive after the call id and even the first argument fragment.
+      if (!state.name || (legacy && !state.arguments)) return "";
+      const added = this.addToolItem(state);
+      return added + this.toolCallArgumentsDelta(state, state.arguments);
     }
-    return argsDelta ? this.toolCallArgumentsDelta(state, argsDelta) : "";
+    return this.toolCallArgumentsDelta(state, argsDelta);
+  }
+
+  addToolItem(state) {
+    state.added = true;
+    state.callId ||= state.fallbackId;
+    state.outputIndex = this.nextOutputIndex++;
+    const item = responseToolCallItem(state.callId, state.name, "", this.toolContext);
+    item.status = "in_progress";
+    state.itemId = item.id;
+    return sseEvent("response.output_item.added", {
+      type: "response.output_item.added", output_index: state.outputIndex, item,
+    });
   }
 
   toolCallArgumentsDelta(state, delta) {
-    // A custom tool's freeform input can only be reconstructed from the
-    // complete arguments, so its deltas hold until done.
-    if (this.toolTarget(state.name).kind === "custom") return "";
+    if (!delta || this.toolTarget(state.name).kind !== "function") return "";
     return sseEvent("response.function_call_arguments.delta", {
       type: "response.function_call_arguments.delta",
       item_id: state.itemId,
@@ -475,7 +504,7 @@ export class ResponsesSseTranslator {
     });
   }
 
-  *finalizeReasoning() {
+  *finalizeReasoning(status) {
     if (!this.reasoning.added || this.reasoning.done) return;
     const outputIndex = this.reasoning.outputIndex ?? 0;
     const item = {
@@ -486,6 +515,10 @@ export class ResponsesSseTranslator {
     };
     this.outputItems.push([outputIndex, item]);
     this.reasoning.done = true;
+    if (status === "failed") {
+      item.status = "incomplete";
+      return;
+    }
     yield sseEvent("response.reasoning_summary_text.done", {
       type: "response.reasoning_summary_text.done",
       item_id: this.reasoning.itemId,
@@ -503,76 +536,55 @@ export class ResponsesSseTranslator {
     yield sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
   }
 
-  *finalizeText() {
-    if (!this.text.added || this.text.done) return;
-    const outputIndex = this.text.outputIndex ?? 0;
-    const item = {
-      id: this.text.itemId,
-      type: "message",
-      status: "completed",
-      role: "assistant",
-      content: [{ type: "output_text", text: this.text.text, annotations: [] }],
-    };
+  *finalizeText(status) {
+    if (!this.text.itemId || this.text.done) return;
+    const { itemId, outputIndex, content } = this.text;
+    const item = { id: itemId, type: "message", status: status === "failed" ? "incomplete" : status, role: "assistant", content };
     this.outputItems.push([outputIndex, item]);
     this.text.done = true;
-    yield sseEvent("response.output_text.done", {
-      type: "response.output_text.done",
-      item_id: this.text.itemId,
-      output_index: outputIndex,
-      content_index: 0,
-      text: this.text.text,
-    });
-    yield sseEvent("response.content_part.done", {
-      type: "response.content_part.done",
-      item_id: this.text.itemId,
-      output_index: outputIndex,
-      content_index: 0,
-      part: { type: "output_text", text: this.text.text, annotations: [] },
-    });
+    if (status === "failed") return;
+    for (const [index, part] of content.entries()) {
+      const position = { item_id: itemId, output_index: outputIndex, content_index: index };
+      const event = `response.${part.type}.done`;
+      const key = part.type === "refusal" ? "refusal" : "text";
+      yield sseEvent(event, { type: event, ...position, [key]: part[key] });
+      yield sseEvent("response.content_part.done", { type: "response.content_part.done", ...position, part });
+    }
     yield sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: outputIndex, item });
   }
 
-  *finalizeTools() {
-    for (const [chatIndex, state] of [...this.tools.entries()].sort((a, b) => a[0] - b[0])) {
+  *finalizeTools(status) {
+    for (const tools of this.priorTools) {
+      yield* this.finalizeToolSegment(tools, status === "failed" ? "incomplete" : "completed");
+    }
+    yield* this.finalizeToolSegment(this.tools, status === "failed" ? "incomplete" : status);
+  }
+
+  *finalizeToolSegment(tools, status) {
+    for (const [, state] of [...tools.entries()].sort((a, b) => a[0] - b[0])) {
       if (state.done) continue;
-      if (!state.added) {
-        state.added = true;
-        if (!state.callId) state.callId = `call_${chatIndex}`;
-        if (!state.name) state.name = "unknown_tool";
-        state.outputIndex = this.nextOutputIndex++;
-        const target = this.toolTarget(state.name);
-        const namespace = target.namespace ? { namespace: target.namespace } : {};
-        state.itemId = `${target.kind === "custom" ? "ctc_" : "fc_"}${state.callId}`;
-        yield sseEvent("response.output_item.added", {
-          type: "response.output_item.added",
-          output_index: state.outputIndex,
-          item: target.kind === "custom"
-            ? { id: state.itemId, type: "custom_tool_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, input: "" }
-            : { id: state.itemId, type: "function_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, arguments: "" },
-        });
-      }
-      const target = this.toolTarget(state.name);
-      const namespace = target.namespace ? { namespace: target.namespace } : {};
-      const isCustom = target.kind === "custom";
-      const item = isCustom
-        ? { id: state.itemId, type: "custom_tool_call", status: "completed", call_id: state.callId, name: target.name, ...namespace, input: reconstructCustomToolInput(state.arguments) }
-        : { id: state.itemId, type: "function_call", status: "completed", call_id: state.callId, name: target.name, ...namespace, arguments: state.arguments };
+      if (!state.added) yield this.addToolItem(state);
+      const item = responseToolCallItem(state.callId, state.name, state.arguments, this.toolContext);
+      item.status = state.incomplete || !state.name ? "incomplete" : status;
       state.done = true;
       this.outputItems.push([state.outputIndex ?? 0, item]);
-      yield isCustom
-        ? sseEvent("response.custom_tool_call_input.delta", {
-            type: "response.custom_tool_call_input.delta",
-            item_id: state.itemId,
-            call_id: state.callId,
-            output_index: state.outputIndex ?? 0,
-            delta: item.input,
-          })
-        : sseEvent("response.function_call_arguments.done", {
-            type: "response.function_call_arguments.done",
-            item_id: state.itemId,
-            output_index: state.outputIndex ?? 0,
-            arguments: state.arguments,
-          });
+      if (item.status !== "completed") continue;
+      if (item.type === "custom_tool_call") {
+        yield sseEvent("response.custom_tool_call_input.delta", {
+          type: "response.custom_tool_call_input.delta",
+          item_id: item.id,
+          call_id: item.call_id,
+          output_index: state.outputIndex,
+          delta: item.input,
+        });
+      } else if (item.type === "function_call") {
+        yield sseEvent("response.function_call_arguments.done", {
+          type: "response.function_call_arguments.done",
+          item_id: item.id,
+          output_index: state.outputIndex,
+          arguments: item.arguments,
+        });
+      }
       yield sseEvent("response.output_item.done", { type: "response.output_item.done", output_index: state.outputIndex ?? 0, item });
     }
   }
@@ -593,8 +605,14 @@ export class ResponsesSseTranslator {
     };
   }
 
-  // Close every open item, then response.completed + a literal [DONE].
-  // Idempotent.
+  *finalizeOutput(status) {
+    yield* this.flushInlineThinkAtBoundary();
+    yield* this.finalizeReasoning(status);
+    yield* this.finalizeText(status);
+    yield* this.finalizeTools(status);
+  }
+
+  // Only completed tools emit done events. Both normal terminal states end in [DONE].
   finish() {
     return [...this.finishFrames()].join("");
   }
@@ -603,16 +621,16 @@ export class ResponsesSseTranslator {
     if (this.finished) return;
     this.finished = true;
     if (!this.started) yield this.start();
-    yield* this.flushInlineThinkAtBoundary();
-    yield* this.finalizeReasoning();
-    yield* this.finalizeText();
-    yield* this.finalizeTools();
+    const reason = incompleteReason(this.finishReason);
+    const status = reason ? "incomplete" : "completed";
+    yield* this.finalizeOutput(status);
 
-    const status = this.finishReason === "length" ? "incomplete" : "completed";
     const response = this.baseResponse(status, this.completedOutputItems());
-    if (status === "incomplete") response.incomplete_details = { reason: "max_output_tokens" };
+    if (reason) response.incomplete_details = { reason };
     copyResponseRequestFields(response, this.request);
-    yield sseEvent("response.completed", { type: "response.completed", response });
+    if (status === "completed") this.onCompleted?.(response);
+    const event = `response.${status}`;
+    yield sseEvent(event, { type: event, response });
     yield "data: [DONE]\n\n";
   }
 
@@ -623,11 +641,13 @@ export class ResponsesSseTranslator {
   fail(message, type, code = null) {
     if (this.finished) return "";
     this.finished = true;
-    const out = this.start();
+    let out = this.start();
+    for (const frame of this.finalizeOutput("failed")) out += frame;
     const error = { message: nonEmptyString(message) ? message : "upstream stream error" };
     if (nonEmptyString(type)) error.type = type;
     if (code !== null && code !== undefined) error.code = code;
     const response = this.baseResponse("failed", this.completedOutputItems());
+    copyResponseRequestFields(response, this.request);
     response.error = error;
     return out + sseEvent("response.failed", { type: "response.failed", response });
   }

@@ -1,9 +1,11 @@
 // OpenAI Responses API <-> Chat Completions API translation, both directions.
 // Pure state machines. No IO, no network.
 
-import { isPlainObject, nonEmptyString, instructionText } from "./responses-common.mjs";
+import { isPlainObject, nonEmptyString, instructionText, ResponsesRequestError } from "./responses-common.mjs";
 import { appendResponsesInput, enforceToolCallPairing, ensureToolCallReasoningContent, normalizeChatMessages, collapseSystemMessagesToHead } from "./responses-history.mjs";
-import { responsesToolToChatTools, responsesToolChoiceToChat } from "./responses-tools.mjs";
+import { prepareResponseTools } from "./responses-tools.mjs";
+import { prepareResponseInput } from "./responses-input.mjs";
+
 export { imagePartToChat, toolImageBlocks } from "./responses-history.mjs";
 export { responseIdFromChatId, chatUsageToResponsesUsage, splitLeadingThinkBlock, translateChatResponse, ResponsesSseTranslator } from "./responses-output.mjs";
 
@@ -34,9 +36,24 @@ const CODEX_EFFORT_FOLD = { none: "off", persistent: "max" };
 
 // ── request side: Responses request body -> chat/completions body ──────────
 
+function chatResponseFormat(format) {
+  if (format?.type === "text" || format?.type === "json_object") return { type: format.type };
+  if (format?.type === "json_schema" && nonEmptyString(format.name) && isPlainObject(format.schema)) {
+    const { name, description, strict, schema } = format;
+    const json_schema = { name, schema };
+    if (description != null) json_schema.description = description;
+    if (strict != null) json_schema.strict = strict;
+    return { type: "json_schema", json_schema };
+  }
+  throw new ResponsesRequestError("Expected text, json_object, or json_schema with a name and schema.", "text.format");
+}
+
 export function translateResponsesRequest(body) {
   const result = {};
   if (body === null || typeof body !== "object") return result;
+  if (body.previous_response_id != null) {
+    throw new ResponsesRequestError("Previous response unavailable. Resend the full history.", "previous_response_id");
+  }
   if (body.model !== undefined) result.model = body.model;
 
   const messages = [];
@@ -44,7 +61,8 @@ export function translateResponsesRequest(body) {
   if (instructions.length > 0) {
     messages.push({ role: "system", content: instructions });
   }
-  appendResponsesInput(body.input, messages);
+  const { tools, toolChoice, input } = prepareResponseTools(body);
+  appendResponsesInput(prepareResponseInput(input), messages);
   enforceToolCallPairing(messages);
   ensureToolCallReasoningContent(messages);
   normalizeChatMessages(messages);
@@ -73,17 +91,18 @@ export function translateResponsesRequest(body) {
     result.reasoning_effort = CODEX_EFFORT_FOLD[effort] ?? effort;
   }
 
-  let hasChatTools = false;
-  if (Array.isArray(body.tools)) {
-    const converted = [];
-    for (const tool of body.tools) converted.push(...responsesToolToChatTools(tool));
-    if (converted.length > 0) {
-      result.tools = converted;
-      hasChatTools = true;
+  // Chat has no standard summary parameter. Pass explicit preferences to
+  // compatible gateways; 'none' is enforced by the output translator.
+  const summary = body.reasoning?.summary ?? body.reasoning?.generate_summary;
+  if (summary != null && summary !== "none") {
+    if (!["auto", "concise", "detailed"].includes(summary)) {
+      throw new ResponsesRequestError("Expected auto, concise, detailed or none.", "reasoning.summary");
     }
+    result.reasoning = { summary };
   }
-  if (hasChatTools) {
-    const toolChoice = responsesToolChoiceToChat(body.tool_choice);
+
+  if (tools.length) {
+    result.tools = tools;
     if (toolChoice !== undefined) result.tool_choice = toolChoice;
     if (body.parallel_tool_calls !== undefined) result.parallel_tool_calls = body.parallel_tool_calls;
   }
@@ -93,5 +112,6 @@ export function translateResponsesRequest(body) {
     if (body[key] !== undefined) result[key] = body[key];
   }
 
+  if (body.text?.format != null) result.response_format = chatResponseFormat(body.text.format);
   return result;
 }
