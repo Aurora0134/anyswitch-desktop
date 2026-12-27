@@ -218,13 +218,14 @@ function kimi(record, state, put) {
 // record and its token_count, or between a Kimi model announcement and step.end.
 export function parseUsage(agent, r, state, emit, annotate) {
   if (!r || typeof r !== "object") return;
-  function put(id, time, model, usage, thread, timing, managedProjection) {
+  function put(id, time, model, usage, thread, timing, managedProjection, relayAnchor) {
     const ts = parseTimestampMs(time);
-    if (!ts || managed(model) || !(usage.prompt + usage.completion > 0)) return;
+    if (!ts || (managed(model) && !relayAnchor) || !(usage.prompt + usage.completion > 0)) return;
     const session = thread ? digest(thread) : state.thread;
     const rid = digest(agent, id || [session, ts, model, usage]);
     const row = { rid, agentId: agent, ts, model: label(model), ...usage, session, group: agent === "grok" };
     if (managedProjection) row.managedProjection = true;
+    if (relayAnchor) row.relayAnchor = true;
     if (timing && Object.values(timing).some(v => v != null)) row.timing = timing;
     emit(row);
     return rid;
@@ -380,11 +381,13 @@ export function parseUsage(agent, r, state, emit, annotate) {
       break;
     }
     case "mcode": {
-      if (managed(r.model)) return;
+      // 经本机中继的用量行（模型带 anyswitch 前缀）不直接计数：它和中继日志是
+      // 同一笔流量。这类行保留为会话锚（relayAnchor），由索引与中继观测一对一
+      // 配对——命中才留行，用来把中继流量归到所属对话，账仍只记在中继行上。
       const durationMs = elapsed(millis(r.accepted_at_ms), millis(r.completed_at_ms));
       put(r.id, r.ts, label(r.model)?.replace(/^[^/]+\//, ""),
         tokens(r.input_tokens, count(r.output_tokens) + count(r.reasoning_tokens), r.cache_read_tokens, r.cache_write_tokens), r.session_id,
-        durationMs == null ? null : { durationMs, endAt: r.completed_at_ms, turn: true });
+        durationMs == null ? null : { durationMs, endAt: r.completed_at_ms, turn: true }, undefined, managed(r.model));
       break;
     }
   }

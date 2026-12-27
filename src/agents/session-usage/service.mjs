@@ -76,6 +76,8 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
   const snapshots = new Map();
   const board = new Map();
   let activity = [];
+  let titles = new Map();
+  let titlesVersion = 0;
   let worker;
   let timer;
   let closed = false;
@@ -95,8 +97,12 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         return;
       }
       let first = true;
-      worker.on("message", ({ changed, errors, cutoff, incremental, activity: turns }) => {
+      worker.on("message", ({ changed, errors, cutoff, incremental, activity: turns, titles: nextTitles }) => {
         activity = turns;
+        if (nextTitles instanceof Map) {
+          titles = nextTitles;
+          titlesVersion += 1;
+        }
         if (first || changed.length) {
           snapshots.clear();
           board.clear();
@@ -150,7 +156,7 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
       const prefix = agentId + ":";
       const turnKey = JSON.stringify(turns.map(t => [t.start, t.session, t.timed]));
       const cached = board.get(agentId);
-      if (cached?.sinceMs !== sinceMs || cached.turnKey !== turnKey) {
+      if (cached?.sinceMs !== sinceMs || cached.turnKey !== turnKey || cached.titlesVersion !== titlesVersion) {
         const from = dayKey(sinceMs);
         const groups = new Map();
         const samples = [];
@@ -171,24 +177,38 @@ export function createSessionUsage({ dir, roots, interval = 30_000 }) {
         }
         samples.sort((a, b) => a.ts - b.ts);
         const last = samples.at(-1);
+        // 会话锚（中继镜像）与直连行分开记账：看板卡片的总数只加真正的直连行。
+        const anchors = samples.filter(s => s.relayAnchor === true);
+        const anchorTokens = anchors.reduce((t, s) => {
+          t.prompt += s.prompt;
+          t.completion += s.completion;
+          t.cached = t.cached == null || s.cached == null ? null : t.cached + s.cached;
+          return t;
+        }, { prompt: 0, completion: 0, cached: 0 });
         const value = last && {
           ...boardRow(samples, sinceMs, turns), lastAt: last.ts, model: last.model,
           recordCount: samples.length,
+          ...(anchors.length ? { relayAnchored: anchors.length, anchorTokens } : {}),
         };
         const instances = [];
         for (const [key, rows] of groups) {
           const active = turns.filter(t => prefix + t.session === key);
-          if (!active.length && rows.at(-1).ts < now - ACTIVITY_TTL) continue;
+          const relayView = agentId === "mcode" && rows.every(row => row.relayAnchor === true);
+          // 中继镜像的会话行跟中继运行窗同寿命，不按直连空闲档收行。
+          if (!relayView && !active.length && rows.at(-1).ts < now - ACTIVITY_TTL) continue;
+          const sessionDigest = key.slice(prefix.length);
           instances.push({ ...boardRow(rows, sinceMs, active),
-            id: "direct-" + digest(key, sinceMs), firstSeen: rows[0].ts });
+            id: relayView ? "mcode-sess-" + sessionDigest : "direct-" + digest(key, sinceMs),
+            ...(relayView ? { relayView: true, title: titles.get(sessionDigest) ?? null } : {}),
+            firstSeen: rows[0].ts });
         }
-        board.set(agentId, { sinceMs, turnKey, value, instances });
+        board.set(agentId, { sinceMs, turnKey, titlesVersion, value, instances });
       }
       const { value, instances } = board.get(agentId);
       if (!value && !turns.length) return null;
       return {
         ...(value ? liveRow(value, now) : { working: true }),
-        instances: instances.filter(row => row.working || row.lastSeen >= now - ACTIVITY_TTL)
+        instances: instances.filter(row => row.working || row.relayView || row.lastSeen >= now - ACTIVITY_TTL)
           .map(row => liveRow(row, now)),
       };
     },

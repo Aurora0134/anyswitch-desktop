@@ -278,10 +278,12 @@ function opencodeServeAncestorPid(tailPid, agentId, clientPids, procSnapshot) {
   return null;
 }
 
-// Electron 的网络服务可以替多个窗口持有连接。只沿同一家族认领，
-// 父进程比子进程晚启动说明父 PID 已被复用。
-function mcodeNetworkAncestorPid(pid, scan) {
-  if (!scan?.mcodeNetworkPids?.has(pid)) return null;
+// MiniMax Code 家族里可以被 socket 查到的进程不止 NetworkService：每对话引擎、
+// 租约看护等不带 --type= 的同镜像子进程也会被中继连接记到。只沿同一家族认领：
+// 家族内的非根 pid 沿父链上折到家族根（桌面主进程），父进程比子进程晚启动说明
+// 父 PID 已被复用。
+function mcodeFamilyAncestorPid(pid, scan) {
+  if (!scan?.mcodePids?.has(pid) || scan.mcodeEnginePids?.has(pid)) return null;
   const seen = new Set([pid]);
   for (let depth = 0; depth < INSTANCE_LINEAGE_MAX_DEPTH; depth += 1) {
     const parent = scan.ppidByPid?.get(pid);
@@ -328,7 +330,7 @@ function resolveInstanceId(agentId, rawId, procSnapshot = null) {
   let clientPid = clientPids instanceof Set && clientPids.has(tailPid) ? tailPid : null;
   if (clientPid === null) {
     clientPid = agentId === "mcode"
-      ? mcodeNetworkAncestorPid(tailPid, procSnapshot)
+      ? mcodeFamilyAncestorPid(tailPid, procSnapshot)
       : findDescendantClientPid(tailPid, clientPids, procSnapshot?.ppidByPid);
   }
   if (clientPid === null) {
@@ -1554,6 +1556,9 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
   // 祖链裁决只能等 ppidByPid 收全后统一做。
   const nativePiPids = new Set();
   const piNodeCandidates = [];
+  // mcode 家族里不带 --type= 的同镜像行（每对话引擎、租约看护等）在循环里先按
+  // 主进程候选计数，循环后按父进程裁决（父行可能排在子行之后）。
+  const mcodeRootCandidates = [];
 
   // 本轮的 kimi 家目录口径：isKimiNode 的家目录豁免（isUnderKimiCodeHome）
   // 用它按轮解析，KIMI_CODE_HOME 挪家后无需重启即可跟上。
@@ -1869,10 +1874,11 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
       }
     } else if (bucket === "mcode") {
       // MiniMax Code 官方桌面 Electron 包（'Kimi Code.exe' 同型）：一个 app 一个
-      // 主进程，--type= 辅助子进程照 kimi 的口径只进家族集不计数；主进程即会话
-      // 宿主。NetworkService 可持有中继连接，归属按父链确定。命令行读不出时只按
-      // 连续性认（qoder 的 priorCountedIn 形态：降级轮整轮没有命令行，凭镜像名
-      // 直接计数会把辅助进程全误算成会话）。
+      // 家族根（桌面主进程），--type= 辅助子进程照 kimi 的口径只进家族集不计数；
+      // 不带 --type= 的同镜像子进程（每对话引擎、租约看护等）也是家族成员，循环后
+      // 按父进程裁决，只有家族根算会话。NetworkService 可持有中继连接，归属按父链
+      // 折到家族根。命令行读不出时只按连续性认（qoder 的 priorCountedIn 形态：
+      // 降级轮整轮没有命令行，凭镜像名直接计数会把辅助进程全误算成会话）。
       if (commandLine?.includes("--type=")) {
         if (pid) {
           result.mcodePids.add(pid);
@@ -1887,9 +1893,10 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
         result.mcode += 1;
         if (pid) {
           result.mcodePids.add(pid);
-          // 引擎集＝真正算成会话的主进程（--type= 辅助永不进）。priorCountedIn 的
+          // 引擎集＝家族根（--type= 辅助与同镜像子进程永不进）。priorCountedIn 的
           // 连续性判据只能用它：家族集含辅助，拿它做判据等于凭镜像名计数。
           result.mcodeEnginePids.add(pid);
+          mcodeRootCandidates.push(pid);
         }
       }
     } else if (bucket === "pi") {
@@ -2028,6 +2035,20 @@ function parseTasklistCsv(stdout, priorCounted = null, workbuddySessionLookup = 
         result.unclaimedNodeRows += 1;
       }
     }
+  }
+
+  // mcode 家族根裁决：不带 --type= 的同镜像子进程父进程也是 MiniMax Code，
+  // 只是家族成员，不算桌面主进程——主进程数、引擎集（实例行、占位行、接管保护、
+  // 运行锚）都只认家族根。与 pi 双计裁决同款放到循环后：父行可能排在子行之后。
+  // 父进程比子进程晚启动说明父 PID 已被复用，按根处理。
+  for (const pid of mcodeRootCandidates) {
+    const parent = result.ppidByPid.get(pid);
+    if (parent === undefined || !result.mcodePids.has(parent)) continue;
+    const parentStart = result.startTimeByPid.get(parent);
+    const childStart = result.startTimeByPid.get(pid);
+    if (parentStart !== undefined && childStart !== undefined && parentStart > childStart) continue;
+    result.mcode -= 1;
+    result.mcodeEnginePids.delete(pid);
   }
 
   // pi 双计裁决：命中 isPiNode 的 node 行若祖链上有原生 pi.exe 行（原生启动
@@ -4631,7 +4652,7 @@ export function createAgentMetricsCollector(options = {}) {
         entry.bindings?.clear();
         continue;
       }
-      const host = reused ? null : mcodeNetworkAncestorPid(pid, scan);
+      const host = reused ? null : mcodeFamilyAncestorPid(pid, scan);
       if (host === null) {
         if (entry.pendingOwner && !reused && (scan.unreadablePidsByBucket.get("mcode")?.has(pid)
           || scan.mcodeNetworkPids.has(pid) || !scan.seenPids.has(pid))
@@ -6801,7 +6822,7 @@ export function createAgentMetricsCollector(options = {}) {
         if (isCommandLineUnreadable(commandLine)) continue;
         sawReadable = true;
         if (imageByPid instanceof Map && imageByPid.get(pid) !== MCODE_IMAGE) continue;
-        if (!commandLine.includes("--type=")) return true;
+        if (procCounts.mcodeEnginePids instanceof Set && procCounts.mcodeEnginePids.has(pid)) return true;
       }
       return !sawReadable;
     })();

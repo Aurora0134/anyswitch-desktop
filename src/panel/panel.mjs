@@ -3920,7 +3920,10 @@ export function createPanelRouter({
           };
           const result = usageJournalLazy().readRequestsLog({
             ...selection,
-            directRows: sessionUsage && source !== "relay" ? sessionUsage.rows(dayKey(fromTs), dayKey(toTs - 1)) : [],
+            // 会话锚行与中继日志是同一笔请求，日志表里只留中继那一行。
+            directRows: sessionUsage && source !== "relay"
+              ? sessionUsage.rows(dayKey(fromTs), dayKey(toTs - 1)).map(dayRows => dayRows.filter(row => !row.relayAnchor))
+              : [],
             fromDay: dayKey(fromTs),
             toDay: dayKey(toTs - 1),
             fromTs,

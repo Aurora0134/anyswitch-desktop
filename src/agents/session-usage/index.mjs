@@ -47,7 +47,10 @@ function relayIndex(day, files) {
 
 // Match individual events, never an entire thread or the current takeover
 // setting. Consume one relay observation per match, including parallel calls.
-function matchesRelay(row, buckets) {
+// Session anchors (MiniMax Code managed rows) pass ignoreModel: the row carries
+// the client's own model name while the relay records the resolved wire model,
+// and the exact prompt/completion check already identifies the observation.
+function matchesRelay(row, buckets, ignoreModel = false) {
   const key = row.agentId + ":" + (row.group ? "*" : row.completion);
   const candidates = buckets.get(key);
   if (!candidates) return false;
@@ -65,7 +68,7 @@ function matchesRelay(row, buckets) {
     } else {
       if (r.prompt !== row.prompt && r.prompt !== row.prompt - row.cached
         && r.prompt !== row.prompt + (r.cached || 0)) continue;
-      if (!sameSession && row.model && r.model && row.model !== r.model
+      if (!sameSession && !ignoreModel && row.model && r.model && row.model !== r.model
         && !row.model.endsWith("/" + r.model) && !row.model.endsWith("~" + r.model) && dt > 5000) continue;
     }
     best = i;
@@ -82,6 +85,7 @@ function publicRow(row) {
     source: "direct", providerId: "@direct", model: row.model ?? "未知模型",
     prompt: row.prompt, completion: row.completion, cached: row.cached,
     ok: null, ttftMs: null, durationMs: null, ...(row.group ? { group: true } : {}),
+    ...(row.relayAnchor ? { relayAnchor: true } : {}),
   };
 }
 
@@ -105,6 +109,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
   let lastDay;
   const dirty = new Set();
   const active = new Map();
+  const titles = new Map();
 
   function updateActivity(source, cursor) {
     const state = cursor.state;
@@ -185,10 +190,15 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       db.exec("BEGIN");
       try {
         const next = readSource(source, upgrade ? null : cursor, insert, cutoff, annotate);
-        next.timingVersion = 1;
-        save.run(source.key, JSON.stringify(next));
+        const { titles: nextTitles, ...state } = next;
+        state.timingVersion = 1;
+        if (nextTitles instanceof Map) {
+          titles.clear();
+          for (const [key, value] of nextTitles) titles.set(key, value);
+        }
+        save.run(source.key, JSON.stringify(state));
         db.exec("COMMIT");
-        updateActivity(source, next);
+        updateActivity(source, state);
         stats.scanned++;
       } catch (err) {
         db.exec("ROLLBACK");
@@ -206,7 +216,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       if (turns.every(t => t.last < time - ACTIVITY_TTL)) active.delete(key);
     }
     stats.activity = [...active.values()].flat();
-    if (changes && !dirty.size) return { changed, ...stats };
+    if (changes && !dirty.size) return { changed, ...stats, titles };
     if (firstPass) {
       for (const { ts } of db.prepare("SELECT ts FROM events").iterate()) dirty.add(dayKey(ts));
       firstPass = false;
@@ -241,7 +251,18 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       const sessions = new Map();
       for (const { value } of entries) {
         const row = JSON.parse(value);
-        if (matchesRelay(row, buckets) || row.ts < start || row.ts >= end) continue;
+        const matched = matchesRelay(row, buckets, row.relayAnchor === true);
+        if (row.relayAnchor) {
+          // 会话锚只在中继看到这笔请求时留行：它把中继流量归到所属对话（会话
+          // 引用供看板分会话行），自身不进直连账也不进请求日志。
+          if (!matched || row.ts < start || row.ts >= end) continue;
+          const key = row.agentId + ":" + (row.session ?? "");
+          if (!sessions.has(key)) sessions.set(key, []);
+          sessions.get(key).push({ index: rows.length, relayAnchor: true, ...row.timing });
+          rows.push(publicRow(row));
+          continue;
+        }
+        if (matched || row.ts < start || row.ts >= end) continue;
         if (!row.managedProjection) {
           const key = row.agentId + ":" + (row.session ?? "");
           if (!sessions.has(key)) sessions.set(key, []);
@@ -257,7 +278,7 @@ export function createUsageIndex({ dir, roots = usageRoots(), relayDir = dir, no
       changed.push({ day, rows, sessions });
     }
     dirty.clear();
-    return { changed, ...stats };
+    return { changed, ...stats, titles };
   }
   return { sync, close: () => db.close() };
 }

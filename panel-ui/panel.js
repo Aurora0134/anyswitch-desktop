@@ -1311,7 +1311,11 @@ async function api(method, path, body, signal) {
       // 编号按本卡行显示顺序 1 起，纯渲染时按 idx 派生，不持久化；
       // 伪「全局汇总」行（__aggregate__）不是实例，不编号、不挂生成中/待命状态徽标。
       const isAggregate = iid === "__aggregate__";
-      const rowTitle = isAggregate ? escapeHtml(inst.title || iid) : "会话 #" + (idx + 1);
+      // 直连会话行带标题时显示标题（MiniMax Code 的对话标题），其余维持序号。
+      const rowTitle = isAggregate ? escapeHtml(inst.title || iid)
+        : (inst.direct && typeof inst.title === "string" && inst.title !== ""
+          ? escapeHtml(inst.title.length > 26 ? inst.title.slice(0, 25) + "…" : inst.title)
+          : "会话 #" + (idx + 1));
       const surfaceBadge = !isAggregate && showSurface && inst.surface
         ? `<span class="badge badge-neutral">${escapeHtml(String(inst.surface))}</span>`
         : "";
@@ -1921,7 +1925,18 @@ async function api(method, path, body, signal) {
     const relay = agent.id === "claude" ? claudeAggregateMetrics(relayRows, agent.retiredMetrics) : agent.metrics || {};
     const lastSeen = relay.lastSeen ?? agent.sessions?.[0]?.lastSeen ?? 0;
     const busy = relay.activeRequests || relayRows.some(r => r.activeRequests || r.status === "active") || endpointRetrying(agent);
-    const latest = !busy && direct.lastAt >= lastSeen;
+    // MiniMax Code 的会话锚与中继日志是同一笔流量：会话行只作按对话的视图，
+    // 卡片总数、Token 与耗时仍以中继为准，不把锚行再加一遍。
+    const anchored = direct.relayAnchored || 0;
+    const directCount = Math.max(0, direct.recordCount - anchored);
+    const anchorTokens = direct.anchorTokens || {};
+    const ownTokens = {
+      prompt: Math.max(0, direct.tokens.prompt - (anchorTokens.prompt || 0)),
+      completion: Math.max(0, direct.tokens.completion - (anchorTokens.completion || 0)),
+      cached: direct.tokens.cached == null ? null
+        : Math.max(0, direct.tokens.cached - (anchorTokens.cached || 0)),
+    };
+    const latest = !busy && directCount > 0 && direct.lastAt >= lastSeen;
     const tokens = relay.tokens ?? {};
     const metrics = {
       ...relay,
@@ -1930,19 +1945,23 @@ async function api(method, path, body, signal) {
         cacheHitRate: direct.cacheHitRate, sparkHistory: direct.sparkHistory,
       } : {}),
       lastSeen: Math.max(lastSeen, direct.lastAt),
-      totalRequests: (relay.totalRequests || 0) + direct.recordCount,
+      totalRequests: (relay.totalRequests || 0) + directCount,
       group: direct.group && !relay.totalRequests,
       tokens: {
-        prompt: (tokens.prompt || 0) + direct.tokens.prompt,
-        completion: (tokens.completion || 0) + direct.tokens.completion,
-        cached: direct.tokens.cached == null ? null : (tokens.cached || 0) + direct.tokens.cached,
+        prompt: (tokens.prompt || 0) + ownTokens.prompt,
+        completion: (tokens.completion || 0) + ownTokens.completion,
+        cached: ownTokens.cached == null ? null : (tokens.cached || 0) + ownTokens.cached,
       },
       activeDurationMs: latest ? direct.activeDurationMs : relay.activeDurationMs,
     };
     return {
       ...agent, metrics,
       ...(latest ? { lastModel: direct.model, lastProvider: null, lastViaAuto: false, lastChainKey: null } : {}),
-      instances: [...(relay.totalRequests || busy ? relayRows : []), ...direct.instances],
+      // 有会话行的中继端点（MiniMax Code）用会话行替代应用主进程行；尚无用量的
+      // 会话等锚行落地，期间维持主进程行兜底。
+      instances: anchored > 0
+        ? [...(direct.instances || [])]
+        : [...(relay.totalRequests || busy ? relayRows : []), ...direct.instances],
     };
   }
 

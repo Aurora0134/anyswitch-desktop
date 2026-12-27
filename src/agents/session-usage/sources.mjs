@@ -228,6 +228,8 @@ function scanDatabase(source, previous, emit, cutoff) {
   const { agent, path } = source;
   const db = new DatabaseSync(path, { readOnly: true, allowExtension: false });
   const marks = {};
+  // 会话标题（MiniMax Code）只随扫描结果回到面板内存，不进索引库。
+  let titles = null;
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN");
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
@@ -299,12 +301,22 @@ function scanDatabase(source, previous, emit, cutoff) {
         marks.id = row.id;
       }
       marks.id = Math.min(marks.id, pending);
+      // 标题是面板行名，不进索引：索引只留会话标识摘要与用量。
+      titles = new Map();
+      if (tables.includes("local_runtime_sessions") && columns("local_runtime_sessions").has("title")) {
+        const sql = "SELECT session_id, title FROM local_runtime_sessions"
+          + " WHERE updated_at_ms >= ? AND title IS NOT NULL AND title <> ''";
+        for (const row of db.prepare(sql).iterate(cutoff)) {
+          const title = typeof row.title === "string" ? row.title.replace(/\s+/g, " ").trim().slice(0, 60) : "";
+          if (title && typeof row.session_id === "string" && row.session_id.length > 0) titles.set(digest(row.session_id), title);
+        }
+      }
     }
     const expires = Date.now() - ACTIVITY_TTL;
     for (const [key, turn] of Object.entries(state.open ?? {})) {
       if (turn.last < expires) delete state.open[key];
     }
-    return { marks, state };
+    return { marks, state, ...(titles ? { titles } : {}) };
   } finally {
     db.close();
   }
