@@ -71,6 +71,10 @@ function nonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
 }
 
+function flatToolName(namespace, name) {
+  return namespace ? `${namespace}__${name}` : name;
+}
+
 // JSON.stringify, deliberately NOT canonical: object keys keep insertion
 // order. Good enough here because every
 // call site only needs a re-parseable text form — tool-output text and
@@ -210,7 +214,7 @@ function appendResponsesItem(item, messages, state) {
       return;
     }
     case "custom_tool_call": {
-      const name = nonEmptyString(item.name) ? item.name : "";
+      const name = historyFunctionName(item);
       const callId = nonEmptyString(item.call_id) ? item.call_id : nonEmptyString(item.id) ? item.id : "";
       if (!name || !callId) return;
       // Freeform custom tools proxy as a generic function whose entire input
@@ -267,7 +271,7 @@ function historyFunctionName(item) {
   const name = nonEmptyString(item.name) ? item.name : "";
   const namespace = nonEmptyString(item.namespace) ? item.namespace : "";
   if (!name) return "";
-  return namespace ? `${namespace}__${name}` : name;
+  return flatToolName(namespace, name);
 }
 
 function responsesRoleToChatRole(role) {
@@ -486,6 +490,41 @@ function collapseSystemMessagesToHead(messages) {
 
 // ── request tools ───────────────────────────────────────────────────────────
 
+function namespaceNestedToolKind(tool) {
+  if (typeof tool === "string") return "custom";
+  switch (tool?.type) {
+    case "function":
+      return "function";
+    case "custom":
+    case "web_search":
+    case "local_shell":
+    case "computer_use":
+      return "custom";
+    default:
+      return null;
+  }
+}
+
+function namespaceToolEntries(tool) {
+  if (!isPlainObject(tool) || tool.type !== "namespace" || !nonEmptyString(tool.name) || !Array.isArray(tool.tools)) {
+    return [];
+  }
+  const entries = [];
+  for (const nested of tool.tools) {
+    const name = typeof nested === "string"
+      ? nested
+      : nonEmptyString(nested?.name)
+        ? nested.name
+        : nonEmptyString(nested?.function?.name)
+          ? nested.function.name
+          : "";
+    const kind = namespaceNestedToolKind(nested);
+    if (!name || !kind) continue;
+    entries.push({ namespace: tool.name, name, flatName: flatToolName(tool.name, name), tool: nested, kind });
+  }
+  return entries;
+}
+
 function responsesToolToChatTools(tool) {
   if (typeof tool === "string") return tool ? [genericCustomProxyTool(tool, "")] : [];
   switch (tool?.type) {
@@ -499,6 +538,23 @@ function responsesToolToChatTools(tool) {
     case "computer_use": {
       const name = nonEmptyString(tool.name) ? tool.name : tool.type;
       return [genericCustomProxyTool(name, typeof tool.description === "string" ? tool.description : "")];
+    }
+    case "namespace": {
+      const tools = [];
+      for (const entry of namespaceToolEntries(tool)) {
+        if (entry.kind === "function") {
+          const renamed = { ...entry.tool, name: entry.flatName };
+          if (isPlainObject(entry.tool.function)) {
+            renamed.function = { ...entry.tool.function, name: entry.flatName };
+          }
+          const chatTool = functionToolToChat(renamed);
+          if (chatTool) tools.push(chatTool);
+          continue;
+        }
+        const description = typeof entry.tool.description === "string" ? entry.tool.description : "";
+        tools.push(genericCustomProxyTool(entry.flatName, description));
+      }
+      return tools;
     }
     default:
       return [];
@@ -613,7 +669,7 @@ function responsesToolChoiceToChat(toolChoice) {
   if (isPlainObject(toolChoice) && (toolChoice.type === "function" || toolChoice.type === "custom")) {
     const name = nonEmptyString(toolChoice.name) ? toolChoice.name : nonEmptyString(toolChoice.function?.name) ? toolChoice.function.name : "";
     const namespace = nonEmptyString(toolChoice.namespace) ? toolChoice.namespace : nonEmptyString(toolChoice.function?.namespace) ? toolChoice.function.namespace : "";
-    return { type: "function", function: { name: namespace ? `${namespace}__${name}` : name } };
+    return { type: "function", function: { name: flatToolName(namespace, name) } };
   }
   return toolChoice;
 }
@@ -628,6 +684,7 @@ function responsesToolChoiceToChat(toolChoice) {
 function normalizeContext(ctx) {
   const request = isPlainObject(ctx?.request) ? ctx.request : isPlainObject(ctx) ? ctx : {};
   const customTools = new Set();
+  const namespacedTools = new Map();
   if (Array.isArray(request.tools)) {
     for (const tool of request.tools) {
       if (typeof tool === "string") {
@@ -636,10 +693,23 @@ function normalizeContext(ctx) {
       }
       if (tool?.type === "custom" || tool?.type === "web_search" || tool?.type === "local_shell" || tool?.type === "computer_use") {
         customTools.add(nonEmptyString(tool.name) ? tool.name : tool.type);
+        continue;
+      }
+      if (tool?.type === "namespace") {
+        for (const entry of namespaceToolEntries(tool)) {
+          namespacedTools.set(entry.flatName, { namespace: entry.namespace, name: entry.name, kind: entry.kind });
+          if (entry.kind === "custom") customTools.add(entry.flatName);
+        }
       }
     }
   }
-  return { request, customTools, hasCustomTools: customTools.size > 0 };
+  return {
+    request,
+    customTools,
+    hasCustomTools: customTools.size > 0,
+    namespacedTools,
+    hasNamespaceTools: namespacedTools.size > 0,
+  };
 }
 
 function reconstructCustomToolInput(argumentsText) {
@@ -800,18 +870,35 @@ function chatToolCallsToOutputItems(message, context) {
   return items;
 }
 
+function responseToolTarget(context, name) {
+  const namespaced = context.namespacedTools?.get(name);
+  if (namespaced) return namespaced;
+  return { name, namespace: "", kind: context.customTools.has(name) ? "custom" : "function" };
+}
+
 function responseToolCallItem(callId, name, argumentsText, context) {
-  if (context.customTools.has(name)) {
+  const target = responseToolTarget(context, name);
+  const namespace = target.namespace ? { namespace: target.namespace } : {};
+  if (target.kind === "custom") {
     return {
       id: `ctc_${callId}`,
       type: "custom_tool_call",
       status: "completed",
       call_id: callId,
-      name,
+      name: target.name,
+      ...namespace,
       input: reconstructCustomToolInput(argumentsText),
     };
   }
-  return { id: `fc_${callId}`, type: "function_call", status: "completed", call_id: callId, name, arguments: argumentsText };
+  return {
+    id: `fc_${callId}`,
+    type: "function_call",
+    status: "completed",
+    call_id: callId,
+    name: target.name,
+    ...namespace,
+    arguments: argumentsText,
+  };
 }
 
 function copyResponseRequestFields(response, request) {
@@ -872,8 +959,10 @@ export class ResponsesSseTranslator {
   constructor(ctx) {
     const context = normalizeContext(ctx);
     this.request = context.request;
+    this.toolContext = context;
     this.customTools = context.customTools;
     this.hasCustomTools = context.hasCustomTools;
+    this.hasNamespaceTools = context.hasNamespaceTools;
     this.started = false;
     this.finished = false;
     this.responseId = "resp_compat";
@@ -894,6 +983,10 @@ export class ResponsesSseTranslator {
     // is the same logical response, so the client sees the turn's total.
     this.carriedUsage = null;
     this.finishReason = null;
+  }
+
+  toolTarget(name) {
+    return responseToolTarget(this.toolContext, name);
   }
 
   // A resume re-enters the pipe with this translator: response.created must
@@ -1079,21 +1172,24 @@ export class ResponsesSseTranslator {
     state.arguments += argsDelta;
 
     if (!state.added) {
-      // A custom tool's id namespace is ctc_, so when the request carries
-      // custom tools the item cannot be added before the name arrives (the
-      // call id can precede it).
-      if ((!state.callId && !state.name) || (this.hasCustomTools && !state.name)) return "";
+      // A custom tool's id namespace is ctc_, and a namespace tool's call
+      // response needs the nested name, so when the request carries either
+      // kind the item cannot be added before the name arrives (the call id
+      // can precede it).
+      if ((!state.callId && !state.name) || ((this.hasCustomTools || this.hasNamespaceTools) && !state.name)) return "";
       state.added = true;
       if (!state.callId) state.callId = `call_${chatIndex}`;
       if (!state.name) state.name = "unknown_tool";
       state.outputIndex = this.nextOutputIndex++;
-      state.itemId = `${this.customTools.has(state.name) ? "ctc_" : "fc_"}${state.callId}`;
+      const target = this.toolTarget(state.name);
+      const namespace = target.namespace ? { namespace: target.namespace } : {};
+      state.itemId = `${target.kind === "custom" ? "ctc_" : "fc_"}${state.callId}`;
       let out = sseEvent("response.output_item.added", {
         type: "response.output_item.added",
         output_index: state.outputIndex,
-        item: this.customTools.has(state.name)
-          ? { id: state.itemId, type: "custom_tool_call", status: "in_progress", call_id: state.callId, name: state.name, input: "" }
-          : { id: state.itemId, type: "function_call", status: "in_progress", call_id: state.callId, name: state.name, arguments: "" },
+        item: target.kind === "custom"
+          ? { id: state.itemId, type: "custom_tool_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, input: "" }
+          : { id: state.itemId, type: "function_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, arguments: "" },
       });
       if (state.arguments) out += this.toolCallArgumentsDelta(state, state.arguments);
       return out;
@@ -1104,7 +1200,7 @@ export class ResponsesSseTranslator {
   toolCallArgumentsDelta(state, delta) {
     // A custom tool's freeform input can only be reconstructed from the
     // complete arguments, so its deltas hold until done.
-    if (this.customTools.has(state.name)) return "";
+    if (this.toolTarget(state.name).kind === "custom") return "";
     return sseEvent("response.function_call_arguments.delta", {
       type: "response.function_call_arguments.delta",
       item_id: state.itemId,
@@ -1178,19 +1274,23 @@ export class ResponsesSseTranslator {
         if (!state.callId) state.callId = `call_${chatIndex}`;
         if (!state.name) state.name = "unknown_tool";
         state.outputIndex = this.nextOutputIndex++;
-        state.itemId = `${this.customTools.has(state.name) ? "ctc_" : "fc_"}${state.callId}`;
+        const target = this.toolTarget(state.name);
+        const namespace = target.namespace ? { namespace: target.namespace } : {};
+        state.itemId = `${target.kind === "custom" ? "ctc_" : "fc_"}${state.callId}`;
         yield sseEvent("response.output_item.added", {
           type: "response.output_item.added",
           output_index: state.outputIndex,
-          item: this.customTools.has(state.name)
-            ? { id: state.itemId, type: "custom_tool_call", status: "in_progress", call_id: state.callId, name: state.name, input: "" }
-            : { id: state.itemId, type: "function_call", status: "in_progress", call_id: state.callId, name: state.name, arguments: "" },
+          item: target.kind === "custom"
+            ? { id: state.itemId, type: "custom_tool_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, input: "" }
+            : { id: state.itemId, type: "function_call", status: "in_progress", call_id: state.callId, name: target.name, ...namespace, arguments: "" },
         });
       }
-      const isCustom = this.customTools.has(state.name);
+      const target = this.toolTarget(state.name);
+      const namespace = target.namespace ? { namespace: target.namespace } : {};
+      const isCustom = target.kind === "custom";
       const item = isCustom
-        ? { id: state.itemId, type: "custom_tool_call", status: "completed", call_id: state.callId, name: state.name, input: reconstructCustomToolInput(state.arguments) }
-        : { id: state.itemId, type: "function_call", status: "completed", call_id: state.callId, name: state.name, arguments: state.arguments };
+        ? { id: state.itemId, type: "custom_tool_call", status: "completed", call_id: state.callId, name: target.name, ...namespace, input: reconstructCustomToolInput(state.arguments) }
+        : { id: state.itemId, type: "function_call", status: "completed", call_id: state.callId, name: target.name, ...namespace, arguments: state.arguments };
       state.done = true;
       this.outputItems.push([state.outputIndex ?? 0, item]);
       yield isCustom
