@@ -501,6 +501,15 @@
       ],
       "default": "high"
     },
+    "deepseek-v4.1-flash-1214": {
+      "kind": "reasoning",
+      "levels": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default": "high"
+    },
     "deepseek-v4.1-flash-uncensored": {
       "kind": "reasoning",
       "levels": [
@@ -740,6 +749,17 @@
       ],
       "default": "high"
     },
+    "gemini-4-helium": {
+      "kind": "reasoning",
+      "levels": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default": "high"
+    },
     "gemini-4-hydrogen": {
       "kind": "reasoning",
       "levels": [
@@ -841,6 +861,17 @@
       "levels": [
         "low",
         "high",
+        "max"
+      ],
+      "default": "high"
+    },
+    "glm-5.4": {
+      "kind": "reasoning",
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
         "max"
       ],
       "default": "high"
@@ -1040,6 +1071,17 @@
         "xhigh": "xhigh",
         "max": "max"
       }
+    },
+    "gpt-6.3-astra": {
+      "kind": "reasoning",
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default": "high"
     },
     "gpt-image-2": {
       "kind": "non-text",
@@ -1300,6 +1342,17 @@
       ],
       "default": "max"
     },
+    "kimi-k3.2-flash": {
+      "kind": "reasoning",
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default": "high"
+    },
     "kolors": {
       "kind": "non-text",
       "levels": null,
@@ -1443,6 +1496,17 @@
         "max"
       ],
       "default": "max"
+    },
+    "minimax-m4": {
+      "kind": "reasoning",
+      "levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default": "high"
     },
     "mistral-large-4": {
       "kind": "reasoning",
@@ -1595,6 +1659,16 @@
       ],
       "default": "high"
     },
+    "qwen-4-35b-a3b": {
+      "kind": "reasoning",
+      "levels": [
+        "off",
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "default": "high"
+    },
     "qwen2.5-7b-instruct": {
       "kind": "reasoning",
       "levels": [
@@ -1699,6 +1773,18 @@
     "sensenova-6.8-flash-lite": {
       "kind": "reasoning",
       "levels": [
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default": "high"
+    },
+    "sensenova-6.9-flash": {
+      "kind": "reasoning",
+      "levels": [
+        "minimal",
+        "low",
+        "medium",
         "high",
         "xhigh",
         "max"
