@@ -6443,9 +6443,12 @@ export function createAgentMetricsCollector(options = {}) {
       // placeholder rows. A placeholder there
       // would sit beside the session row with a permanent 0 请求, and the
       // terminal panel (which reads its row by id) would show the empty one.
-      if (bucket !== "codex" && bucket !== "opencode" && bucket !== "workbuddy" && bucket !== "zcode") {
+      // 会话行端点不起占位行：mcode 的行按对话产生，空闲时起一行 0 请求的主进程
+      // 行正是「无数据会话行」那类噪音。运行中但还没流量的画面由卡片状态与
+      // 「全局汇总」伪行承担（与 codex / opencode / zcode 同款）。
+      if (bucket !== "codex" && bucket !== "opencode" && bucket !== "workbuddy"
+        && bucket !== "zcode" && bucket !== "mcode") {
         for (const pid of placeholderPids) {
-          // MiniMax Code 仅给主进程占位，网络服务的请求并入所属主进程。
           // 桌面宿主（dsh 宿主引擎 / kimi 桌面主进程）的占位行挂稳定 id：起进
           // 程即可见的那一行，就是请求将要落的那一行——换代换 pid 不换行。其
           // 余引擎照旧逐 pid 占位。

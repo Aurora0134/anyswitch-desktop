@@ -190,7 +190,7 @@ TTFT 卡内榜按模型 `avg` **升序**（越快越前），并列按 key 字�
 - 钉住：panel.test.mjs「五态真值表：只有 ready 才落暂无数据」「六个空态位全部经 statsHintText 收口」「refreshStatsState：仅无缓存时挂加载态…」「展示闸：200ms 内落地不画…」
 
 ### R-30 MiniMax Code 实例=对话行，账记在中继
-看板实例行一条对话一行（id `mcode-sess-<会话摘要>`，行名取 `local_runtime_sessions.title`），数据来自 `local_runtime_token_usage` 的会话锚与中继日志一对一配对：托管用量行只在对应中继请求被看到时呈现，不进直连账、请求日志与日汇总；卡片请求数、Token、TTFT 与 TPS 仍以中继为准，不叠加锚行。扫描只把家族根（桌面主进程）算作会话，`--type=` 辅助与同镜像子进程只进家族集、不计数、不起实例行。没有会话行时回落一行主进程行。
+看板实例行一条对话一行（id `mcode-sess-<会话摘要>`，行名取 `local_runtime_sessions.title`），数据来自 `local_runtime_token_usage` 的会话锚与中继日志一对一配对：托管用量行只在对应中继请求被看到时呈现，不进直连账、请求日志与日汇总；卡片请求数、Token、TTFT 与 TPS 仍以中继为准，不叠加锚行。扫描只把家族根（桌面主进程）算作会话，`--type=` 辅助与同镜像子进程只进家族集、不计数、不起实例行；mcode 也不起进程占位行（空闲时卡片走「全局汇总」伪行，首条流量到达后按对话出行）。有中继流量但还没有会话行时，回落一行主进程行。
 - 锚点：agent-metrics.mjs `mcodeFamilyAncestorPid` + mcode 家族根裁决；session-usage events.mjs `relayAnchor`；index.mjs 锚行配对；service.mjs `boardMetrics` 的 `mcode-sess-` 行与 `relayAnchored`；panel.js `boardTelemetry` 的 mcode 分支
 - 钉住：mcode-owner.test.mjs「per-conversation engine child is family, not a desktop session」「request attributed to an engine child folds to the desktop root」；mcode-sessions.test.mjs 三条
 
