@@ -27,22 +27,23 @@ export function mappingProviders(store, mapping) {
 // Run only after checking the catalog generation. The fallback planner
 // consumes its retry window even when a probe ultimately fails.
 export function planMapping({ store, mapping, sessionKey, chainState, balancer, poolRouting, attempt }) {
-  const { name, chain } = mapping;
+  const { name } = mapping;
+  // Exclude unavailable nodes before applying session affinity or fallback backoff.
+  const chain = mapping.chain.map((entry) => ({ ...entry, expanded: expandChainNode(store, entry) }))
+    .filter((entry) => entry.expanded);
   const balance = mapping.rule === "balance";
   // The load balancer already scopes affinities by session and pool. Use the
   // mapping ID in that slot and the pair key for load, quality and failures.
   const ordered = balance
-    ? balancer.order(name, "", chain.map(({ node, model }) => ({
-        node, model, memberId: chainNodeKey(node, model),
+    ? balancer.order(name, "", chain.map((entry) => ({
+        ...entry, memberId: chainNodeKey(entry.node, entry.model),
       })), sessionKey)
     : chainState.plan(store, name, chain, Date.now());
   const members = [];
   const records = new Map();
   let trackLoad = balance;
   for (const entry of ordered) {
-    const expanded = expandChainNode(store, entry);
-    if (!expanded) continue;
-    const { node, model } = entry;
+    const { node, model, expanded } = entry;
     const key = chainNodeKey(node, model);
     const pool = expanded.kind === "pool";
     const candidates = (pool ? expanded.memberIds : [node]).map((memberId) => ({

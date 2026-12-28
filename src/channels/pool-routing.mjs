@@ -40,12 +40,12 @@ export function resolvePool(store, poolId) {
 // Ordered candidate members for a model: pool order, only members whose
 // materialized catalog (discovered ∩ modelFilter, plus manual entries — the
 // store's models map is already materialized) contains modelId. Missing
-// member providers are skipped; store validation normally forbids them.
+// and disabled members are skipped here, never in the catalog union below.
 export function poolMembersWithModel(store, pool, modelId) {
   const candidates = [];
   for (const memberId of pool?.members ?? []) {
     const provider = store?.providers?.[memberId];
-    if (!provider) continue;
+    if (!provider || provider.disabled) continue;
     if (provider.models?.[modelId] === undefined) continue;
     candidates.push({ memberId, provider });
   }

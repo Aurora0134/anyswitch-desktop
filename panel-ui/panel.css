@@ -3567,6 +3567,9 @@
      添加按钮之间，添加按钮置于弹窗最下方（字重改细），数量上限走悬浮 title 提示 */
   .store-rotate-add-row { margin-top: 10px; }
   .store-rotate-add-btn { font-weight: 400; }
+  .store-restore { color: var(--ok); background: var(--ok-soft); border-color: var(--ok-border); }
+  .store-restore:hover:not(:disabled) { color: #fff; background: var(--ok); }
+  .store-disabled .skills-list-name, .store-disabled .store-list-line2 { opacity: 0.65; }
   #storeRotateFallbacks .store-form-input { margin-top: 6px; }
 
   /* 号池（provider pool）：池详情成员 tab / 组建号池矩阵弹窗 / 新增渠道建池 */

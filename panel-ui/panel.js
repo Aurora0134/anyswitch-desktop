@@ -18307,6 +18307,8 @@ async function api(method, path, body, signal) {
     cancelBtn.textContent = cancelText || "取消";
     cancelBtn.onclick = onCancel || hideSkillsModal;
     const auxBtn = $("skillsModalAuxBtn");
+    auxBtn.className = "btn";
+    auxBtn.disabled = false;
     auxBtn.hidden = !auxText;
     auxBtn.textContent = auxText || "";
     auxBtn.onclick = onAux || null;
@@ -19298,7 +19300,8 @@ async function api(method, path, body, signal) {
         if (emittedPools.has(pool.id)) continue;
         emittedPools.add(pool.id);
         const members = (pool.members || []).map((id) => byId.get(id)).filter(Boolean);
-        rows.push({ kind: "pool", id: pool.id, displayName: pool.displayName, pool, members });
+        rows.push({ kind: "pool", id: pool.id, displayName: pool.displayName, pool, members,
+          unavailable: members.every((m) => m.disabled) });
       } else {
         rows.push({ kind: "provider", id: p.id, p });
       }
@@ -19545,6 +19548,10 @@ async function api(method, path, body, signal) {
     return { avail, ttft };
   }
 
+  function channelStatusBadge(label) {
+    return label ? `<span class="badge badge-neutral">${escapeHtml(label)}</span>` : "";
+  }
+
   function renderStoreList() {
     const visible = storeVisibleRows();
     $("storeListBadge").textContent = String(storeRows().length);
@@ -19566,7 +19573,7 @@ async function api(method, path, body, signal) {
           <span class="skills-list-name">${escapeHtml(row.displayName)} <span class="badge badge-pool">号池</span></span>
           <span class="store-list-meta">
             ${noCred ? `<span class="badge badge-warn">有成员缺凭据</span>` : ""}
-            ${avail}
+            ${row.unavailable ? channelStatusBadge("无可用渠道") : avail}
           </span>
         </div>
         <div class="store-list-line2">
@@ -19578,12 +19585,12 @@ async function api(method, path, body, signal) {
       const p = row.p;
       const { avail, ttft } = storeAvailabilityHtml(p.id);
       return `
-      <div class="skills-list-row${selected}" data-store="${escapeHtml(p.id)}"${drag}>
+      <div class="skills-list-row${selected}${p.disabled ? " store-disabled" : ""}" data-store="${escapeHtml(p.id)}"${drag}>
         <div class="skills-list-line1">
           <span class="skills-list-name">${escapeHtml(p.displayName)}</span>
           <span class="store-list-meta">
             ${p.hasCredential ? "" : `<span class="badge badge-warn">无凭据</span>`}
-            ${avail}
+            ${p.disabled ? channelStatusBadge("已禁用") : avail}
           </span>
         </div>
         <div class="store-list-line2">
@@ -19828,12 +19835,12 @@ async function api(method, path, body, signal) {
       }
     }
     const tabs = row.members.map((m) =>
-      `<button class="seg-btn store-pool-tab" data-tab="${escapeHtml(m.id)}" role="radio" aria-checked="${m.id === storePoolTab}">${escapeHtml(m.displayName)}</button>`
+      `<button class="seg-btn store-pool-tab" data-tab="${escapeHtml(m.id)}" role="radio" aria-checked="${m.id === storePoolTab}">${escapeHtml(m.displayName)}${m.disabled ? " · 已禁用" : ""}</button>`
     ).join("");
     body.innerHTML = `
       <div class="skills-detail-head">
         <div>
-          <div class="skills-detail-name">${escapeHtml(row.displayName)} <span class="badge badge-pool">号池</span></div>
+          <div class="skills-detail-name">${escapeHtml(row.displayName)} <span class="badge badge-pool">号池</span> ${channelStatusBadge(row.unavailable && "无可用渠道")}</div>
           <div class="skills-detail-relpath">${escapeHtml(row.id)} · 成员 ${row.members.length} 个 · 模型并集 ${union.size} · 重复 ${dup.size}</div>
         </div>
         <div class="skills-detail-actions">
@@ -19910,7 +19917,7 @@ async function api(method, path, body, signal) {
     body.innerHTML = `
       <div class="skills-detail-head">
         <div>
-          <div class="skills-detail-name">${escapeHtml(p.displayName)}</div>
+          <div class="skills-detail-name">${escapeHtml(p.displayName)} ${channelStatusBadge(p.disabled && "已禁用")}</div>
           <div class="skills-detail-relpath">${escapeHtml(p.id)}</div>
         </div>
         <div class="skills-detail-actions">
@@ -20565,6 +20572,9 @@ async function api(method, path, body, signal) {
   async function storeRefresh(ids, opts) {
     const all = !ids;
     const wholeLabel = (opts && opts.wholeLabel) || "";
+    // 批量刷新逐个提交，只有明确指定单个渠道时允许刷新已禁用渠道。
+    const skipDisabled = all || !!wholeLabel || ids.length > 1;
+    const disabledIds = new Set(storeProviders().filter((p) => p.disabled).map((p) => p.id));
     const btn = all ? $("storeRefreshAllBtn") : $("storeRefreshOneBtn");
     // 单元 = 列表里一行：{ ids: [渠道id...], label: 显示名, aggregate: 池聚合 }
     let units;
@@ -20581,6 +20591,10 @@ async function api(method, path, body, signal) {
           units.push({ ids: [row.id], label: row.p.displayName || row.id });
         }
       }
+    }
+    if (skipDisabled) {
+      for (const unit of units) unit.ids = unit.ids.filter((id) => !disabledIds.has(id));
+      units = units.filter((unit) => unit.ids.length);
     }
     const multi = units.length > 1;                                   // 进度按可见行计数
     const batch = units.reduce((n, u) => n + u.ids.length, 0) > 1;    // 多渠道尽力而为：单点失败不中断
@@ -20608,7 +20622,7 @@ async function api(method, path, body, signal) {
         const uAddedIds = [], uPrunedIds = [];
         for (const id of unit.ids) {
           try {
-            const r = await api("POST", "/api/store/refresh", { id });
+            const r = await api("POST", "/api/store/refresh", { id, batch: skipDisabled });
             const rep = (r.reports || [])[0];
             if (rep) {
               if (rep.status === "failed") {
@@ -21149,9 +21163,34 @@ async function api(method, path, body, signal) {
   // 后端契约不变（仍是逗号分隔串经 parseBaseURLs 解析）。
   const ROTATE_URL_MAX = 5;
   function showRotateModal(p) {
+    let disabled = p.disabled === true;
+    const toggleLabel = () => disabled ? "恢复渠道" : "禁用渠道";
+    const toggle = $("skillsModalAuxBtn");
+    const apply = $("skillsModalConfirmBtn");
+    const renderToggle = () => {
+      toggle.textContent = toggleLabel();
+      toggle.className = disabled ? "btn store-restore" : "btn btn-danger";
+    };
     showSkillsModal({
       title: `更改配置 — ${p.displayName}`,
       confirmText: "应用",
+      auxText: toggleLabel(),
+      onAux: async () => {
+        if (skillsModalBusy) return;
+        const gen = skillsModalGen;
+        skillsModalBusy = toggle.disabled = apply.disabled = true;
+        try {
+          const result = await storeAction("/api/store/disabled", { id: p.id, disabled: !disabled },
+            `已${disabled ? "恢复" : "禁用"}渠道：${p.displayName}`);
+          disabled = result?.disabled ?? storeProviders().find((item) => item.id === p.id)?.disabled ?? disabled;
+        } finally {
+          skillsModalBusy = false;
+          if (skillsModalGen === gen) {
+            toggle.disabled = apply.disabled = false;
+            renderToggle();
+          }
+        }
+      },
       bodyHtml: `
         <div class="store-form-row"><label class="store-form-label">新 API 密钥（留空 = 不换密钥）</label>
           <input class="store-form-input" type="password" id="storeRotateKey" autocomplete="new-password"></div>
@@ -21173,11 +21212,13 @@ async function api(method, path, body, signal) {
           return;
         }
         const baseURLs = urls.join(", ");
+        if (!apiKey && !baseURLs) return;
         await storeAction("/api/store/rotate",
           { id: p.id, ...(apiKey ? { apiKey } : {}), ...(baseURLs ? { baseURLs } : {}) },
           `已更新配置：${p.id}`);
       },
     });
+    renderToggle();
     const addBtn = $("storeRotateAddFallback");
     const box = $("storeRotateFallbacks");
     if (addBtn && box) {
@@ -21775,7 +21816,13 @@ async function api(method, path, body, signal) {
     }
     return nodeId;
   }
-  // 号池只提供可路由的成员模型。已保存但目录失效的绑定仍显示在左侧。
+  function routeNodeStatus(nodeId, model) {
+    const pool = storePools().find((pl) => pl.id === nodeId);
+    if (!pool) return storeProviders().find((p) => p.id === nodeId)?.disabled ? "已禁用" : "";
+    const providers = storeProviders().filter((p) => pool.members.includes(p.id) && (!model || Object.hasOwn(p.models, model)));
+    return providers.length && providers.every((p) => p.disabled) ? "无可用渠道" : "";
+  }
+  // 号池目录保留已禁用成员的模型。已保存但目录失效的绑定仍显示在左侧。
   function routeNodeModels(nodeId) {
     const keysOf = (provider) => Object.keys(provider?.models ?? {});
     const pool = storePools().find((pl) => pl.id === nodeId);
@@ -21811,10 +21858,11 @@ async function api(method, path, body, signal) {
       const key = escapeHtml(name);
       const balance = rule === "balance";
       const disabled = enabled === false;
-      const parts = chain.map(({ node, model }) => `${model} @ ${routeNodeName(node)}`);
+      const sources = chain.map(({ node, model }) => [routeNodeName(node), routeNodeStatus(node, model)].filter(Boolean).join(" · "));
+      const parts = chain.map(({ model }, i) => `${model} @ ${sources[i]}`);
       const summary = parts.join(balance ? "  ·  " : "  →  ");
       const preview = chain.map(({ node, model }, i) =>
-        `<button type="button" class="mapping-pair" data-flight="${escapeHtml(flightKey("mapping", name, node, model))}" data-label="${escapeHtml(parts[i])}" disabled>${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span><span class="flight-count" hidden></span></button>`
+        `<button type="button" class="mapping-pair" data-flight="${escapeHtml(flightKey("mapping", name, node, model))}" data-label="${escapeHtml(parts[i])}" disabled>${escapeHtml(model)} <span>@ ${escapeHtml(sources[i])}</span><span class="flight-count" hidden></span></button>`
       ).join(`<span class="mapping-link">${balance ? "·" : "→"}</span>`);
       return `<div class="mapping-row${disabled ? " is-disabled" : ""}">
         <div class="mapping-info">
@@ -21919,7 +21967,7 @@ async function api(method, path, body, signal) {
         data-route-key="${escapeHtml(it.node)} ${escapeHtml(it.model)}" title="${escapeHtml(it.model)} @ ${escapeHtml(routeNodeName(it.node))}${balanceStage ? "" : " · 拖拽调序"} · 右键移除">
         <div class="route-node-card-model">${escapeHtml(it.model || "")}</div>
         <div class="route-node-card-sub" data-flight="${escapeHtml(flightKey("mapping", editingMapping, it.node, it.model))}">
-          <span class="route-node-source">${escapeHtml(routeNodeName(it.node))}</span>${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}<span class="flight-count" hidden></span>${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}
+          <span class="route-node-source">${escapeHtml(routeNodeName(it.node))}</span>${routeNodeIsPool(it.node) ? ' <span class="badge badge-pool">号池</span>' : ""}${channelStatusBadge(routeNodeStatus(it.node, it.model))}<span class="flight-count" hidden></span>${routeNodeModels(it.node).includes(it.model) ? "" : ' <span class="mapping-missing">目录中已无此模型</span>'}
         </div>
         <button type="button" class="mapping-remove" data-remove="${i}" aria-label="移除 ${escapeHtml(it.model)}" title="移除节点">×</button>
       </div>`);
@@ -22009,6 +22057,7 @@ async function api(method, path, body, signal) {
       return `<div class="route-cand-row${added ? " is-added" : ""}" data-route-add="${escapeHtml(c.id)}"
           title="${added ? "这个模型已添加" : !models.length ? "无可选模型" : balance ? "加入分流" : "添加到末尾"}">
         <span class="route-cand-name">${escapeHtml(c.name)}${c.isPool ? ` <span class="badge badge-pool">号池</span>` : ""}</span>
+        ${channelStatusBadge(routeNodeStatus(c.id, sel))}
         <span class="route-cand-id">${escapeHtml(c.id)}</span>
         ${models.length
           ? `<select class="store-form-input" aria-label="${escapeHtml(c.name)} 的模型" title="${escapeHtml(sel)}" data-route-cand-model="${escapeHtml(c.id)}">

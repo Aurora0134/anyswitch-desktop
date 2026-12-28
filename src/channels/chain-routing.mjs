@@ -305,12 +305,14 @@ export function buildChainRuntime(store, snapshots, retryIntervalMs = RETRY_UPST
   for (const mapping of store?.modelMappings ?? []) {
     if (mapping.enabled === false || mapping.rule !== "fallback") continue;
     const { name: endpointId, chain } = mapping;
-    const lamps = chain.map((entry) => lampOf(entry?.node, entry?.model));
-    if (lamps.length && lamps.every((l) => l === "gray")) {
-      lamps[0] = "green"; // fresh start: the head is the next hop — light it
+    const eligible = chain.filter((entry) => expandChainNode(store, entry));
+    const lamps = chain.map((entry) => eligible.includes(entry) ? lampOf(entry.node, entry.model) : "gray");
+    const head = eligible[0];
+    if (head && lamps.every((l) => l === "gray")) {
+      lamps[chain.indexOf(head)] = "green";
     }
     const positionsPayload = Array.from(allPositions.get(endpointId)?.values() ?? [])
-      .filter((pos) => chain.some(({ node, model }) => node === pos.nodeId && model === pos.model));
+      .filter((pos) => eligible.some(({ node, model }) => node === pos.nodeId && model === pos.model));
     const state = positionsPayload.reduce((latest, pos) =>
       !latest || pos.since > latest.since ? pos : latest, null);
     if (state) {
@@ -323,7 +325,6 @@ export function buildChainRuntime(store, snapshots, retryIntervalMs = RETRY_UPST
       };
       continue;
     }
-    const head = chain[0];
     endpoints[endpointId] = {
       current: head ? { node: head.node, model: head.model } : null,
       since: null,
@@ -373,7 +374,7 @@ export function logChainDemote(logger, endpointId, hopIndex, nodes) {
 //              dropped — poolMembersWithModel already skips them)
 //   channel -> { kind: "channel", providerId, model }; the bound model is NOT
 //              checked against the channel's catalog (see the header note)
-//   unknown -> null
+//   unknown, disabled or pool with no eligible member -> null
 export function expandChainNode(store, entry) {
   const nodeId = entry?.node;
   const model = entry?.model;
@@ -381,10 +382,12 @@ export function expandChainNode(store, entry) {
   const pool = resolvePool(store, nodeId);
   if (pool) {
     const memberIds = poolMembersWithModel(store, pool, model).map((candidate) => candidate.memberId);
+    if (!memberIds.length) return null;
     return { kind: "pool", poolId: nodeId, memberIds, model };
   }
 
-  if (store?.providers?.[nodeId] !== undefined) {
+  const provider = store?.providers?.[nodeId];
+  if (provider && !provider.disabled) {
     return { kind: "channel", providerId: nodeId, model };
   }
 

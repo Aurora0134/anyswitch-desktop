@@ -524,6 +524,7 @@ export function createStoreService({
         return {
           id,
           displayName: entry.displayName ?? id,
+          disabled: entry.disabled === true,
           baseURL: entry.baseURL,
           fallbackURLs: Array.isArray(entry.fallbackURLs) ? entry.fallbackURLs : [],
           modelCount: Object.keys(entry.models ?? {}).length,
@@ -545,6 +546,22 @@ export function createStoreService({
       }));
       const modelMappings = mappingState(loaded.store);
       return { ok: true, storeOk: true, hash: loaded.hash, providers, pools, modelMappings, resumeResult };
+    },
+
+    async setProviderDisabled(id, disabled) {
+      if (typeof disabled !== "boolean") return { ok: false, error: "disabled must be a boolean" };
+      const loaded = load();
+      if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store is unavailable: ${loaded.reason}` };
+      const { providers } = loaded.store;
+      if (!Object.hasOwn(providers, id)) return { ok: false, error: `Provider ${id} is not managed by Anyswitch` };
+      if ((providers[id].disabled === true) !== disabled) {
+        const nextStore = structuredClone(loaded.store);
+        if (disabled) nextStore.providers[id].disabled = true;
+        else delete nextStore.providers[id].disabled;
+        const written = write(nextStore, { expectedHash: loaded.hash });
+        if (!written.ok) return { ok: false, error: storeWriteError(written, "store write failed") };
+      }
+      return { ok: true, id, disabled };
     },
 
     /** Verify a managed provider's credential against its live /models. */
@@ -799,7 +816,7 @@ export function createStoreService({
      * never interrupts the batch.
      * The store is written only when something actually changed.
      */
-    async refreshProviders(id) {
+    async refreshProviders(id, { batch = false } = {}) {
       const loaded = load();
       if (!loaded.ok) return { ok: false, error: `the Anyswitch Desktop store could not be loaded: ${loaded.reason}` };
       const store = loaded.store;
@@ -822,6 +839,7 @@ export function createStoreService({
       const discoveries = [];
       for (const providerId of targets) {
         const entry = store.providers[providerId];
+        if ((!id || batch) && entry.disabled) continue;
         try {
           const credential = await readPlaintextCredential(providerId, entry.credentialFile ?? `${providerId}.dpapi`);
           if (!credential.ok) throw new Error(credential.error);

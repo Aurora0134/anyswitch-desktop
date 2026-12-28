@@ -137,6 +137,9 @@ function validateProvider(providerId, provider, errors) {
   if (typeof provider.displayName !== "string" || provider.displayName.length === 0) {
     errors.push(`${where}.displayName: must be a non-empty string`);
   }
+  if (provider.disabled !== undefined && typeof provider.disabled !== "boolean") {
+    errors.push(`${where}.disabled: must be a boolean`);
+  }
   if (typeof provider.baseURL !== "string" || provider.baseURL.length === 0) {
     errors.push(`${where}.baseURL: must be a non-empty string`);
   }

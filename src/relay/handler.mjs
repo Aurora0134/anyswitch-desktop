@@ -43,7 +43,7 @@ import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/t
 import { requestHasImages, serializeChatRequest, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
 import { validateStore, migrateModelMappings } from "../store/store-schema.mjs";
-import { resolvePool, poolMembersWithModel, createStickyTable } from "../channels/pool-routing.mjs";
+import { resolvePool, poolMembersWithModel, poolModelsUnion, createStickyTable } from "../channels/pool-routing.mjs";
 import { createLoadBalancer } from "../channels/pool-load-routing.mjs";
 import { createChainState, logChainDemote } from "../channels/chain-routing.mjs";
 import { activeMappings, resolveModelMapping, mappingProviders, planMapping } from "../channels/model-routing.mjs";
@@ -399,12 +399,15 @@ export function createHandler(deps) {
       };
     }
 
+    const provider = loaded.store.providers?.[unpacked.providerId];
+    if (provider?.disabled) {
+      return { status: 403, body: errorBody("permission_error", `渠道已禁用：${unpacked.providerId}`, "provider_disabled") };
+    }
     // Scoped to this wire ID's own channel: a re-pointed provider is reported
     // as stale before it can receive the session's traffic.
     const stale = staleCatalogResult(loaded.store, [unpacked.providerId]);
     if (stale !== null) return stale;
 
-    const provider = loaded.store.providers?.[unpacked.providerId];
     if (provider === undefined) {
       return {
         status: 404,
@@ -668,6 +671,10 @@ export function createHandler(deps) {
     if (stale !== null) return { ok: false, ...stale };
 
     if (candidates.length === 0) {
+      if (Object.hasOwn(poolModelsUnion(loaded.store, pool), unpacked.modelId)) {
+        return { ok: false, status: 403, body: errorBody("permission_error",
+          `号池 ${unpacked.poolId} 中支持 ${unpacked.modelId} 的渠道均已禁用`, "provider_disabled") };
+      }
       return {
         ok: false,
         status: 404,
@@ -718,7 +725,7 @@ export function createHandler(deps) {
     });
     if (!plan.members.length) {
       return { ok: false, status: 404, body: errorBody("not_found_error",
-        'no node in the route chain for "' + mapping.name + '" can serve the request') };
+        `映射 ${mapping.name} 无可用节点，请检查渠道是否已禁用或模型是否可用`) };
     }
     return { ok: true, endpointId: agentId, ...plan };
   }

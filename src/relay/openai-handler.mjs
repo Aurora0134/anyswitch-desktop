@@ -389,6 +389,9 @@ export function createOpenAIHandler(deps) {
     const loaded = loadValidStore();
     if (!loaded.ok) return { status: loaded.status, body: loaded.body };
 
+    if (loaded.store.providers?.[parsed.providerId]?.disabled) {
+      return { status: 403, body: openAIError("permission_error", `渠道已禁用：${parsed.providerId}`, "provider_disabled") };
+    }
     const gate = generationCheck(loaded.store, [parsed.providerId]);
     if (!gate.ok) return { status: gate.status, body: gate.body };
 
@@ -612,6 +615,10 @@ export function createOpenAIHandler(deps) {
     if (!gate.ok) return { ok: false, status: gate.status, body: gate.body };
 
     if (candidates.length === 0) {
+      if (Object.hasOwn(poolModelsUnion(loaded.store, pool), modelId)) {
+        return { ok: false, status: 403, body: openAIError("permission_error",
+          `号池 ${parsed.providerId} 中支持 ${modelId} 的渠道均已禁用`, "provider_disabled") };
+      }
       return {
         ok: false,
         status: 404,
@@ -664,7 +671,7 @@ export function createOpenAIHandler(deps) {
     });
     if (!plan.members.length) {
       return { ok: false, status: 404, body: openAIError("not_found_error",
-        'model "' + mapping.name + '" has no available nodes in the mapping') };
+        `映射 ${mapping.name} 无可用节点，请检查渠道是否已禁用或模型是否可用`) };
     }
     return { ok: true, agentId, ...plan };
   }

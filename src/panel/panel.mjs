@@ -3668,6 +3668,10 @@ export function createPanelRouter({
             });
             return sendJson(res, 200, result);
           }
+          if (path === "/panel/api/store/disabled") {
+            const result = await svc.setProviderDisabled(requireString(body.id, "id"), body.disabled);
+            return sendJson(res, 200, result);
+          }
           if (path === "/panel/api/store/rotate") {
             const result = await svc.rotateProvider({
               id: requireString(body.id, "id"),
@@ -3690,6 +3694,7 @@ export function createPanelRouter({
           if (path === "/panel/api/store/refresh") {
             const result = await svc.refreshProviders(
               typeof body.id === "string" && body.id.trim() ? body.id.trim() : undefined,
+              { batch: body.batch === true },
             );
             return sendJson(res, 200, result);
           }
