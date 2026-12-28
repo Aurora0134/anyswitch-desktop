@@ -7,7 +7,7 @@ const MAX_BODY = 32 * MiB;
 // four times the retained history. No other endpoint pays the larger limit.
 const MAX_RESPONSES_WIRE = 128 * MiB;
 const MAX_MEDIA_BYTES = 16 * MiB;
-const MAX_MEDIA_PARTS = 16;
+const MAX_PARTS_PER_KIND = 16;
 const SMALL_BODY = 4 * MiB;
 
 export class BodyTooLargeError extends Error {
@@ -40,8 +40,9 @@ class MediaWindow {
     parts[index] = { type: "input_text", text: `[${kind} omitted: ${reason}]` };
   }
 
-  omitOldest() {
-    const slot = this.live.shift();
+  omitOldest(kind) {
+    const index = kind ? this.live.findIndex(slot => slot.kind === kind) : 0;
+    const [slot] = this.live.splice(index, 1);
     this.omit(slot);
     this.keptBytes -= slot.bytes;
   }
@@ -73,9 +74,11 @@ class MediaWindow {
       this.omit(slot);
       return;
     }
+    // Audio clips and stills have separate counts but share one byte budget.
+    if (this.live.filter(entry => entry.kind === kind).length >= MAX_PARTS_PER_KIND) this.omitOldest(kind);
     this.live.push(slot);
     this.keptBytes += bytes;
-    while (this.live.length > MAX_MEDIA_PARTS || this.keptBytes > MAX_MEDIA_BYTES) this.omitOldest();
+    while (this.keptBytes > MAX_MEDIA_BYTES) this.omitOldest();
   }
 
   finish(body, compact, wireBytes, logger) {

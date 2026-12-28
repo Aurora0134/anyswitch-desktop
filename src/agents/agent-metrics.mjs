@@ -7401,6 +7401,7 @@ function extractCachedTokens(usage) {
   if (!usage || typeof usage !== "object") return 0;
   return Number(
     usage.prompt_tokens_details?.cached_tokens ??
+      usage.input_tokens_details?.cached_tokens ??
       usage.prompt_cache_hit_tokens ??
       usage.cache_read_input_tokens ??
       usage.cached_tokens ??

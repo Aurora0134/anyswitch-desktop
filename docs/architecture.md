@@ -107,7 +107,7 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 
 ### Codex 音视频输入
 
-Codex 的模型目录为 `gpt-6.3-astra` 声明音频输入，渠道设置的 `inputModalities` 优先。用户消息或工具结果带有 `input_audio` 时，中继沿用已选渠道和号池，直接请求上游 `/responses`。上游需支持流式 Responses 和内嵌音频。中继不把音频转换为文字，已向客户端发出事件后遇到断流也不重放工具调用。历史里的图片和音频共用 16 个媒体块、16 MiB 的保留额度，压缩时以文字标记代替。
+Codex 的模型目录为 `gpt-6.3-astra` 声明音频输入，渠道设置的 `inputModalities` 优先。用户消息或工具结果带有 `input_audio` 时，中继沿用已选渠道和号池，直接请求上游 `/responses`。上游需支持流式 Responses 和内嵌音频。中继不把音频转换为文字，已向客户端发出事件后遇到断流也不重放工具调用。历史最多保留 16 张图片和 16 段音频，两者合计超过 16 MiB 时先移除最早的媒体。压缩时以文字标记代替媒体。
 
 可选的 [本地媒体工具](../src/agents/local-media.mjs) 通过标准输入输出提供 `read_media`。将它注册为 Codex MCP 服务时，命令选 Node.js，参数依次为脚本、允许读取的目录、[FFmpeg](https://ffmpeg.org/download.html) 可执行文件的绝对路径。安装版脚本位于 `resources/service/src/agents/local-media.mjs`。只授权需要处理素材的目录。该工具独立于 ChatGPT 云端工具，不改动官方服务地址。
 

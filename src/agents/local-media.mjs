@@ -49,7 +49,10 @@ function wav(pcm) {
 
 async function readMedia({ path, start = 0, seconds = 10, frames = 0, audio = true }) {
   if (typeof path !== "string" || /^[\\/]{2}/.test(path) || path.replace(/^[A-Za-z]:[\\/]/, "").includes(":")) throw new Error();
-  if (!Number.isFinite(start) || start < 0 || !Number.isFinite(seconds) || seconds < 0.1 || seconds > 30 ||
+  if (!Number.isFinite(seconds) || seconds < 0.1 || seconds > 30) {
+    return { isError: true, content: [{ type: "text", text: "Each clip must be 0.1 to 30 seconds long. For longer media, advance start by the previous clip length and read the next clip." }] };
+  }
+  if (!Number.isFinite(start) || start < 0 ||
       !Number.isInteger(frames) || frames < 0 || frames > 6 || typeof audio !== "boolean" || (!audio && !frames)) throw new Error();
   const file = realpathSync.native(resolve(root, path));
   const rel = relative(root, file);
