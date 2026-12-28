@@ -15,6 +15,7 @@ const formats = new Map(Object.entries({
   ".wav": "wav", ".mp3": "mp3", ".ogg": "ogg", ".opus": "ogg", ".flac": "flac", ".m4a": "mov",
   ".aac": "aac", ".mp4": "mov", ".mov": "mov", ".mkv": "matroska", ".webm": "matroska",
 }));
+const clipSeconds = { type: "number", minimum: 0.1, maximum: 30, default: 10 };
 const tool = {
   name: "read_media",
   description: "Read a local sound clip or video inside the configured directory. Returns actual WAV audio and optional stills to the model, without a separate file upload. Use consecutive windows for long files.",
@@ -23,7 +24,7 @@ const tool = {
     type: "object", additionalProperties: false, required: ["path"], properties: {
       path: { type: "string", description: "Absolute path or path relative to the configured directory." },
       start: { type: "number", minimum: 0, default: 0 },
-      seconds: { type: "number", minimum: 0.1, maximum: 30, default: 10 },
+      seconds: clipSeconds,
       frames: { type: "integer", minimum: 0, maximum: 6, default: 0, description: "Evenly spaced video stills starting at start (seconds)." },
       audio: { type: "boolean", default: true },
     },
@@ -47,10 +48,11 @@ function wav(pcm) {
   return Buffer.concat([header, pcm]).toString("base64");
 }
 
-async function readMedia({ path, start = 0, seconds = 10, frames = 0, audio = true }) {
+async function readMedia({ path, start = 0, seconds = clipSeconds.default, frames = 0, audio = true }) {
   if (typeof path !== "string" || /^[\\/]{2}/.test(path) || path.replace(/^[A-Za-z]:[\\/]/, "").includes(":")) throw new Error();
-  if (!Number.isFinite(seconds) || seconds < 0.1 || seconds > 30) {
-    return { isError: true, content: [{ type: "text", text: "Each clip must be 0.1 to 30 seconds long. For longer media, advance start by the previous clip length and read the next clip." }] };
+  if (!Number.isFinite(seconds) || seconds < clipSeconds.minimum || seconds > clipSeconds.maximum) {
+    const text = `Each clip must be ${clipSeconds.minimum} to ${clipSeconds.maximum} seconds long. For longer media, advance start by the previous clip length and read the next clip.`;
+    return { isError: true, content: [{ type: "text", text }] };
   }
   if (!Number.isFinite(start) || start < 0 ||
       !Number.isInteger(frames) || frames < 0 || frames > 6 || typeof audio !== "boolean" || (!audio && !frames)) throw new Error();
