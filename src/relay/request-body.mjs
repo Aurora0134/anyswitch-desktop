@@ -30,19 +30,41 @@ class MediaWindow {
   keptBytes = 0;
   totalBytes = 0;
   count = 0;
+  omittedAudio = 0;
 
   constructor(compact) {
     this.compact = compact;
   }
 
-  omit({ parts, index, kind }) {
-    const reason = this.compact ? "compaction" : "history media budget";
+  omit({ parts, index, kind, timed }, reason) {
+    if (kind === "Audio") this.omittedAudio++;
+    reason ??= this.compact ? "compaction" : timed ? "history media budget; re-read this window if needed" : "history media budget";
     parts[index] = { type: "input_text", text: `[${kind} omitted: ${reason}]` };
   }
 
-  omitOldest(kind) {
-    const index = kind ? this.live.findIndex(slot => slot.kind === kind) : 0;
-    const [slot] = this.live.splice(index, 1);
+  candidate(kind) {
+    const same = this.live.filter(slot => slot.kind === kind);
+    let slot = same[0];
+    // Thin crowded older samples, leaving the opening and the recent half intact.
+    // Untimed uploads and screenshots still age out in arrival order.
+    if (!this.compact && slot?.timed && same.length >= 4) {
+      let gap = Infinity;
+      for (let i = 1; i < Math.floor(same.length / 2); i++) {
+        if (!same[i].timed || !same[i + 1].timed) break;
+        const span = same[i + 1].order - same[i - 1].order;
+        if (span < gap) {
+          slot = same[i];
+          gap = span;
+        }
+      }
+    }
+    return slot;
+  }
+
+  evict(kind) {
+    const slot = kind ? this.candidate(kind) : [this.candidate("Audio"), this.candidate("Image")]
+      .filter(Boolean).sort((a, b) => a.order - b.order)[0];
+    this.live.splice(this.live.indexOf(slot), 1);
     this.omit(slot);
     this.keptBytes -= slot.bytes;
   }
@@ -65,9 +87,12 @@ class MediaWindow {
     this.count++;
     this.totalBytes += bytes;
     const kind = audio ? "Audio" : "Image";
-    const slot = { parts, index, bytes, kind };
+    const label = tool && parts[index - 1];
+    const timed = label?.type === "input_text" && (audio
+      ? /^Audio: [\d.]+s to [\d.]+s$/.test(label.text) : /^Frame: [\d.]+s$/.test(label.text));
+    const slot = { parts, index, bytes, kind, timed, order: this.count };
     if (bytes > MAX_MEDIA_BYTES && !this.compact) {
-      parts[index] = { type: "input_text", text: `[${kind} omitted: larger than ${MAX_MEDIA_BYTES / MiB} MiB encoded]` };
+      this.omit(slot, `larger than ${MAX_MEDIA_BYTES / MiB} MiB encoded`);
       return;
     }
     if (this.compact) {
@@ -75,28 +100,28 @@ class MediaWindow {
       return;
     }
     // Audio clips and stills have separate counts but share one byte budget.
-    if (this.live.filter(entry => entry.kind === kind).length >= MAX_PARTS_PER_KIND) this.omitOldest(kind);
     this.live.push(slot);
     this.keptBytes += bytes;
-    while (this.keptBytes > MAX_MEDIA_BYTES) this.omitOldest();
+    if (this.live.filter(entry => entry.kind === kind).length > MAX_PARTS_PER_KIND) this.evict(kind);
+    while (this.keptBytes > MAX_MEDIA_BYTES) this.evict();
   }
 
   finish(body, compact, wireBytes, logger) {
     if (compact) {
       this.compact = true;
-      while (this.live.length) this.omitOldest();
+      while (this.live.length) this.evict();
     }
     // A text-heavy history can leave less room than the normal image window.
     let retained = wireBytes - this.totalBytes + this.keptBytes;
     while (retained > MAX_BODY && this.live.length) {
-      this.omitOldest();
+      this.evict();
       retained = wireBytes - this.totalBytes + this.keptBytes;
     }
     checkSize(retained, MAX_BODY, "history");
     if (this.count) {
       const omitted = this.count - this.live.length;
       const level = !compact && omitted ? "warn" : "info";
-      logger?.[level]?.(`Responses ${compact ? "compaction" : "turn"}: bytes=${wireBytes} media_bytes=${this.totalBytes} parts=${this.count} omitted=${omitted} retained_media_bytes=${this.keptBytes}`);
+      logger?.[level]?.(`Responses ${compact ? "compaction" : "turn"}: bytes=${wireBytes} media_bytes=${this.totalBytes} parts=${this.count} omitted=${omitted} retained_media_bytes=${this.keptBytes} omitted_audio=${this.omittedAudio} omitted_images=${omitted - this.omittedAudio}`);
     }
     return body;
   }
