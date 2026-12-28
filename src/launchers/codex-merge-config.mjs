@@ -201,15 +201,14 @@ export function collectCodexCatalogModels(providers) {
 // policy, per-model instructions, …) survives; only identity and the fields
 // that would shape requests in ways non-OpenAI upstreams reject are
 // overridden:
-//   - supports_search_tool: a hosted web_search tool spec would 400 upstreams
-//     that do not implement OpenAI's server-side tools (codex enables it by
-//     default for custom providers otherwise)
 //   - prefer_websockets: the template carries upstream's true, but the relay
 //     has no WebSocket surface — openai-server.mjs answers upgrade requests
 //     with 404 so the client falls back to HTTP; a model codex insists on
 //     reaching over WS would hang every request through the catalog
 //   - support_verbosity / supports_image_detail_original: request knobs only
 //     OpenAI's own backend honors
+// Preserve supports_search_tool: Codex uses it for client-side tool discovery,
+// which the relay translates to a function call without hosted search support.
 // multi_agent_version is forced to "v2" even though the template entry leaves
 // it null — without it codex disables the subagent tools.
 export function buildCodexModelCatalog(models, template, catalog = null, imageHeuristic = true) {
@@ -276,7 +275,6 @@ export function buildCodexModelCatalog(models, template, catalog = null, imageHe
     }
     entry.priority = index + 1;
     entry.multi_agent_version = "v2";
-    entry.supports_search_tool = false;
     entry.prefer_websockets = false;
     entry.support_verbosity = false;
     entry.default_verbosity = null;
