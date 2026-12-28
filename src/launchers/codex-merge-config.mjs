@@ -238,6 +238,8 @@ export function buildCodexModelCatalog(models, template, catalog = null, imageHe
     // ALLOWED_MODALITIES == codex's InputModality wire values).
     if (Array.isArray(model?.inputModalities) && model.inputModalities.length > 0) {
       entry.input_modalities = [...model.inputModalities];
+    } else if (modelId === "gpt-6.3-astra") {
+      entry.input_modalities = ["text", "image", "audio"];
     } else if (requestModelIsTextOnly(model, modelId, imageHeuristic)) {
       entry.input_modalities = ["text"];
     }

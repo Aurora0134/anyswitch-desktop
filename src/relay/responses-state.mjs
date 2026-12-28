@@ -11,7 +11,7 @@ function itemsOf(input) {
   return Array.isArray(input) ? input : input == null ? [] : [input];
 }
 
-// The upstream sees Chat only. Keep resolved inputs and completed outputs
+// Keep resolved inputs and completed outputs
 // in this server's memory, never instructions, credentials or whole requests.
 // Serialized snapshots also isolate an old turn from later image eviction.
 export class ResponsesState {

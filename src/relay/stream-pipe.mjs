@@ -22,6 +22,7 @@ import { DownstreamClosed, endStream, memoryContext, readStream, writeStream } f
 import { OpenAIStreamGuard, StreamLimitError, UPSTREAM_INCOMPLETE_CODE } from "./openai-stream-guard.mjs";
 import { StreamTranslator, SSEParser, sseEvent } from "./stream.mjs";
 import { ResponsesSseTranslator } from "./responses-translate.mjs";
+import { NATIVE_RESPONSES, pipeNativeResponses } from "./responses-audio.mjs";
 import { computeRetryDelay } from "../shared/keepalive-backoff.mjs";
 import { resolveKeepAliveEnabled } from "./relay-settings.mjs";
 import { openAIError, buildResumeBody } from "./openai-handler.mjs";
@@ -1057,9 +1058,9 @@ export function openAIStreamChannel({ res, tracker, abortController, deps, agent
 export function responsesStreamChannel({ res, tracker, abortController, deps, agentId, responsesCtx, originalBody = null, callUpstream, callUpstreams, shouldFailover, onMemberSuccess, onMemberFault, onMemberBegin, onMemberEnd }) {
   const logger = deps?.logger;
   // Errors outside the pipe still belong to the response already on the wire.
-  const responsesTranslator = new ResponsesSseTranslator(responsesCtx);
+  const responsesTranslator = originalBody?.[NATIVE_RESPONSES] ? null : new ResponsesSseTranslator(responsesCtx);
   const writeFailedFrame = (message, type, code = null) =>
-    endStream(res, responsesTranslator.fail(message, type, code), abortController, logger);
+    endStream(res, (responsesTranslator ?? new ResponsesSseTranslator(responsesCtx)).fail(message, type, code), abortController, logger);
   return {
     deps,
     agentId,
@@ -1078,6 +1079,7 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
     resumeWire: "openai",
     logLabel: "responses request",
     pipe: (result, keepAliveConfig, resumeState = null) => {
+      if (!responsesTranslator) return pipeNativeResponses(res, result.stream, responsesCtx, { tracker, abortController, logger, headers: SSE_HEADERS });
       const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
       return pipeGuardedStream(res, result.stream, { logger, format: "responses", responsesTranslator, onTier, tracker, abortController, resumeState });
     },

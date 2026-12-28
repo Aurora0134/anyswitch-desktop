@@ -3,11 +3,11 @@ import { imagePartToChat, toolImageBlocks } from "./responses-translate.mjs";
 
 const MiB = 1024 * 1024;
 const MAX_BODY = 32 * MiB;
-// Responses replays local images on every turn. Allow more wire bytes, not
+// Responses replays local media on every turn. Allow more wire bytes, not
 // four times the retained history. No other endpoint pays the larger limit.
 const MAX_RESPONSES_WIRE = 128 * MiB;
-const MAX_IMAGE_BYTES = 16 * MiB;
-const MAX_IMAGES = 16;
+const MAX_MEDIA_BYTES = 16 * MiB;
+const MAX_MEDIA_PARTS = 16;
 const SMALL_BODY = 4 * MiB;
 
 export class BodyTooLargeError extends Error {
@@ -23,9 +23,9 @@ function checkSize(bytes, limit, reason) {
   if (bytes > limit) throw new BodyTooLargeError(reason, limit);
 }
 
-// Only keep references to live image slots. Replacing a slot releases the
+// Only keep references to live media slots. Replacing a slot releases the
 // old data URI, including during a chunked upload. Never cut a base64 string.
-class ImageWindow {
+class MediaWindow {
   live = [];
   keptBytes = 0;
   totalBytes = 0;
@@ -35,9 +35,9 @@ class ImageWindow {
     this.compact = compact;
   }
 
-  omit({ parts, index }) {
-    const reason = this.compact ? "compaction" : "history image budget";
-    parts[index] = { type: "input_text", text: `[Image omitted: ${reason}]` };
+  omit({ parts, index, kind }) {
+    const reason = this.compact ? "compaction" : "history media budget";
+    parts[index] = { type: "input_text", text: `[${kind} omitted: ${reason}]` };
   }
 
   omitOldest() {
@@ -48,7 +48,7 @@ class ImageWindow {
 
   accept(item) {
     const tool = item?.type === "function_call_output" || item?.type === "custom_tool_call_output";
-    const parts = tool ? toolImageBlocks(item.output) : item?.content;
+    const parts = tool ? (Array.isArray(item.output) ? item.output : toolImageBlocks(item.output)) : item?.content;
     if (!Array.isArray(parts)) return;
     if (tool) item.output = parts;
     for (const index of parts.keys()) this.acceptPart(parts, index, tool);
@@ -56,15 +56,17 @@ class ImageWindow {
 
   acceptPart(parts, index, tool) {
     const part = parts[index];
-    if (part?.type !== "input_image" && part?.type !== "image_url" && !(tool && part?.type === "image")) return;
-    const url = imagePartToChat(part)?.image_url.url;
-    if (!url) return;
+    const audio = part?.type === "input_audio";
+    if (!audio && part?.type !== "input_image" && part?.type !== "image_url" && !(tool && part?.type === "image")) return;
+    const url = audio ? part.audio_url ?? part.input_audio?.data : imagePartToChat(part)?.image_url.url;
+    if (typeof url !== "string" || !url) return;
     const bytes = Buffer.byteLength(url);
     this.count++;
     this.totalBytes += bytes;
-    const slot = { parts, index, bytes };
-    if (bytes > MAX_IMAGE_BYTES && !this.compact) {
-      parts[index] = { type: "input_text", text: `[Image omitted: larger than ${MAX_IMAGE_BYTES / MiB} MiB encoded]` };
+    const kind = audio ? "Audio" : "Image";
+    const slot = { parts, index, bytes, kind };
+    if (bytes > MAX_MEDIA_BYTES && !this.compact) {
+      parts[index] = { type: "input_text", text: `[${kind} omitted: larger than ${MAX_MEDIA_BYTES / MiB} MiB encoded]` };
       return;
     }
     if (this.compact) {
@@ -73,7 +75,7 @@ class ImageWindow {
     }
     this.live.push(slot);
     this.keptBytes += bytes;
-    while (this.live.length > MAX_IMAGES || this.keptBytes > MAX_IMAGE_BYTES) this.omitOldest();
+    while (this.live.length > MAX_MEDIA_PARTS || this.keptBytes > MAX_MEDIA_BYTES) this.omitOldest();
   }
 
   finish(body, compact, wireBytes, logger) {
@@ -91,7 +93,7 @@ class ImageWindow {
     if (this.count) {
       const omitted = this.count - this.live.length;
       const level = !compact && omitted ? "warn" : "info";
-      logger?.[level]?.(`Responses ${compact ? "compaction" : "turn"}: bytes=${wireBytes} image_bytes=${this.totalBytes} images=${this.count} omitted=${omitted} retained_image_bytes=${this.keptBytes}`);
+      logger?.[level]?.(`Responses ${compact ? "compaction" : "turn"}: bytes=${wireBytes} media_bytes=${this.totalBytes} parts=${this.count} omitted=${omitted} retained_media_bytes=${this.keptBytes}`);
     }
     return body;
   }
@@ -215,7 +217,7 @@ class ResponsesReader {
 // Stored turns were each within budget when first read. Apply the same
 // window to their combined history, including during remote compaction.
 export function limitResolvedHistory(body, compact, logger) {
-  const images = new ImageWindow(compact);
+  const images = new MediaWindow(compact);
   const bytes = Buffer.byteLength(JSON.stringify(body));
   for (const item of body.input) images.accept(item);
   try {
@@ -230,7 +232,7 @@ export async function readRelayBody(req, logger, { compaction } = {}) {
   const responses = typeof compaction === "function";
   const limit = responses ? MAX_RESPONSES_WIRE : MAX_BODY;
   const declared = Number(req.headers["content-length"]);
-  const images = responses ? new ImageWindow(compaction(null)) : null;
+  const images = responses ? new MediaWindow(compaction(null)) : null;
   let bytes = 0;
   let reader = null;
   const chunks = [];

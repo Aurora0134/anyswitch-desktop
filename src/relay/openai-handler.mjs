@@ -13,6 +13,7 @@ import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/t
 import { requestHasImages, serializeChatRequest, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { repairNonStreamThinking } from "./thinking-repair.mjs";
 import { FROM_RESPONSES, responsesFallback } from "./responses-compat.mjs";
+import { NATIVE_RESPONSES } from "./responses-audio.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
 
 // The optional `code` rides inside the error object. OpenAI's own error
@@ -405,24 +406,7 @@ export function createOpenAIHandler(deps) {
     return attemptChatCompletion(parsed.providerId, provider.provider, body, options);
   }
 
-  // One upstream attempt against a single provider. Shared by the classic
-  // single-provider path and by each member call of a pool request.
-  async function attemptChatCompletion(providerId, provider, body, options = {}) {
-    // 凭据在请求时刻取；是否缓存由 credentialCacheEnabled 决定（见 launch.mjs）。
-    const credentialStartedAt = Date.now();
-    const credential = await loadCredential(providerId, provider);
-    if (!credential.ok) {
-      // 这一条日志是这类故障唯一的证据来源：客户端只看到一句笼统的 502，而
-      // 原因（文件缺失 / 助手没起来 / 助手超时 / 解密失败）只有中继知道。
-      serviceHealth?.recordFailure("credential");
-      logger?.error?.(
-        `credential load failed for provider "${providerId}" (${credential.reason}, ${Date.now() - credentialStartedAt}ms)`,
-      );
-      return { status: 502, body: openAIError("api_error", "the upstream credential for this provider could not be loaded") };
-    }
-
-    const urls = buildUpstreamURLs(provider, "/chat/completions");
-
+  function prepareChatBody(providerId, provider, body, options) {
     // options.overrideBody replaces the request body's CONTENT — the keep-alive
     // loop's resume path re-issues the same upstream with the partial output
     // appended (see runStreamWithKeepAlive), and must not re-run this
@@ -476,6 +460,26 @@ export function createOpenAIHandler(deps) {
       }
     }
 
+    return outboundBody;
+  }
+
+  // Both wire formats share authentication, routing and transport failure handling.
+  async function attemptChatCompletion(providerId, provider, body, options = {}) {
+    const credentialStartedAt = Date.now();
+    const credential = await loadCredential(providerId, provider);
+    if (!credential.ok) {
+      // 只有中继日志记录具体原因，客户端只收到通用的 502。
+      serviceHealth?.recordFailure("credential");
+      logger?.error?.(
+        `credential load failed for provider "${providerId}" (${credential.reason}, ${Date.now() - credentialStartedAt}ms)`,
+      );
+      return { status: 502, body: openAIError("api_error", "the upstream credential for this provider could not be loaded") };
+    }
+
+    const native = body[NATIVE_RESPONSES];
+    const urls = buildUpstreamURLs(provider, native ? "/responses" : "/chat/completions");
+    let outboundBody = native ? body : prepareChatBody(providerId, provider, body, options);
+    const modelId = outboundBody.model;
     const headers = {
       "content-type": "application/json",
       authorization: `Bearer ${credential.value}`,
@@ -485,7 +489,7 @@ export function createOpenAIHandler(deps) {
       {
         method: "POST",
         headers,
-        body: serializeChatRequest(payload, logger),
+        body: native ? JSON.stringify(payload) : serializeChatRequest(payload, logger),
         signal: options.signal,
       },
       { bufferResponse: body.stream !== true },
@@ -508,7 +512,7 @@ export function createOpenAIHandler(deps) {
     // Each retry consumes one feature of the last rejected body. A gateway
     // may validate effort, summary, images and system position in any order.
     // Never replay a rejected field or relax the requested output schema.
-    while (!upstream.ok && [400, 415, 422].includes(upstream.status)) {
+    while (!native && !upstream.ok && [400, 415, 422].includes(upstream.status)) {
       const effort = EFFORT_REQUEST_FIELD in outboundBody;
       const images = requestHasImages(outboundBody) && imageFallbackGate();
       const translated = outboundBody[FROM_RESPONSES] && upstream.status !== 415;

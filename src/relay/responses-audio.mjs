@@ -1,0 +1,99 @@
+import { ResponsesRequestError } from "./responses-common.mjs";
+import { DownstreamClosed, readStream, writeStream } from "./stream-flow.mjs";
+import { sseEvent } from "./stream.mjs";
+
+// The marker survives pool/mapping model replacement but cannot be set by JSON.
+export const NATIVE_RESPONSES = Symbol("native audio Responses");
+
+function audioPart(part, param) {
+  const { format, data } = part.input_audio ?? {};
+  const url = part.audio_url ?? (typeof data === "string" && ["wav", "mp3"].includes(format)
+    ? `data:audio/${format};base64,${data}` : "");
+  if (typeof url !== "string" || !/^data:audio\/[\w.+-]+;base64,[a-zA-Z0-9+/]+={0,2}$/i.test(url)) {
+    throw new ResponsesRequestError("Expected inline base64 audio.", param);
+  }
+  return { type: "input_audio", audio_url: url };
+}
+
+export function audioRequest(request) {
+  const items = Array.isArray(request.input) ? request.input : [request.input];
+  let found = false;
+  const input = items.map((item, index) => {
+    const tool = item?.type === "function_call_output" || item?.type === "custom_tool_call_output";
+    const key = tool ? "output" : "content";
+    const parts = item?.[key];
+    if (!Array.isArray(parts) || !parts.some(p => p?.type === "input_audio")) return item;
+    found = true;
+    if (!tool && item.role !== "user") throw new ResponsesRequestError("Expected user or tool audio.", `input[${index}]`);
+    return { ...item, [key]: parts.map((part, i) => part?.type === "input_audio"
+      ? audioPart(part, `input[${index}].${key}[${i}]`) : part) };
+  });
+  if (!found) return null;
+
+  // Never forward local session keys, attribution metadata or a relay response ID.
+  const body = { [NATIVE_RESPONSES]: true, stream: true, store: false, input };
+  for (const key of ["model", "instructions", "tools", "tool_choice", "parallel_tool_calls",
+    "reasoning", "include", "text", "max_output_tokens", "temperature", "top_p", "service_tier"]) {
+    if (request[key] !== undefined) body[key] = request[key];
+  }
+  return body;
+}
+
+// Native streams already carry tool namespaces, call IDs and audio-aware history.
+// A broken stream can be retried only before any events reach the client.
+export async function pipeNativeResponses(res, stream, ctx, { tracker, abortController, logger, headers }) {
+  const signal = abortController.signal;
+  const reader = stream.getReader?.();
+  const iterator = reader ? null : stream[Symbol.asyncIterator]();
+  const decoder = new TextDecoder();
+  let pending = "";
+  let first = true;
+  let id = ctx.responseId;
+  try {
+    for (;;) {
+      const { value, done } = await readStream(reader, iterator, signal, 180_000);
+      pending += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
+      if (pending.length > 16 * 1024 * 1024) throw new Error("Oversized event");
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        const event = JSON.parse(data);
+        if (typeof event.type !== "string" || !/^response\.[a-z0-9_.]+$/.test(event.type) || event.type === "response.failed") throw new Error("Invalid response");
+        const response = event.response;
+        id ??= response?.id;
+        if (response && id) response.id = id;
+        if (event.response_id && id) event.response_id = id;
+        if (event.type === "response.completed") {
+          if (!Array.isArray(response?.output)) throw new Error("Missing response output");
+          ctx.onCompleted?.(response);
+        }
+        if (!res.headersSent) res.writeHead(200, headers);
+        if (first && !["response.created", "response.in_progress"].includes(event.type)) {
+          tracker?.recordFirstChunk?.();
+          first = false;
+        }
+        await writeStream(res, sseEvent(event.type, event), { signal, logger });
+        if (event.type === "response.completed" || event.type === "response.incomplete") {
+          res.end();
+          return { outcome: "ok", usage: response?.usage };
+        }
+      }
+      if (done) break;
+    }
+  } catch (error) {
+    if (signal.aborted || error instanceof DownstreamClosed) {
+      res.destroy();
+      return { outcome: "terminal", clientAborted: true };
+    }
+  } finally {
+    const cancel = reader ? reader.cancel() : iterator.return?.();
+    cancel?.catch?.(() => {});
+  }
+  if (!res.headersSent) return { outcome: "retryable", reason: "stream_error_before_content" };
+  const message = "Native Responses audio stream interrupted";
+  res.end(sseEvent("response.failed", { type: "response.failed", response: { id, status: "failed", error: { code: "server_error", message } } }));
+  return { outcome: "terminal", memberFault: "stream_error", error: message };
+}

@@ -4,6 +4,7 @@ import { parseOpenAIPath, buildOpenAIPath, AGENT_SEGMENT_SEPARATOR, AGGREGATE_EN
 import { createHandler, errorBody, extractPresentedToken } from "./handler.mjs";
 import { sendJson, runStreamWithKeepAlive, openAIStreamChannel, anthropicStreamChannel, responsesStreamChannel, appendFailoverContext, logIdentitySegment } from "./stream-pipe.mjs";
 import { translateResponsesRequest } from "./responses-translate.mjs";
+import { audioRequest } from "./responses-audio.mjs";
 import { ResponsesRequestError } from "./responses-common.mjs";
 import { ResponsesState } from "./responses-state.mjs";
 import { FROM_RESPONSES } from "./responses-compat.mjs";
@@ -1214,8 +1215,7 @@ export function createOpenAIRelayServer(deps) {
       }
 
       // ── Responses endpoints (codex) ──────────────────────────────────────
-      // codex speaks only the Responses API; every upstream in the store
-      // speaks chat/completions, so this block is a thin wiring layer: the
+      // Audio needs native Responses. For all other requests the
       // request body translates down (responses-translate.mjs), the chat
       // fan-out below is the same planChain/planPool/classic memberPlan
       // pipeline the chat/completions route drives (auth, generation gate and
@@ -1272,10 +1272,9 @@ export function createOpenAIRelayServer(deps) {
           compact: path.endsWith("/compact") || codexTurnMetadata(req, body)?.request_kind === "compaction",
           logger: deps.logger,
         });
-        // The translator echoes the original reference, but Chat gets only
-        // the materialized history, never an upstream-specific reference.
+        // Both upstream protocols get the materialized history, never a local reference.
         const { previous_response_id, ...resolved } = responsesCtx.request;
-        const chatBody = { ...translateResponsesRequest(resolved), stream: true, [FROM_RESPONSES]: true };
+        const chatBody = audioRequest(resolved) ?? { ...translateResponsesRequest(resolved), stream: true, [FROM_RESPONSES]: true };
         // 提交窗在途桥（2026-11-17）：同 chat 路由的 clientPid 捎带（见彼处注）。
         // codex 后台流量按隔离口径连 pid 也不捎带——collector 侧本就排除，这里
         // 连反查都省掉。同一 socket 只反查一次：身份合成的兜底档复用这笔

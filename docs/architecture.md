@@ -105,6 +105,14 @@ Anyswitch Desktop 是一套面向 Windows 的独立桌面应用，将多家 Open
 - `src/relay/stream.mjs` — SSE 流翻译（纯状态机）：把上游 OpenAI `chat.completion.chunk` 流翻译为 Anthropic Messages SSE 事件序列。
 - `src/relay/openai-stream-guard.mjs` — OpenAI 流式响应守卫（坏流过滤、孤儿 tool_call 拦截、reasoning 字段即时放行）；可选的信封补齐（`fillChunkEnvelope`，仅 grok 开启）为缺 `id`/`created`/`model` 的数据块补字段并回显首值。
 
+### Codex 音视频输入
+
+Codex 的模型目录为 `gpt-6.3-astra` 声明音频输入，渠道设置的 `inputModalities` 优先。用户消息或工具结果带有 `input_audio` 时，中继沿用已选渠道和号池，直接请求上游 `/responses`。上游需支持流式 Responses 和内嵌音频。中继不把音频转换为文字，已向客户端发出事件后遇到断流也不重放工具调用。历史里的图片和音频共用 16 个媒体块、16 MiB 的保留额度，压缩时以文字标记代替。
+
+可选的 [本地媒体工具](../src/agents/local-media.mjs) 通过标准输入输出提供 `read_media`。将它注册为 Codex MCP 服务时，命令选 Node.js，参数依次为脚本、允许读取的目录、[FFmpeg](https://ffmpeg.org/download.html) 可执行文件的绝对路径。安装版脚本位于 `resources/service/src/agents/local-media.mjs`。只授权需要处理素材的目录。该工具独立于 ChatGPT 云端工具，不改动官方服务地址。
+
+`path` 指定本地文件，`start` 和 `seconds` 以秒计，默认从开头取 10 秒，单次最多 30 秒。`frames` 默认 0，设为 1 至 6 可提取视频帧。`audio` 默认开启，无声画面可关闭。工具在本机解码，所选音轨和画面会随模型请求发送到配置的上游。
+
 ### 模型流的资源限制
 
 三种协议共用 [转发管线](../src/relay/stream-pipe.mjs) 和 [读写控制](../src/relay/stream-flow.mjs)。客户端写缓冲达到高水位时，中继暂停读取上游，等缓冲排空后再继续。Responses 的结束事件依次生成和发送，大帧分段写入，同一事件的内容和顺序保持不变。
