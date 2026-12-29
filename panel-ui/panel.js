@@ -19835,7 +19835,7 @@ async function api(method, path, body, signal) {
       }
     }
     const tabs = row.members.map((m) =>
-      `<button class="seg-btn store-pool-tab" data-tab="${escapeHtml(m.id)}" role="radio" aria-checked="${m.id === storePoolTab}">${escapeHtml(m.displayName)}${m.disabled ? " · 已禁用" : ""}</button>`
+      `<button class="seg-btn store-pool-tab" data-tab="${escapeHtml(m.id)}" role="radio" aria-checked="${m.id === storePoolTab}">${escapeHtml(m.displayName)}${channelStatusBadge(m.disabled && "已禁用")}</button>`
     ).join("");
     body.innerHTML = `
       <div class="skills-detail-head">
@@ -21858,12 +21858,16 @@ async function api(method, path, body, signal) {
       const key = escapeHtml(name);
       const balance = rule === "balance";
       const disabled = enabled === false;
-      const sources = chain.map(({ node, model }) => [routeNodeName(node), routeNodeStatus(node, model)].filter(Boolean).join(" · "));
-      const parts = chain.map(({ model }, i) => `${model} @ ${sources[i]}`);
+      const parts = chain.map(({ node, model }) => `${model} @ ${routeNodeName(node)}`);
       const summary = parts.join(balance ? "  ·  " : "  →  ");
-      const preview = chain.map(({ node, model }, i) =>
-        `<button type="button" class="mapping-pair" data-flight="${escapeHtml(flightKey("mapping", name, node, model))}" data-label="${escapeHtml(parts[i])}" disabled>${escapeHtml(model)} <span>@ ${escapeHtml(sources[i])}</span><span class="flight-count" hidden></span></button>`
-      ).join(`<span class="mapping-link">${balance ? "·" : "→"}</span>`);
+      const preview = chain.map(({ node, model }, i) => {
+        const status = routeNodeStatus(node, model);
+        // 渠道名不带状态后缀（同列表/详情口径）：可见文本与 title/data-label 都只出名称，
+        // 状态一律交给徽标。
+        return `<button type="button" class="mapping-pair" data-flight="${escapeHtml(flightKey("mapping", name, node, model))}" data-label="${escapeHtml(parts[i])}" disabled>` +
+          `${escapeHtml(model)} <span>@ ${escapeHtml(routeNodeName(node))}</span>` +
+          `${channelStatusBadge(status)}<span class="flight-count" hidden></span></button>`;
+      }).join(`<span class="mapping-link">${balance ? "·" : "→"}</span>`);
       return `<div class="mapping-row${disabled ? " is-disabled" : ""}">
         <div class="mapping-info">
           <div class="mapping-identity">

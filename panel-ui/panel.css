@@ -3579,6 +3579,8 @@
   .seg-control.store-pool-tabs { display: inline-flex; flex-wrap: wrap; margin: 0 0 12px; }
   /* 成员 tab 比通用 seg-btn 大一号、字重收细（渠道级主切换控件，非档位小开关） */
   .seg-btn.store-pool-tab { font-size: 13px; font-weight: 500; padding: 6px 12px; }
+  /* 禁用态徽标跟在渠道名后面，按中线对齐，不随 tab 的行高下沉 */
+  .seg-btn.store-pool-tab .badge { margin-left: 6px; vertical-align: middle; }
   .pool-modal-overlay .modal-card { max-width: 960px; }
   .pool-matrix-wrap { max-height: 52vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm, 6px); margin-top: 10px; }
   .pool-matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -3643,7 +3645,7 @@
   .mapping-pair { padding: 0; border: 0; background: none; color: var(--text-2); font: 12px var(--font-mono); text-align: left; max-width: 100%; overflow-wrap: anywhere; }
   .mapping-pair:enabled { cursor: pointer; }
   .mapping-pair span:first-child { font: 12px var(--font-sans, sans-serif); color: var(--text-3); }
-  .mapping-pair .flight-count { margin-left: 5px; vertical-align: middle; }
+  .mapping-pair .flight-count, .mapping-pair .badge { margin-left: 5px; vertical-align: middle; }
   .mapping-link { margin: 0 9px; color: var(--text-3); }
   .mapping-row.is-disabled :is(strong, .mapping-pair) { color: var(--text-3); }
   .mapping-actions .btn { padding: 5px 10px; font-size: 12px; }
