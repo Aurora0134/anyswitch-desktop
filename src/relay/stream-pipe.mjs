@@ -136,7 +136,7 @@ export function appendFailoverContext(result, attemptedMembers) {
 //            stream byte-identical for every other client.
 export async function pipeGuardedStream(res, upstreamBody, {
   format, wireId, responsesCtx, responsesTranslator, onTier = false, tracker = null, abortController = null,
-  fillChunkEnvelope = null, resumeState = null, drainTimeoutMs, readTimeoutMs = 180_000, logger, limits,
+  fillChunkEnvelope = null, resumeState = null, drainTimeoutMs, readTimeoutMs = 180_000, logger, limits, onOutput,
 }) {
   abortController ??= new AbortController();
   const isOpenAI = format === "openai";
@@ -154,6 +154,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
     retainedBytes: resumeState?.retainedBytes ?? 0,
     limits,
     onUsage: isOpenAI || isResponses ? usage => { usageExtracted = usage; } : null,
+    onOutput,
     fillChunkEnvelope,
     envelopeSeed: resumeState?.envelope ?? null,
     // Calls the client already has from earlier segments: the guard drops a
@@ -1078,10 +1079,20 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
     onMemberEnd,
     resumeWire: "openai",
     logLabel: "responses request",
-    pipe: (result, keepAliveConfig, resumeState = null) => {
-      if (!responsesTranslator) return pipeNativeResponses(res, result.stream, responsesCtx, { tracker, abortController, logger, headers: SSE_HEADERS });
+    pipe: async (result, keepAliveConfig, resumeState = null) => {
+      // Keep timing local to the attempt that supplied usage. A rejected tool
+      // call must not start the next attempt's clock or commit the stream.
+      let first = null, last = null;
+      const onOutput = agentId === "codex" ? (receivedAt = Date.now()) => {
+        last = receivedAt;
+        first ??= last;
+      } : null;
       const onTier = keepAliveConfig?.mode === "on" && resolveKeepAliveEnabled(keepAliveConfig, agentId);
-      return pipeGuardedStream(res, result.stream, { logger, format: "responses", responsesTranslator, onTier, tracker, abortController, resumeState });
+      const outcome = responsesTranslator
+        ? await pipeGuardedStream(res, result.stream, { logger, format: "responses", responsesTranslator, onTier, tracker, abortController, resumeState, onOutput })
+        : await pipeNativeResponses(res, result.stream, responsesCtx, { tracker, abortController, logger, headers: SSE_HEADERS, onOutput });
+      if (onOutput && outcome.outcome === "ok") outcome.outputSpanMs = first === null ? 0 : last - first;
+      return outcome;
     },
     onCallError: (err) => {
       tracker?.recordEnd({ status: 500, error: { status: 500, message: err.message } });
@@ -1103,7 +1114,7 @@ export function responsesStreamChannel({ res, tracker, abortController, deps, ag
     },
     onSettled: (outcome, attempt, identity = "", settleCtx = null) => {
       if (outcome.outcome === "ok") {
-        tracker?.recordEnd?.({ usage: outcome.usage });
+        tracker?.recordEnd?.({ usage: outcome.usage, outputSpanMs: outcome.outputSpanMs });
         // 面板计数口径不变：只有本成员真实重试过才算恢复。日志按请求级轨迹
         // 收口——跨成员 failover 后末位一次通过也算恢复，同样留一条总结行。
         if (attempt > 0) tracker?.noteKeepAliveRecovery?.();

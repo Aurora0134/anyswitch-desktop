@@ -288,13 +288,14 @@ function omitReplayedCalls(frames, replayed) {
 export class OpenAIStreamGuard {
   constructor({
     fillChunkEnvelope = null, envelopeSeed = null, priorCalls = [], captureShadow = true,
-    retainOutput = false, responses = false, limits, retainedBytes = 0, onUsage = null,
+    retainOutput = false, responses = false, limits, retainedBytes = 0, onUsage = null, onOutput = null,
   } = {}) {
     this.captureShadow = captureShadow;
     this.responses = responses;
     this.retainOutput = retainOutput || captureShadow;
     this.limits = { ...DEFAULT_LIMITS, ...limits };
     this.onUsage = onUsage;
+    this.onOutput = onOutput;
     this.retainedBytes = retainedBytes;
     this.partialBytes = 0;
     this.heldBytes = 0;
@@ -473,6 +474,13 @@ export class OpenAIStreamGuard {
     }
     if (Array.isArray(parsed.choices) && parsed.choices.some(c => c?.delta?.tool_calls?.length)) {
       this.charge(Buffer.byteLength(line));
+    }
+    // Observe the selected upstream delta before repair or tool validation can buffer it.
+    if (this.onOutput && delta) {
+      const toolOutput = Array.isArray(delta.tool_calls) && delta.tool_calls.some(call =>
+        hasText(call?.function?.name) || hasText(call?.function?.arguments));
+      if (toolOutput || hasText(delta.content) || hasText(delta.refusal)
+        || REASONING_FIELDS.some(key => hasText(delta[key]))) this.onOutput();
     }
     const thinkingTouched = this.applyThinkingRepair(parsed);
     this.trackToolCalls(parsed);

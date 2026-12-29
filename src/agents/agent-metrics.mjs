@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWriteFile } from "../store/atomic-write.mjs";
+import { codexStreamSpeed, TPS_MIN_GEN_MS } from "../shared/output-speed.mjs";
 import { DEFAULT_SPARK_WINDOW_POINTS, parseSparkWindowPoints, loadSettings } from "../relay/relay-settings.mjs";
 import { createModelStabilityTracker, STABILITY_FILENAME } from "../catalog/model-stability.mjs";
 import { readKimiServerInstances, resolveKimiCodeHome } from "../launchers/kimi-server-registry.mjs";
@@ -125,26 +126,8 @@ const RUN_ANCHOR_SCOPE = {
 // this window — it reads the newest sample's own ratio (sampleCacheHitRate).
 const RECENT_SAMPLE_WINDOW = 18;
 
-// Minimum generation window for a request to count as a speed measurement.
-// Mirrors the statistics page's rule (usage-stats.mjs TPS_MIN_GEN_SEC): below
-// this the wall-clock between the first and the last token is a packet burst,
-// not a rate — the reply arrived in one or two TCP segments, so the quotient
-// says nothing about how fast the model writes. The guard is window-based on
-// purpose, never rate-based. A rate threshold ("over N tok/s must be an
-// artifact — divide by the FULL request duration instead") under-reports every
-// fast model once real speeds pass N, because the whole-request denominator
-// carries the first-token wait. Windowing has no such cliff.
-const TPS_MIN_GEN_MS = 200;
-
-// The one speed statistic the panel and the statistics page share: completion
-// tokens over the generation windows of the samples that carry a real one.
-// Token-weighted, NOT an average of per-request quotients (which gives a
-// 30-token reply the same vote as a 3000-token one), and never cumulative
-// tokens over cumulative busy time (which folds first-token waits and idle gaps
-// into the denominator — that is what put a 12 tok/s reading next to a 57 tok/s
-// curve on the same Claude session card).
-// Samples are { completion, genDurationMs }; genDurationMs is null when the
-// request never streamed a first chunk (no measurable window).
+// Divide total output by the sum of eligible windows, never average individual
+// rates. A Codex window can include a marked end-to-end estimate.
 function isMeasuredSample(sample) {
   const tokens = Number(sample?.completion) || 0;
   const gen = Number(sample?.genDurationMs);
@@ -2208,7 +2191,7 @@ function snapshotNullableNumber(v) {
 
 // Defensive field-by-field restore: a corrupt or older/newer sidecar must
 // degrade to "no data" per field, never throw, never trust the file's shape.
-function restoreAggregateState(state, raw, sampleKeep) {
+function restoreAggregateState(state, raw, sampleKeep, agentId) {
   if (!raw || typeof raw !== "object") return;
   state.totalRequests = snapshotFinite(raw.totalRequests);
   state.activeWallClockMs = snapshotFinite(raw.activeWallClockMs);
@@ -2233,7 +2216,11 @@ function restoreAggregateState(state, raw, sampleKeep) {
       .filter((s) => s && typeof s === "object")
       .map((s) => ({
         completion: Number(s.completion) || 0,
-        genDurationMs: snapshotNullableNumber(s.genDurationMs),
+        // Legacy Codex snapshots lack both upstream timing and total duration.
+        // Keep their cache samples, but do not restore the old speed spikes.
+        genDurationMs: agentId === "codex" && typeof s.tpsEstimated !== "boolean"
+          ? null : snapshotNullableNumber(s.genDurationMs),
+        ...(typeof s.tpsEstimated === "boolean" ? { tpsEstimated: s.tpsEstimated } : {}),
         prompt: Number(s.prompt) || 0,
         cached: Number(s.cached) || 0,
       }))
@@ -2667,13 +2654,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
         clearMatchingAggregateFault(state, meta);
       }
 
-      // The generation window is the honest wall-clock between the first token
-      // and the end of the request — no rate-based rewriting of the denominator.
-      // A request that never streamed a first chunk has no measurable window at
-      // all (null); the statistics page drops those rows from TPS for the same
-      // reason, so the card must not invent a denominator for them either.
-      // Failed/aborted requests never generated tokens, so their wall-clock
-      // duration must not feed TPS or the window.
+      // Client-facing timing still drives latency and lifetime accounting.
       let genDurationMs = null;
       if (firstChunkTime !== null) {
         genDurationMs = Math.max(1, endTime - firstChunkTime);
@@ -2696,6 +2677,10 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       }
       // Errors/aborts before any content: no generation happened — nothing to add.
 
+      // Codex tool arguments may be held until EOF. Keep the client's TTFT
+      // independent of the time spent receiving the upstream output.
+      const codexStream = agentId === "codex" && meta.stream === true;
+      const speed = codexStream ? codexStreamSpeed(reqDuration, info.outputSpanMs) : { genDurationMs };
       const usage = info.usage;
       if (usage && typeof usage === "object") {
         const { prompt, completion, cached } = normalizeUsageTokens(usage);
@@ -2712,7 +2697,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
         if (!background && !hadError && !aborted && completion > 0) {
           state.recentSamples.push({
             completion,
-            genDurationMs,
+            ...speed,
             prompt,
             cached,
           });
@@ -2767,6 +2752,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
             cached,
             ttftMs: hadError ? null : journalTtftMs,
             durationMs: reqDuration,
+            ...(codexStream && !hadError ? { outputSpanMs: info.outputSpanMs ?? 0 } : {}),
             ok: !hadError,
             status,
             errKind: hadError
@@ -2866,11 +2852,11 @@ function buildAggregateAgentStatus({ id, name, state, processCount, tpsWindow = 
   const tpsSamples = state.recentSamples.slice(-tpsWindow);
   const ttftForAvg = state.ttftHistory.slice(-tpsWindow);
 
-  // Speed stays token-weighted over the samples that carry a real generation
-  // window (windowTps); the cache-hit rate is the newest request's own ratio
+  // Speed uses the recent window; the cache-hit rate is the newest request's own ratio
   // (sampleCacheHitRate) — never lifetime totals, never a mean of quotients,
   // never an average over the window.
   const tps = windowTps(tpsSamples, tpsWindow);
+  const tpsEstimated = tpsSamples.some(s => s.tpsEstimated && isMeasuredSample(s));
   const cacheHitRate = sampleCacheHitRate(tpsSamples[tpsSamples.length - 1]);
 
   let avgTtft = null;
@@ -2889,6 +2875,7 @@ function buildAggregateAgentStatus({ id, name, state, processCount, tpsWindow = 
       title: "全局汇总",
       status: state.activeRequests > 0 ? "active" : (isRunning ? "idle" : "stopped"),
       tps,
+      tpsEstimated,
       cacheHitRate,
       lastTtftMs: state.lastTtftMs,
       avgTtftMs: avgTtft,
@@ -2950,6 +2937,7 @@ function buildAggregateAgentStatus({ id, name, state, processCount, tpsWindow = 
     activeErrors,
     metrics: {
       tps,
+      tpsEstimated,
       cacheHitRate,
       lastTtftMs: state.lastTtftMs,
       avgTtftMs: avgTtft,
@@ -4795,7 +4783,7 @@ export function createAgentMetricsCollector(options = {}) {
     const sampleKeep = Math.max(recentSampleWindow, sparkWindowPoints);
     if (raw.endpoints && typeof raw.endpoints === "object") {
       for (const [id, state] of Object.entries(endpointStates)) {
-        restoreAggregateState(state, raw.endpoints[id], sampleKeep);
+        restoreAggregateState(state, raw.endpoints[id], sampleKeep, id);
       }
     }
     if (raw.instances && typeof raw.instances === "object") {
@@ -4813,7 +4801,7 @@ export function createAgentMetricsCollector(options = {}) {
             firstSeen: snapshotFinite(row.firstSeen) || nowFn(),
             label: typeof row.label === "string" ? row.label : null,
           };
-          restoreAggregateState(entry.state, row.state, sampleKeep);
+          restoreAggregateState(entry.state, row.state, sampleKeep, bucket);
           if (bucket === "mcode" && row.pendingOwner === true) entry.pendingOwner = true;
           // 代际锚容忍缺字段（旧版快照没写它）：缺了就当空锚，首次结算按
           // 「还没有账」收编，不触发重开。字段在就按数组还原，非数值项丢弃。

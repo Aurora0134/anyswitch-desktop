@@ -20,15 +20,12 @@
 // 都由 floorToHour/floorTo8h 派生），所以按小时合并与逐行过滤的结果逐字段相同。
 
 import { dayKey } from "./usage-journal.mjs";
+import { codexStreamSpeed, TPS_MIN_GEN_MS } from "./output-speed.mjs";
 import { WIRE_PREFIX } from "../relay/wire-id.mjs";
 
 // 窗口最长 7 天，起点可能回退到 7 天前的那一日历日（8 小时桶对齐再加一天余量），
 // 取 9 天：更早的日文件只需保留当日总量（热力图）。
 const DETAIL_DAYS = 9;
-// TPS 行样本下限（生成窗口短于此的样本不进分子分母），与 usage-stats 的
-// TTFT_MIN_SAMPLES 同一方向：原始行级过滤必须在折叠时做掉，合并阶段只按
-// 样本数门槛筛模型。
-const TPS_MIN_GEN_SEC = 0.2;
 
 function num(value) {
   const n = Number(value);
@@ -79,7 +76,7 @@ function newHourFold() {
     ep: new Map(), // 端点：agentId（只收归属明确的请求）
     ttft: [], // 该小时成功请求的 TTFT 样本
     ttftModel: new Map(), // providerId/model -> 该小时的 TTFT 样本
-    tps: new Map(), // providerId/model -> [completion, genSec, samples]
+    tps: new Map(), // providerId/model -> [completion, genSec, samples, tpsEstimated]
     ag: new Map(), // agentId -> { requests, prompt, completion, points, intervals }
   };
 }
@@ -149,15 +146,20 @@ export function foldRequestRows(fold, rows) {
         samples.push(ttft);
       }
       const completion = num(r.completion);
-      const genSec = (num(r.durationMs) - num(r.ttftMs)) / 1000;
-      if (completion > 0 && genSec >= TPS_MIN_GEN_SEC) {
+      const durationMs = num(r.durationMs);
+      const speed = r.agentId === "codex" && r.stream === true
+        ? codexStreamSpeed(durationMs, r.outputSpanMs)
+        : { genDurationMs: durationMs - ttft, tpsEstimated: false };
+      if (completion > 0 && speed.genDurationMs >= TPS_MIN_GEN_MS) {
+        const genSec = speed.genDurationMs / 1000;
         const t = h.tps.get(mdKey);
         if (t) {
           t[0] += completion;
           t[1] += genSec;
           t[2] += 1;
+          t[3] ||= speed.tpsEstimated;
         } else {
-          h.tps.set(mdKey, [completion, genSec, 1]);
+          h.tps.set(mdKey, [completion, genSec, 1, speed.tpsEstimated]);
         }
       }
     }

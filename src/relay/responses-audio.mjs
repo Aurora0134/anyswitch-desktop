@@ -41,7 +41,7 @@ export function audioRequest(request) {
 
 // Native streams already carry tool namespaces, call IDs and audio-aware history.
 // A broken stream can be retried only before any events reach the client.
-export async function pipeNativeResponses(res, stream, ctx, { tracker, abortController, logger, headers }) {
+export async function pipeNativeResponses(res, stream, ctx, { tracker, abortController, logger, headers, onOutput }) {
   const signal = abortController.signal;
   const reader = stream.getReader?.();
   const iterator = reader ? null : stream[Symbol.asyncIterator]();
@@ -52,6 +52,7 @@ export async function pipeNativeResponses(res, stream, ctx, { tracker, abortCont
   try {
     for (;;) {
       const { value, done } = await readStream(reader, iterator, signal, 180_000);
+      const receivedAt = onOutput && Date.now();
       pending += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
       if (pending.length > 16 * 1024 * 1024) throw new Error("Oversized event");
       const lines = pending.split("\n");
@@ -69,6 +70,9 @@ export async function pipeNativeResponses(res, stream, ctx, { tracker, abortCont
         if (event.type === "response.completed") {
           if (!Array.isArray(response?.output)) throw new Error("Missing response output");
           ctx.onCompleted?.(response);
+        }
+        if (event.type.endsWith(".delta") && typeof event.delta === "string" && event.delta.length) {
+          onOutput?.(receivedAt);
         }
         if (!res.headersSent) res.writeHead(200, headers);
         if (first && !["response.created", "response.in_progress"].includes(event.type)) {
