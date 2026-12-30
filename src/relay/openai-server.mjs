@@ -24,8 +24,7 @@ import { relayDataRoot } from "./relay-settings.mjs";
 import { isTrustedPanelHostHeader, isTrustedPanelMutation } from "../shared/panel-http.mjs";
 import { desktopMode, desktopPorts, readDesktopServiceIdentity, serveDesktopIdentity } from "../shared/desktop-runtime.mjs";
 
-import { BodyTooLargeError, readRelayBody } from "./request-body.mjs";
-export { BodyTooLargeError };
+import { readRelayBody } from "./request-body.mjs";
 
 // Single source of truth for the relay's loopback port. Every launcher
 // (zcode/dsh/pi/opencode/qoder) imports this instead of carrying its
@@ -986,6 +985,8 @@ export function createOpenAIRelayServer(deps) {
 
       const chatMatch = path.match(/^\/openai\/([^/]+)\/v1\/chat\/completions$/);
       if (chatMatch && req.method === "POST") {
+        const auth = handler.authorize(req.headers);
+        if (!auth.ok) return sendJson(res, auth.status, auth.body);
         let body;
         try {
           body = await readRelayBody(req, deps.logger);
@@ -1225,6 +1226,8 @@ export function createOpenAIRelayServer(deps) {
       // optional suffix keeps "compact" out of the provider segment.
       const responsesMatch = path.match(/^\/openai\/([^/]+)\/v1\/responses(?:\/compact)?$/);
       if (responsesMatch && req.method === "POST") {
+        const auth = handler.authorize(req.headers);
+        if (!auth.ok) return sendJson(res, auth.status, auth.body);
         let body;
         try {
           body = await readRelayBody(req, deps.logger, {
@@ -1262,15 +1265,9 @@ export function createOpenAIRelayServer(deps) {
         // 会话 id 命中时迟绑定通道一并压住（视作 explicitId）。prompt_cache_key
         // 只用于归属：翻译层字段白名单不含它，绝不透给上游。
         const sessionInstanceId = codexBackground || openaiAgentId !== "codex" ? null : codexSessionInstanceId(body);
-        const presented = extractPresentedToken(req.headers);
-        if (!presented || !relayTokenAccepted(deps, presented)) {
-          sendJson(res, 401, openAIError("authentication_error", presented ? "invalid relay token" : "missing Authorization header"));
-          return;
-        }
         const responsesCtx = responseState.prepare(body, {
-          presented, route: parsedRoute.providerId, agent: openaiAgentId, instance: req.headers["x-agent-instance"],
+          presented: extractPresentedToken(req.headers), route: parsedRoute.providerId, agent: openaiAgentId, instance: req.headers["x-agent-instance"],
           compact: path.endsWith("/compact") || codexTurnMetadata(req, body)?.request_kind === "compaction",
-          logger: deps.logger,
         });
         // Both upstream protocols get the materialized history, never a local reference.
         const { previous_response_id, ...resolved } = responsesCtx.request;
@@ -1401,6 +1398,8 @@ export function createOpenAIRelayServer(deps) {
       }
 
       if (path === "/v1/messages" && req.method === "POST") {
+        const auth = anthropicHandler.authorize(req.headers);
+        if (!auth.ok) return sendJson(res, auth.status, auth.body);
         let body;
         try {
           body = await readRelayBody(req, deps.logger);
@@ -1614,12 +1613,6 @@ export function createOpenAIRelayServer(deps) {
         const body = openAIError("invalid_request_error", error.message);
         body.error.param = error.param;
         sendJson(res, 400, body);
-        return;
-      }
-      if (error instanceof BodyTooLargeError) {
-        if (!res.headersSent) {
-          sendJson(res, 413, openAIError("invalid_request_error", "request body exceeds the maximum allowed size"));
-        }
         return;
       }
       if (!res.headersSent) {

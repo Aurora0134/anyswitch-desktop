@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ResponsesRequestError } from "./responses-common.mjs";
-import { limitResolvedHistory } from "./request-body.mjs";
+import { compactHistory } from "./request-body.mjs";
 
 const MAX_BYTES = 32 * 1024 * 1024;
 const MAX_TURNS = 64;
@@ -11,9 +11,20 @@ function itemsOf(input) {
   return Array.isArray(input) ? input : input == null ? [] : [input];
 }
 
-// Keep resolved inputs and completed outputs
-// in this server's memory, never instructions, credentials or whole requests.
-// Serialized snapshots also isolate an old turn from later image eviction.
+// The cache is optional. Stop copying strings once even their unescaped
+// lengths exceed the space available, then check the exact UTF-8 size.
+function snapshot(value, available) {
+  let remaining = available;
+  const json = JSON.stringify(value, (_, part) => {
+    if (typeof part === "string") remaining -= part.length;
+    return remaining < 0 ? null : part;
+  });
+  if (remaining < 0 || Buffer.byteLength(json) > available) return null;
+  return Buffer.from(json);
+}
+
+// Keep resolved inputs and completed outputs in memory, never instructions,
+// credentials or whole requests. Each read gets an independent copy.
 export class ResponsesState {
   turns = new Map();
   bytes = 0;
@@ -31,16 +42,16 @@ export class ResponsesState {
   }
 
   save(scope, input, response) {
-    const history = Buffer.from(JSON.stringify(itemsOf(input)));
+    const history = snapshot(itemsOf(input), MAX_BYTES);
+    if (!history) return;
     let bytes = history.length;
     const output = [];
     for (const item of response.output) {
-      const data = Buffer.from(JSON.stringify(item));
+      const data = snapshot(item, MAX_BYTES - bytes);
+      if (!data) return;
       bytes += data.length;
-      if (bytes > MAX_BYTES) return;
       output.push({ id: item.id, data });
     }
-    if (bytes > MAX_BYTES) return;
     const id = response.id;
     this.forget(id);
     while (this.turns.size >= MAX_TURNS || this.bytes + bytes > MAX_BYTES) {
@@ -51,7 +62,7 @@ export class ResponsesState {
     this.bytes += bytes;
   }
 
-  resolve(body, scope, compact, logger) {
+  resolve(body, scope, compact) {
     const prior = this.turns.get(body.previous_response_id);
     const input = [];
     if (body.previous_response_id != null) {
@@ -61,7 +72,7 @@ export class ResponsesState {
       for (const item of JSON.parse(prior.history)) input.push(item);
       for (const item of prior.output) input.push(JSON.parse(item.data));
     }
-    let expanded = 0;
+    const expanded = new Map();
     const items = itemsOf(body.input);
     for (const [index, item] of items.entries()) {
       if (item?.type !== "item_reference") {
@@ -79,18 +90,18 @@ export class ResponsesState {
         match = hit.data;
       }
       if (!match) throw new ResponsesRequestError("Referenced item unavailable. Resend its full contents.", `input[${index}]`);
-      expanded += match.length;
-      if (expanded > MAX_BYTES) throw new ResponsesRequestError("Too many referenced items. Shorten the history.", "input");
-      input.push(JSON.parse(match));
+      if (!expanded.has(match)) expanded.set(match, JSON.parse(match));
+      input.push(expanded.get(match));
     }
-    return limitResolvedHistory({ ...body, input }, compact, logger);
+    if (compact) compactHistory(input);
+    return { ...body, input };
   }
 
-  prepare(body, { presented, route, agent, instance, compact, logger }) {
+  prepare(body, { presented, route, agent, instance, compact }) {
     const referenced = body.previous_response_id != null || itemsOf(body.input).some(item => item?.type === "item_reference");
     if (!referenced && body.store === false) return { request: body };
     const scope = createHash("sha256").update(JSON.stringify([presented, route, body.model, agent, instance, body.prompt_cache_key])).digest("hex");
-    const request = referenced ? this.resolve(body, scope, compact, logger) : body;
+    const request = referenced ? this.resolve(body, scope, compact) : body;
     const ctx = { request };
     if (body.store !== false) {
       ctx.responseId = `resp_${randomUUID().replaceAll("-", "")}`;

@@ -159,7 +159,7 @@ function isFilePart(part) {
   return part?.type === "file" && (nonEmptyString(part.file?.file_id) || nonEmptyString(part.file?.file_data));
 }
 
-// The request reader uses only the image-bearing blocks for its image budget.
+// Recognize serialized tool images for forwarding and compaction.
 export function toolImageBlocks(output) {
   const blocks = toolOutputBlocks(output);
   return blocks.some(isToolPicture) ? blocks : null;

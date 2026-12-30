@@ -17,8 +17,7 @@ import { isChainFailoverStatus } from "../channels/chain-routing.mjs";
 import { wireIdToStatModel, wireIdToTargetId } from "./wire-id.mjs";
 import { isClaudeBackgroundMessagesRequest } from "./openai-server.mjs";
 
-import { BodyTooLargeError, readRelayBody } from "./request-body.mjs";
-export { BodyTooLargeError };
+import { readRelayBody } from "./request-body.mjs";
 
 export function generateToken() {
   // 256 bits, hex encoded.
@@ -66,6 +65,8 @@ export function createRelayServer(deps) {
       }
 
       if (path === "/v1/messages" && req.method === "POST") {
+        const auth = handler.authorize(req.headers);
+        if (!auth.ok) return sendJson(res, auth.status, auth.body);
         let body;
         try {
           body = await readRelayBody(req, deps.logger);
@@ -211,12 +212,6 @@ export function createRelayServer(deps) {
 
       sendJson(res, 404, errorBody("not_found_error", `unsupported endpoint ${req.method} ${path}`));
     } catch (error) {
-      if (error instanceof BodyTooLargeError) {
-        if (!res.headersSent) {
-          sendJson(res, 413, errorBody("invalid_request_error", "request body exceeds the maximum allowed size"));
-        }
-        return;
-      }
       // Generic: an internal fault must not leak paths, credentials or stacks.
       if (!res.headersSent) {
         sendJson(res, 500, errorBody("api_error", "the relay failed to handle this request"));
