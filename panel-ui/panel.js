@@ -629,6 +629,8 @@ async function api(method, path, body, signal) {
 
   async function refreshStatus() {
     if (panelRestarting) return;
+    // 复用前台轮询和切回窗口时的补刷，安装探测独立限频，不阻塞状态更新。
+    if (!document.hidden) loadInstalledAgentIds();
     const requestId = ++statusRequestId;
     let res;
     try {
@@ -665,12 +667,14 @@ async function api(method, path, body, signal) {
   // 任一形态（CLI/桌面）检测到即算在，全部形态都未找到才算不在，任一形态检测
   // 出错按在（fail-open——宁可多显示，也不能把真实存在的 Agent 藏掉）。
   // 看板卡、设置-抗截断端点钮、设置-模型映射、会话筛选都从这里取数；
+  // 看板另用当前运行状态兜底，不会把它混入这份安装清单。
   // skills / presets 两页的端点清单由服务端按同一判定过滤下发，不在这里管。
   // 快照写一份进 localStorage，供 panel.html 的 panelHiddenAgentsPrepaint
   // 在首绘前把未安装的看板卡直接画没（否则每次刷新都先闪 9 张再收）。
   const INSTALLED_AGENTS_LS_KEY = "anyswitch.installed-agents";
   let installedAgentIds = readInstalledAgentsSnapshot(); // null = 未知 → 全部可见
-  let installedAgentIdsAt = 0;
+  let nextInstallCheckAt = 0;
+  let installCheckInFlight = false;
   function readInstalledAgentsSnapshot() {
     try {
       const raw = localStorage.getItem(INSTALLED_AGENTS_LS_KEY);
@@ -691,7 +695,6 @@ async function api(method, path, body, signal) {
   function applyInstalledAgentIds(ids) {
     const prev = installedAgentIds;
     installedAgentIds = ids;
-    installedAgentIdsAt = Date.now();
     if (ids === null) {
       agentBoard.setInstalled(ids);
       renderSessErrBanner(); // 检测未知＝按「全部可见」重画（fail-open）
@@ -706,24 +709,25 @@ async function api(method, path, body, signal) {
     refreshSessEndpointOptions();
     renderSessErrBanner();              // 会话页端点错误横幅同口径重算
   }
-  function loadInstalledAgentIds() {
-    if (installedAgentIdsAt && Date.now() - installedAgentIdsAt < 60000 && installedAgentIds) {
-      return Promise.resolve(installedAgentIds);
+  async function loadInstalledAgentIds() {
+    if (installCheckInFlight || Date.now() < nextInstallCheckAt) return;
+    installCheckInFlight = true;
+    try {
+      const state = await api("GET", "/api/environment?view=installed", undefined, AbortSignal.timeout(10_000));
+      const clients = Array.isArray(state.clients) ? state.clients : [];
+      if (!clients.length) return;
+      const ids = new Set();
+      for (const client of clients) {
+        const installations = Array.isArray(client.installations) ? client.installations : [];
+        if (installations.some((item) => item && !item.updateOnly && item.status !== "not_found")) ids.add(client.id);
+      }
+      applyInstalledAgentIds(ids);
+    } catch {
+      // 查询失败或清单为空时沿用上次快照。
+    } finally {
+      nextInstallCheckAt = Date.now() + 60_000;
+      installCheckInFlight = false;
     }
-    return api("GET", "/api/environment?view=installed")
-      .then((state) => {
-        const clients = Array.isArray(state.clients) ? state.clients : [];
-        // 客户端清单为空是检测异常形态，不是「什么都没装」：按未知处理
-        if (!clients.length) return null;
-        const ids = new Set();
-        for (const client of clients) {
-          const installations = Array.isArray(client.installations) ? client.installations : [];
-          if (installations.some((item) => item && !item.updateOnly && item.status !== "not_found")) ids.add(client.id);
-        }
-        applyInstalledAgentIds(ids);
-        return ids;
-      })
-      .catch(() => null); // 失败不进缓存：期间沿用快照，下次取数再试
   }
   const agentBoard = window.createAgentBoard({
     $, order: AGENT_CARD_ORDER, api, toast, panelError, boardVisible, refreshStatus,

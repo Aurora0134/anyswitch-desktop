@@ -35,25 +35,27 @@ export function readWindowsVersionResource(path) {
   });
 }
 
-// Microsoft Store MSIX packages carry their version in the package
-// registration, not in any executable resource. An empty stdout means the
-// package is absent (resolve null); a nonzero exit, a timeout, or output that
-// is not JSON rejects so the caller reports discovery_failed.
+// MSIX versions come from the package registration. Only [] confirms absence.
+// If the event loop stalls, execFile can discard stdout on timeout even when
+// PowerShell already exited successfully. Treat lost output as a probe error.
 export function readWindowsAppxPackage(name) {
   if (process.platform !== "win32") return Promise.resolve(null);
-  const script = "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); Get-AppxPackage -Name $env:ANYSWITCH_APPX_NAME | Select-Object Name,Version,InstallLocation | ConvertTo-Json -Compress";
+  const script = "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); " +
+    "$packages = @(Get-AppxPackage -Name $env:ANYSWITCH_APPX_NAME -ErrorAction Stop | Select-Object Name,Version,InstallLocation); " +
+    "ConvertTo-Json -InputObject $packages -Compress";
   return new Promise((done, reject) => {
     execFile(join(process.env.SystemRoot || "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
       { timeout: 3000, windowsHide: true, maxBuffer: 65536, encoding: "utf8", env: { SystemRoot: process.env.SystemRoot, ANYSWITCH_APPX_NAME: name } },
       (error, stdout) => {
         if (error) return reject(Object.assign(new Error(), { code: error.killed ? "RESOURCE_TIMEOUT" : "RESOURCE_FAILED" }));
-        const text = stdout.replace(/^\uFEFF/, "").trim();
-        if (!text) return done(null);
         let parsed;
-        try { parsed = JSON.parse(text); }
+        try { parsed = JSON.parse(stdout.replace(/^\uFEFF/, "").trim()); }
         catch { return reject(Object.assign(new Error(), { code: "METADATA_INVALID" })); }
-        return done(Array.isArray(parsed) ? parsed[0] ?? null : parsed);
+        if (!Array.isArray(parsed) || (parsed.length && typeof parsed[0]?.Name !== "string")) {
+          return reject(Object.assign(new Error(), { code: "METADATA_INVALID" }));
+        }
+        return done(parsed[0] ?? null);
       });
   });
 }

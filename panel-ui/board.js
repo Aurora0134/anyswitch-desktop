@@ -77,13 +77,19 @@ window.createAgentBoard = function ({
     }
   }
 
+  // 只用本次页面收到的运行状态补足漏检。安装清单本身仍供配置按钮判断，
+  // 不把运行记录写回安装快照，进程退出后自然恢复按安装清单显示。
+  function listedOnBoard(id) {
+    return installed?.has(id) || (receivedFrame && boardLiveAgentIds.has(id));
+  }
+
   function reflectControls() {
-    const ids = order.filter(id => installed?.has(id));
+    const ids = order.filter(listedOnBoard);
     const summary = [];
     if (installed && receivedFrame && !frameUnavailable) {
       summary.push("运行中 " + ids.filter(id => boardLiveAgentIds.has(id)).length);
     }
-    if (ids.length && ids.every(id => typeof choices?.[id] === "boolean")) {
+    if (installed && ids.length && ids.every(id => typeof choices?.[id] === "boolean")) {
       summary.push("模型接管 " + ids.filter(id => activeMode(id)).length + " / " + ids.length);
     }
     $("boardSummary").textContent = summary.join("　·　");
@@ -186,6 +192,7 @@ window.createAgentBoard = function ({
   function layout() {
     const idle = [];
     const released = [];
+    let visibleCount = 0;
     const idleTitleWasHidden = idleTitle.hidden;
     // 先记在途：下文可能把标题的入场类摘光，事后再探就误判成没在播。
     const boardWasEntering = boardEnterInFlight();
@@ -193,7 +200,8 @@ window.createAgentBoard = function ({
       button.setAttribute("aria-checked", String(button.dataset.boardLayoutChoice === boardLayoutMode));
     }
     for (const [id, card] of cards) {
-      const visible = !installed || installed.has(id);
+      const visible = !installed || listedOnBoard(id);
+      if (visible) visibleCount++;
       const stopped = boardLiveAgentIds && !boardLiveAgentIds.has(id);
       if (visible && stopped) idle.push(id);
       const hidden = !visible || (boardLayoutMode !== "all" && !!stopped);
@@ -213,8 +221,8 @@ window.createAgentBoard = function ({
     } else if (container.lastElementChild !== idleTitle) {
       container.appendChild(idleTitle);
     }
-    if (installed?.size === 0 || (boardLayoutMode === "live-only" && receivedFrame && idle.length === installed?.size)) {
-      idleTitle.textContent = installed.size ? "暂无运行中的 Agent" : "未检测到已安装的 Agent";
+    if (visibleCount === 0 || (boardLayoutMode === "live-only" && receivedFrame && idle.length === visibleCount)) {
+      idleTitle.textContent = visibleCount ? "暂无运行中的 Agent" : "未检测到已安装的 Agent";
       idleTitle.hidden = false;
     }
     if (idleTitle.hidden) {
