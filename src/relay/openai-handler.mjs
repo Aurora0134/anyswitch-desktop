@@ -13,7 +13,7 @@ import { requestModelIsTextOnly, looksLikeTextOnlyRejection } from "../catalog/t
 import { requestHasImages, serializeChatRequest, stripImages, noteImageFallback } from "./media-strip.mjs";
 import { repairNonStreamThinking } from "./thinking-repair.mjs";
 import { FROM_RESPONSES, responsesFallback } from "./responses-compat.mjs";
-import { NATIVE_RESPONSES } from "./responses-audio.mjs";
+import { NATIVE_RESPONSES, serializeAudioRequest } from "./responses-audio.mjs";
 import { imageFallbackEnabled, imageHeuristicEnabled, poolLoadBalancingEnabled } from "./relay-settings.mjs";
 
 // The optional `code` rides inside the error object. OpenAI's own error
@@ -492,7 +492,7 @@ export function createOpenAIHandler(deps) {
       {
         method: "POST",
         headers,
-        body: native ? JSON.stringify(payload) : serializeChatRequest(payload, logger),
+        body: native ? serializeAudioRequest(payload) : serializeChatRequest(payload, logger),
         signal: options.signal,
       },
       { bufferResponse: body.stream !== true },

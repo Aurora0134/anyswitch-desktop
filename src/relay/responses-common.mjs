@@ -12,6 +12,25 @@ export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// For parsed JSON the unescaped string values alone give a lower bound.
+// Stop as soon as it is conclusive, without serializing the history.
+export function exceedsStringBudget(value, bytes) {
+  const pending = [[value].values()];
+  while (pending.length) {
+    const { value: part, done } = pending.at(-1).next();
+    if (done) {
+      pending.pop();
+    } else if (typeof part === "string") {
+      bytes -= Buffer.byteLength(part);
+      if (bytes < 0) return true;
+    } else if (part && typeof part === "object") {
+      const children = Array.isArray(part) ? part : Object.values(part);
+      pending.push(children.values());
+    }
+  }
+  return false;
+}
+
 export function nonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
 }

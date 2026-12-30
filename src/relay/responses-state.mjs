@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { ResponsesRequestError } from "./responses-common.mjs";
+import { exceedsStringBudget, ResponsesRequestError } from "./responses-common.mjs";
 import { compactHistory } from "./request-body.mjs";
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -11,15 +11,12 @@ function itemsOf(input) {
   return Array.isArray(input) ? input : input == null ? [] : [input];
 }
 
-// The cache is optional. Stop copying strings once even their unescaped
-// lengths exceed the space available, then check the exact UTF-8 size.
+// Check only what we would actually store. A large upload can still
+// produce a small history after compaction.
 function snapshot(value, available) {
-  let remaining = available;
-  const json = JSON.stringify(value, (_, part) => {
-    if (typeof part === "string") remaining -= part.length;
-    return remaining < 0 ? null : part;
-  });
-  if (remaining < 0 || Buffer.byteLength(json) > available) return null;
+  if (exceedsStringBudget(value, available)) return null;
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json) > available) return null;
   return Buffer.from(json);
 }
 

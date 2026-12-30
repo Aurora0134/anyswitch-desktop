@@ -1,4 +1,4 @@
-import { ResponsesRequestError } from "./responses-common.mjs";
+import { exceedsStringBudget, isPlainObject, ResponsesRequestError } from "./responses-common.mjs";
 import { DownstreamClosed, readStream, writeStream } from "./stream-flow.mjs";
 import { sseEvent } from "./stream.mjs";
 
@@ -37,6 +37,55 @@ export function audioRequest(request) {
     if (request[key] !== undefined) body[key] = request[key];
   }
   return body;
+}
+
+// Split only input[] and its content[] / output[] blocks. Preserve key order
+// and leave escaping and all other fields to JSON.stringify.
+function* audioJson(record, root = true) {
+  if (!isPlainObject(record)) {
+    yield JSON.stringify(record) ?? "null";
+    return;
+  }
+  yield "{";
+  let separator = "";
+  for (const [key, value] of Object.entries(record)) {
+    if (value === undefined) continue;
+    yield separator + JSON.stringify(key) + ":";
+    separator = ",";
+    const split = root ? key === "input" : key === "content" || key === "output";
+    if (!split || !Array.isArray(value)) {
+      yield JSON.stringify(value);
+      continue;
+    }
+    yield "[";
+    for (const [i, item] of value.entries()) {
+      if (i) yield ",";
+      if (root) yield* audioJson(item, false);
+      else yield JSON.stringify(item) ?? "null";
+    }
+    yield "]";
+  }
+  yield "}";
+}
+
+// Coalesce small fields so a long history doesn't create a Blob part per token.
+function* audioChunks(body) {
+  let chunk = "";
+  for (const token of audioJson(body)) {
+    if (chunk && chunk.length + token.length > 64 * 1024) {
+      yield chunk;
+      chunk = "";
+    }
+    chunk += token;
+  }
+  if (chunk) yield chunk;
+}
+
+// A Blob gives fetch a known length and a replayable body for retries and
+// redirects, without first building a single string for the whole request.
+export function serializeAudioRequest(body) {
+  if (!exceedsStringBudget(body.input, 4 * 1024 * 1024)) return JSON.stringify(body);
+  return new Blob(audioChunks(body), { type: "application/json" });
 }
 
 // Native streams already carry tool namespaces, call IDs and audio-aware history.
