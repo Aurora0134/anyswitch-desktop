@@ -1186,7 +1186,6 @@ async function api(method, path, body, signal) {
       tokens: m.tokens || sess.tokens || {},
       requests: m.totalRequests || d.totalRequests || 0,
       tps: (typeof tps === "number" && tps > 0) ? tps : null,
-      tpsEstimated: m.tpsEstimated,
       lastTtftMs: (typeof ttft === "number" && ttft > 0) ? ttft : null,
       ttftColor: m.ttftColor || "green",
       cacheHitRate: (typeof hit === "number") ? hit : null,
@@ -1306,7 +1305,7 @@ async function api(method, path, body, signal) {
       const tokens = inst.tokens || {};
       const isAct = inst.status === "active";
       const tps = inst.tps;
-      const tpsText = tps > 0 ? `${inst.tpsEstimated ? "≈" : ""}${tps.toFixed(1)}` : "-";
+      const tpsText = tps > 0 ? tps.toFixed(1) : "-";
       const ttft = inst.lastTtftMs;
       const ttftColor = inst.ttftColor || "green";
       const hit = inst.cacheHitRate;
@@ -1959,7 +1958,6 @@ async function api(method, path, body, signal) {
       ...relay,
       ...(latest ? {
         direct: true, lastTtftMs: latency.lastTtftMs, ttftColor: latency.ttftColor, tps: speed.tps,
-        tpsEstimated: speed.tpsEstimated,
         cacheHitRate: direct.cacheHitRate,
         sparkHistory: mixed ? {
           ttft: latency.sparkHistory?.ttft, tps: speed.sparkHistory?.tps, cache: direct.sparkHistory?.cache,
@@ -7155,7 +7153,7 @@ async function api(method, path, body, signal) {
       retrySample: inst.retrySample && typeof inst.retrySample === "object" ? inst.retrySample : null,
       ttft: typeof inst.lastTtftMs === "number" && inst.lastTtftMs > 0 ? (inst.lastTtftMs / 1000).toFixed(2) : "—",
       ttftLamp: typeof inst.ttftColor === "string" ? inst.ttftColor : "gray",
-      tps: (inst.tpsEstimated && inst.tps > 0 ? "≈" : "") + terminalMetricNum(inst.tps),
+      tps: terminalMetricNum(inst.tps),
       cache: typeof inst.cacheHitRate === "number" && Number.isFinite(inst.cacheHitRate) ? String(Math.round(inst.cacheHitRate)) : "—",
       ...terminalWorkTime(inst.activeDurationMs),
       requestCount: typeof inst.requests === "number" ? inst.requests : 0,
@@ -23924,7 +23922,7 @@ async function api(method, path, body, signal) {
 
   // ── G1：TPS 生成速度（按模型横条 Top10 + 占位行；空态例外） ──
   function statsTpsText(r) {
-    return `${r.tpsEstimated ? "≈" : ""}${Number(r.avgTps).toFixed(1)} tok/s · ${statsFmtInt(r.samples)} 样本`;
+    return `${Number(r.avgTps).toFixed(1)} tok/s · ${statsFmtInt(r.samples)} 样本`;
   }
 
   function renderStatsTps() {

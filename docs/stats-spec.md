@@ -52,7 +52,7 @@ MiniMax Code 按桌面主进程识别客户端，按对话显示会话行。中�
 | Token 趋势 | days=1 → 24×1h 本地整点桶；days=7 → 21×8h 桶（对齐本地 0/8/16 点）；末桶进行中。三口径：渠道=providerId / 端点=agentId / 模型=`providerId/model` 复合键。值=各桶 prompt+completion。 |
 | 模型用量卡 | **独立时间 seg（近 24h/近 7 日）**，不随全局 days seg；后端单次响应同时下发 `usage["1"]`/`usage["7"]` 双窗口，切换只本地重渲。窗口内单节点总量；**model 口径=裸模型名跨渠道合并**（与趋势的复合键不同，usage-stats.mjs buildUsage 注释）。**版式：卡体左右两栏**——左=环形图+图例排行榜，右=竖直柱状图（同源同排序同色，复用 `statsUsageColorOf(key, allNodes)`，「其他」灰同出场；柱从地面线生长，与环同一 `USAGE_REVEAL_MS`/easeOutCubic/同一 rAF，触发时机同一 `revealNow` 判定）。 |
 | TTFT | 仅 `ok===true && ttftMs>0` 的行；按桶 avg/p95（nearest-rank）+ 按模型 Top5（**按 avg 升序，越快越前**，并列按 key 字母序，见 R-27）。**非流式请求的 ttftMs 是全时长代理**（采集侧约定）。**样本 <10 的模型整行不显示**（与 TPS 同一机制，见 R-21）。 |
-| TPS | 每模型 `Σcompletion / Σ((durationMs-ttftMs)/1000)`（总量加权，非单请求平均）；排除 completion<=0 或生成段 <0.2s。**卡内榜单 Top10**（avgTps 降序，并列按 key 字母序，见 R-27）。**非流式流量因 ttft 代理恒被排除**（见 R-14）。**样本 <10 的模型整行不显示**（小样本均值被单请求噪声主导，见 R-17）。 |
+| TPS | 每模型 `Σcompletion / Σ生成段`（总量加权，非单请求平均）。生成段 = Codex 流式行优先取上游输出分片跨度（`outputSpanMs`，仅在上游确实测到时写入），其余行取 `durationMs-ttftMs`。**整轮耗时永不作为生成速度分母**：生成段不成立（<0.2s、越界、无真实首块测量）的行不进 TPS，既不换用整轮耗时兜底，也不标约等于。排除 completion<=0。**卡内榜单 Top10**（avgTps 降序，并列按 key 字母序，见 R-27）。**非流式流量因 ttft 代理恒被排除**（见 R-14）。**样本 <10 的模型整行不显示**（小样本均值被单请求噪声主导，见 R-17）。 |
 | 端点工时表 | 按 agentId 只从 request 行统计 `sessions`（30min 空档切段）与 `workMs`（仅中继的忙碌区间并集，无中继采样显示「—」），不合并 `session-end` 行。 |
 
 布局：页头为「使用统计」标题 + 双子 tab（总览 | 请求日志，localStorage `panel-stats-subtab` 存档，默认总览）；总览包含全部统计卡片。TTFT 与 TPS 两卡在 `.skills-grid.stats-quad` 网格并排一行（左列=TTFT，右列=TPS，窄屏折行）。**双卡等高**（以 TTFT 卡为准，网格 stretch + 卡片纵向撑满，见 R-28）；卡内榜单不足固定行数（TTFT 5 / TPS 10）时尾部补虚线占位行；**就绪空态（数据已落地且该卡为空，见 R-29）为例外**，不等高、不补占位。**不可见不取数不渲染**（R-25）。
@@ -115,8 +115,8 @@ style-lab/*.css 是源文件，改动必须同步嵌入 panel.css 对应横幅�
 - 锚点：agent-metrics.mjs recordEnd / recordEndCtx 的 `!aborted` 守卫；usage-journal.mjs 头注释 errKind 枚举
 
 ### R-14 TPS 仅统计流式请求
-非流式成功以全时长代理 ttftMs → 生成段≈0 → 被 TPS_MIN_GEN_SEC 过滤。UI 已按 R-12 标注。
-- 锚点：usage-rollup.mjs `TPS_MIN_GEN_SEC`（约 :31，折叠时逐行过滤）+ usage-stats.mjs TPS 合并出口；agent-metrics.mjs 非流式 ttft 代理（约 :824/:2078）
+非流式成功以全时长代理 ttftMs → 生成段≈0 → 被 `TPS_MIN_GEN_MS` 过滤。UI 已按 R-12 标注。
+- 锚点：output-speed.mjs `TPS_MIN_GEN_MS` / `generationWindowMs`（折叠时逐行过滤）+ usage-stats.mjs TPS 合并出口；agent-metrics.mjs 非流式 ttft 代理
 
 ### R-16 渠道名读取时解析（键=不可变 id，label=displayName）
 journal/统计按渠道或号池 id 分键（wire 身份，永不随改名变）；统计接口在**读取时**经注入的 channelLabel 解析器把 id 翻成 displayName（改名 30s 轮询内生效、删渠道回退裸 id、空 key 恒为「未知渠道」）。键一律保持裸 id（图例显隐按 key 持久化），只有 label 被解析。池 id 可复用成员渠道 id（wire 语义 pools-before-providers 同款），同名时**池的显示名赢**；映射快照属于整个 panel 路由器，15s TTL 内复用，到期随下一次统计读取刷新，store 不可读或 `storeOk:false` 时沿用旧表，首次失败不阻止后续恢复。趋势渠道口径下空 key 的图例显示为「未知渠道」，不出空白 chip。
@@ -214,7 +214,7 @@ TTFT 卡内榜按模型 `avg` **升序**（越快越前），并列按 key 字�
 | 双卡等高 + 占位行（空态例外） | panel.css `.skills-grid.stats-quad` 等高块 + `.stats-bar-placeholder` | panel.test.mjs（R-28） |
 | 首载加载文案展示闸 200ms | panel.js `STATS_LOADING_HINT_DELAY_MS` | panel.test.mjs（R-29） |
 | 全量弹窗 720px / 内容区 52vh 内部滚动 | panel.js `openStatsRankModal` + panel.css `.stats-rank-modal-overlay` | panel.test.mjs（R-28） |
-| TPS 生成段下限 0.2s | usage-rollup.mjs `TPS_MIN_GEN_SEC` | usage-stats.test.mjs |
+| TPS 生成段下限 0.2s | output-speed.mjs `TPS_MIN_GEN_MS` | usage-stats.test.mjs |
 | 日汇总明细保留 9 天（更早只留当日总量） | usage-rollup.mjs `DETAIL_DAYS` | — |
 | 增量读的游标只落在行首（半行不消费、文件变短即重来） | usage-journal.mjs `readDayTail` / `listDayFiles` | usage-journal.test.mjs「readDayTail …」四条 |
 | TPS 出榜样本下限 10（不足整行不显示） | usage-stats.mjs `TPS_MIN_SAMPLES` | usage-stats.test.mjs「drops TPS rows with < 10 samples」 |

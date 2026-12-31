@@ -20,7 +20,7 @@
 // 都由 floorToHour/floorTo8h 派生），所以按小时合并与逐行过滤的结果逐字段相同。
 
 import { dayKey } from "./usage-journal.mjs";
-import { codexStreamSpeed, TPS_MIN_GEN_MS } from "./output-speed.mjs";
+import { generationWindowMs } from "./output-speed.mjs";
 import { WIRE_PREFIX } from "../relay/wire-id.mjs";
 
 // 窗口最长 7 天，起点可能回退到 7 天前的那一日历日（8 小时桶对齐再加一天余量），
@@ -76,7 +76,7 @@ function newHourFold() {
     ep: new Map(), // 端点：agentId（只收归属明确的请求）
     ttft: [], // 该小时成功请求的 TTFT 样本
     ttftModel: new Map(), // providerId/model -> 该小时的 TTFT 样本
-    tps: new Map(), // providerId/model -> [completion, genSec, samples, tpsEstimated]
+    tps: new Map(), // providerId/model -> [completion, genSec, samples]
     ag: new Map(), // agentId -> { requests, prompt, completion, points, intervals }
   };
 }
@@ -147,19 +147,22 @@ export function foldRequestRows(fold, rows) {
       }
       const completion = num(r.completion);
       const durationMs = num(r.durationMs);
-      const speed = r.agentId === "codex" && r.stream === true
-        ? codexStreamSpeed(durationMs, r.outputSpanMs)
-        : { genDurationMs: durationMs - ttft, tpsEstimated: false };
-      if (completion > 0 && speed.genDurationMs >= TPS_MIN_GEN_MS) {
-        const genSec = speed.genDurationMs / 1000;
+      // 生成窗口只有一处判定（output-speed.mjs）：Codex 流式行带上游分片计时就用它，
+      // 其余一律走客户端生成窗口（整轮 − 首字等待）；窗口不成立该行就不进 TPS。
+      const genDurationMs = generationWindowMs({
+        durationMs,
+        ttftMs: ttft,
+        outputSpanMs: r.agentId === "codex" && r.stream === true ? r.outputSpanMs : undefined,
+      });
+      if (completion > 0 && genDurationMs !== null) {
+        const genSec = genDurationMs / 1000;
         const t = h.tps.get(mdKey);
         if (t) {
           t[0] += completion;
           t[1] += genSec;
           t[2] += 1;
-          t[3] ||= speed.tpsEstimated;
         } else {
-          h.tps.set(mdKey, [completion, genSec, 1, speed.tpsEstimated]);
+          h.tps.set(mdKey, [completion, genSec, 1]);
         }
       }
     }

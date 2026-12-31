@@ -28,9 +28,10 @@
 //                 (nearest-rank) over successful rows that have a ttftMs,
 //                 models with < 10 such samples are dropped from the list
 //                 entirely (same rule as tps below),
-//     tps:        per-model output speed, marked if it includes estimates,
-//                 rows whose generation window is < 0.2s are excluded; models
-//                 with < 10 such samples are dropped from the list entirely,
+//     tps:        per-model generation speed (total-weighted, never a mean of
+//                 per-request quotients), rows whose generation window is
+//                 unusable or < 0.2s are excluded; models with < 10 such
+//                 samples are dropped from the list entirely,
 //     endpoints:  per agentId rows — sessions = activity points split into
 //                 segments at gaps over 30 minutes; workMs = union of busy
 //                 request intervals. }
@@ -369,24 +370,23 @@ export function createUsageStats({ journal, now = () => Date.now(), channelLabel
       .filter((e) => e.samples >= TTFT_MIN_SAMPLES)
       .sort((a, b) => b.samples - a.samples || (a.key < b.key ? -1 : 1));
 
-    // ── TPS: completion tokens over the windows selected by usage-rollup ──
+    // ── TPS: completion tokens over the generation windows selected by usage-rollup ──
     const tpsMap = new Map();
     eachWindowHour(reqUnits, axis.start, axis.end, (hour, h) => {
       if (h.tps.size === 0) return;
       for (const [key, t] of h.tps) {
         let e = tpsMap.get(key);
         if (!e) {
-          e = { completion: 0, genSec: 0, samples: 0, tpsEstimated: false };
+          e = { completion: 0, genSec: 0, samples: 0 };
           tpsMap.set(key, e);
         }
         e.completion += t[0];
         e.genSec += t[1];
         e.samples += t[2];
-        e.tpsEstimated ||= t[3] === true;
       }
     });
     const tps = [...tpsMap.entries()]
-      .map(([key, e]) => ({ key, avgTps: e.completion / e.genSec, samples: e.samples, tpsEstimated: e.tpsEstimated }))
+      .map(([key, e]) => ({ key, avgTps: e.completion / e.genSec, samples: e.samples }))
       .filter((e) => e.samples >= TPS_MIN_SAMPLES)
       .sort((a, b) => b.avgTps - a.avgTps || (a.key < b.key ? -1 : 1));
 

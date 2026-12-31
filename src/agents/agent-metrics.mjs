@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWriteFile } from "../store/atomic-write.mjs";
-import { codexStreamSpeed, TPS_MIN_GEN_MS } from "../shared/output-speed.mjs";
+import { generationWindowMs, TPS_MIN_GEN_MS } from "../shared/output-speed.mjs";
 import { DEFAULT_SPARK_WINDOW_POINTS, parseSparkWindowPoints, loadSettings } from "../relay/relay-settings.mjs";
 import { createModelStabilityTracker, STABILITY_FILENAME } from "../catalog/model-stability.mjs";
 import { readKimiServerInstances, resolveKimiCodeHome } from "../launchers/kimi-server-registry.mjs";
@@ -127,7 +127,8 @@ const RUN_ANCHOR_SCOPE = {
 const RECENT_SAMPLE_WINDOW = 18;
 
 // Divide total output by the sum of eligible windows, never average individual
-// rates. A Codex window can include a marked end-to-end estimate.
+// rates. Samples without a usable generation window carry genDurationMs = null
+// and drop out of both the printed number and the sparkline.
 function isMeasuredSample(sample) {
   const tokens = Number(sample?.completion) || 0;
   const gen = Number(sample?.genDurationMs);
@@ -2191,7 +2192,7 @@ function snapshotNullableNumber(v) {
 
 // Defensive field-by-field restore: a corrupt or older/newer sidecar must
 // degrade to "no data" per field, never throw, never trust the file's shape.
-function restoreAggregateState(state, raw, sampleKeep, agentId) {
+function restoreAggregateState(state, raw, sampleKeep) {
   if (!raw || typeof raw !== "object") return;
   state.totalRequests = snapshotFinite(raw.totalRequests);
   state.activeWallClockMs = snapshotFinite(raw.activeWallClockMs);
@@ -2216,11 +2217,10 @@ function restoreAggregateState(state, raw, sampleKeep, agentId) {
       .filter((s) => s && typeof s === "object")
       .map((s) => ({
         completion: Number(s.completion) || 0,
-        // Legacy Codex snapshots lack both upstream timing and total duration.
-        // Keep their cache samples, but do not restore the old speed spikes.
-        genDurationMs: agentId === "codex" && typeof s.tpsEstimated !== "boolean"
-          ? null : snapshotNullableNumber(s.genDurationMs),
-        ...(typeof s.tpsEstimated === "boolean" ? { tpsEstimated: s.tpsEstimated } : {}),
+        // 1.1.8 曾把不可信窗口压成整轮耗时并打上 tpsEstimated:true，那样的样本
+        // 还原不出生成段，直接不参与速度统计（缓存率样本照旧保留）。无标志的旧
+        // 样本是客户端生成窗口，false 是上游分片窗口，两者都照旧恢复。
+        genDurationMs: s.tpsEstimated === true ? null : snapshotNullableNumber(s.genDurationMs),
         prompt: Number(s.prompt) || 0,
         cached: Number(s.cached) || 0,
       }))
@@ -2678,9 +2678,13 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
       // Errors/aborts before any content: no generation happened — nothing to add.
 
       // Codex tool arguments may be held until EOF. Keep the client's TTFT
-      // independent of the time spent receiving the upstream output.
+      // independent of the time spent receiving the upstream output: 上游分片
+      // 计时存在就用它作生成窗口，缺失则沿用客户端生成窗口；窗口不成立就不给
+      // 速度样本，其它口径照旧。
       const codexStream = agentId === "codex" && meta.stream === true;
-      const speed = codexStream ? codexStreamSpeed(reqDuration, info.outputSpanMs) : { genDurationMs };
+      const speedGenDurationMs = codexStream
+        ? generationWindowMs({ durationMs: reqDuration, ttftMs: journalTtftMs, outputSpanMs: info.outputSpanMs })
+        : genDurationMs;
       const usage = info.usage;
       if (usage && typeof usage === "object") {
         const { prompt, completion, cached } = normalizeUsageTokens(usage);
@@ -2697,7 +2701,7 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
         if (!background && !hadError && !aborted && completion > 0) {
           state.recentSamples.push({
             completion,
-            ...speed,
+            genDurationMs: speedGenDurationMs,
             prompt,
             cached,
           });
@@ -2752,7 +2756,11 @@ function trackAggregateRequest(state, meta, nowFn, recentSampleWindow, stability
             cached,
             ttftMs: hadError ? null : journalTtftMs,
             durationMs: reqDuration,
-            ...(codexStream && !hadError ? { outputSpanMs: info.outputSpanMs ?? 0 } : {}),
+            // 只在上游确实产出分片计时时写这个键：未采集的路径不写，读取侧据此
+            // 区分「没测」与「测到但没有输出分片」。
+            ...(codexStream && !hadError && Number.isFinite(info.outputSpanMs)
+              ? { outputSpanMs: info.outputSpanMs }
+              : {}),
             ok: !hadError,
             status,
             errKind: hadError
@@ -2856,7 +2864,6 @@ function buildAggregateAgentStatus({ id, name, state, processCount, tpsWindow = 
   // (sampleCacheHitRate) — never lifetime totals, never a mean of quotients,
   // never an average over the window.
   const tps = windowTps(tpsSamples, tpsWindow);
-  const tpsEstimated = tpsSamples.some(s => s.tpsEstimated && isMeasuredSample(s));
   const cacheHitRate = sampleCacheHitRate(tpsSamples[tpsSamples.length - 1]);
 
   let avgTtft = null;
@@ -2875,7 +2882,6 @@ function buildAggregateAgentStatus({ id, name, state, processCount, tpsWindow = 
       title: "全局汇总",
       status: state.activeRequests > 0 ? "active" : (isRunning ? "idle" : "stopped"),
       tps,
-      tpsEstimated,
       cacheHitRate,
       lastTtftMs: state.lastTtftMs,
       avgTtftMs: avgTtft,
@@ -2937,7 +2943,6 @@ function buildAggregateAgentStatus({ id, name, state, processCount, tpsWindow = 
     activeErrors,
     metrics: {
       tps,
-      tpsEstimated,
       cacheHitRate,
       lastTtftMs: state.lastTtftMs,
       avgTtftMs: avgTtft,
@@ -4783,7 +4788,7 @@ export function createAgentMetricsCollector(options = {}) {
     const sampleKeep = Math.max(recentSampleWindow, sparkWindowPoints);
     if (raw.endpoints && typeof raw.endpoints === "object") {
       for (const [id, state] of Object.entries(endpointStates)) {
-        restoreAggregateState(state, raw.endpoints[id], sampleKeep, id);
+        restoreAggregateState(state, raw.endpoints[id], sampleKeep);
       }
     }
     if (raw.instances && typeof raw.instances === "object") {
@@ -4801,7 +4806,7 @@ export function createAgentMetricsCollector(options = {}) {
             firstSeen: snapshotFinite(row.firstSeen) || nowFn(),
             label: typeof row.label === "string" ? row.label : null,
           };
-          restoreAggregateState(entry.state, row.state, sampleKeep, bucket);
+          restoreAggregateState(entry.state, row.state, sampleKeep);
           if (bucket === "mcode" && row.pendingOwner === true) entry.pendingOwner = true;
           // 代际锚容忍缺字段（旧版快照没写它）：缺了就当空锚，首次结算按
           // 「还没有账」收编，不触发重开。字段在就按数组还原，非数值项丢弃。
