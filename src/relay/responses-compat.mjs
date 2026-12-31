@@ -6,6 +6,7 @@ export const FROM_RESPONSES = Symbol("translated Responses request");
 
 const unsupported = /unsupported|not (?:allowed|supported|permitted)|unknown|unrecogni[sz]ed|unexpected|extra (?:fields?|inputs?)|cannot (?:specify|use)|不支持|未知/i;
 const summaryField = /^(?:reasoning|reasoning[._]summary)$/i;
+const promptCacheKeyField = /^prompt_cache_key$/i;
 const singleSystem = /(?:only (?:one|a single)|at most one) system (?:message|prompt)|multiple system (?:messages|prompts) (?:are )?not (?:allowed|supported)|system (?:message|prompt)s? (?:must|can only|should|has to|is only).{0,50}(?:first|beginning|only one|start)|(?:系统消息|system 消息).{0,20}(?:只能|必须).{0,10}(?:首位|第一|开头|一条)/i;
 
 // Only inspect validation diagnostics. A gateway may echo the whole input,
@@ -27,6 +28,12 @@ function rejectsSummary({ message, param, code }) {
   return /\breasoning[._]summary\b/i.test(message)
     || /(?:field|parameter|argument|key|property)\s*:?\s*['"`]?reasoning\b(?![.\w])/i.test(message)
     || /['"`]reasoning['"`]|\breasoning (?:is )?not (?:allowed|supported|permitted)/i.test(message);
+}
+
+function rejectsPromptCacheKey({ message, param, code }) {
+  if (!unsupported.test(message) && !unsupported.test(code)) return false;
+  if (param) return promptCacheKeyField.test(param);
+  return /\bprompt_cache_key\b/i.test(message);
 }
 
 // Preserve instruction authority even on gateways with a single system
@@ -52,6 +59,11 @@ function scopedInstructions(messages) {
 export function responsesFallback(body, detail, logger) {
   if (!body[FROM_RESPONSES]) return null;
   const errors = diagnostics(detail);
+  if (body.prompt_cache_key && errors.some(rejectsPromptCacheKey)) {
+    const { prompt_cache_key, ...retry } = body;
+    logger?.warn?.("Chat gateway rejected prompt_cache_key; retrying without cache affinity");
+    return retry;
+  }
   if (body.reasoning?.summary && errors.some(rejectsSummary)) {
     const { reasoning, ...retry } = body;
     logger?.warn?.("Chat gateway rejected reasoning.summary; using available summary output only");

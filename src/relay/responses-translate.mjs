@@ -1,7 +1,7 @@
 // OpenAI Responses API <-> Chat Completions API translation, both directions.
 // Pure state machines. No IO, no network.
 
-import { isPlainObject, nonEmptyString, instructionText, ResponsesRequestError } from "./responses-common.mjs";
+import { isPlainObject, nonEmptyString, instructionText, upstreamPromptCacheKey, ResponsesRequestError } from "./responses-common.mjs";
 import { appendResponsesInput, enforceToolCallPairing, ensureToolCallReasoningContent, normalizeChatMessages, collapseSystemMessagesToHead } from "./responses-history.mjs";
 import { prepareResponseTools } from "./responses-tools.mjs";
 import { prepareResponseInput } from "./responses-input.mjs";
@@ -55,6 +55,8 @@ export function translateResponsesRequest(body) {
     throw new ResponsesRequestError("Previous response unavailable. Resend the full history.", "previous_response_id");
   }
   if (body.model !== undefined) result.model = body.model;
+  const promptCacheKey = upstreamPromptCacheKey(body.prompt_cache_key);
+  if (promptCacheKey !== null) result.prompt_cache_key = promptCacheKey;
 
   const messages = [];
   const instructions = instructionText(body.instructions);

@@ -1263,7 +1263,7 @@ export function createOpenAIRelayServer(deps) {
         // 用户流量的实例身份优先级不变：prompt_cache_key 派生的会话 id
         // （codex-sess-<会话 id>）> x-agent-instance 头 > socket pid 兜底；
         // 会话 id 命中时迟绑定通道一并压住（视作 explicitId）。prompt_cache_key
-        // 只用于归属：翻译层字段白名单不含它，绝不透给上游。
+        // 的原始值只用于归属；翻译层仅把稳定摘要透给上游以保持缓存亲和。
         const sessionInstanceId = codexBackground || openaiAgentId !== "codex" ? null : codexSessionInstanceId(body);
         const responsesCtx = responseState.prepare(body, {
           presented: extractPresentedToken(req.headers), route: parsedRoute.providerId, agent: openaiAgentId, instance: req.headers["x-agent-instance"],

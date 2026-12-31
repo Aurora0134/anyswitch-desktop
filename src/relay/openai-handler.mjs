@@ -513,7 +513,8 @@ export function createOpenAIHandler(deps) {
     serviceHealth?.recordSuccess();
 
     // Each retry consumes one feature of the last rejected body. A gateway
-    // may validate effort, summary, images and system position in any order.
+    // may validate cache affinity, effort, summary, images and system position
+    // in any order.
     // Never replay a rejected field or relax the requested output schema.
     while (!native && !upstream.ok && [400, 415, 422].includes(upstream.status)) {
       const effort = EFFORT_REQUEST_FIELD in outboundBody;

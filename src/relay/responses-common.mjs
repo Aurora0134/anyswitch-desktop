@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 // Only fixed, client-safe descriptions belong in validation errors. Never
 // include the input, opaque state, tool arguments or attachment contents.
 export class ResponsesRequestError extends Error {
@@ -33,6 +35,12 @@ export function exceedsStringBudget(value, bytes) {
 
 export function nonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
+}
+
+// Codex uses its session id as prompt_cache_key. Upstream cache affinity needs
+// a stable value, while the relay must not disclose that local id verbatim.
+export function upstreamPromptCacheKey(value) {
+  return nonEmptyString(value) ? createHash("sha256").update(value).digest("hex") : null;
 }
 
 export function flatToolName(namespace, name) {

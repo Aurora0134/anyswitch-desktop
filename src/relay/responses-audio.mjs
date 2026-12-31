@@ -1,4 +1,4 @@
-import { exceedsStringBudget, isPlainObject, ResponsesRequestError } from "./responses-common.mjs";
+import { exceedsStringBudget, isPlainObject, upstreamPromptCacheKey, ResponsesRequestError } from "./responses-common.mjs";
 import { DownstreamClosed, readStream, writeStream } from "./stream-flow.mjs";
 import { sseEvent } from "./stream.mjs";
 
@@ -30,8 +30,11 @@ export function audioRequest(request) {
   });
   if (!found) return null;
 
-  // Never forward local session keys, attribution metadata or a relay response ID.
+  // Never forward the raw local session key, attribution metadata or a relay
+  // response ID. Cache affinity keeps only its stable opaque digest.
   const body = { [NATIVE_RESPONSES]: true, stream: true, store: false, input };
+  const promptCacheKey = upstreamPromptCacheKey(request.prompt_cache_key);
+  if (promptCacheKey !== null) body.prompt_cache_key = promptCacheKey;
   for (const key of ["model", "instructions", "tools", "tool_choice", "parallel_tool_calls",
     "reasoning", "include", "text", "max_output_tokens", "temperature", "top_p", "service_tier"]) {
     if (request[key] !== undefined) body[key] = request[key];
