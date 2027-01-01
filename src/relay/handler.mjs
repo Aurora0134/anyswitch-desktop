@@ -47,6 +47,7 @@ import { resolvePool, poolMembersWithModel, poolModelsUnion, createStickyTable }
 import { createLoadBalancer } from "../channels/pool-load-routing.mjs";
 import { createChainState, logChainDemote } from "../channels/chain-routing.mjs";
 import { activeMappings, resolveModelMapping, mappingProviders, planMapping } from "../channels/model-routing.mjs";
+import { catalogTargets, commonContextWindow } from "../channels/model-capabilities.mjs";
 
 // Anthropic-shaped error body. Never carries a key, ciphertext, token or raw
 // upstream response body (secret boundary).
@@ -264,6 +265,7 @@ export function createHandler(deps) {
         providerId: agentId ?? "anyswitch",
         modelId: mapping.name,
         displayName: `[Anyswitch] ${mapping.name}`,
+        contextWindow: commonContextWindow(catalogTargets(loaded.store, mapping.chain)),
       });
     }
     return entries;
@@ -510,53 +512,43 @@ export function createHandler(deps) {
     // 429/5xx 是上游的问题，不改变「我还能服务」这个事实。
     serviceHealth?.recordSuccess();
 
-    // One read of the first failure's own words: a response body can only be
-    // consumed once, and both rejection probes below look at the same response.
-    // Null unless some probe wants it (effort injected, or images + the
-    // 图片降级 master switch).
-    let firstRejectionDetail = null;
+    // A gateway may reject these independent compatibility features in either
+    // order. Re-check each rejection against the current body and only remove
+    // one feature per retry so an earlier decision is never undone.
     let effortRetried = false;
-    if (!upstream.ok && (injected !== null || (requestHasImages(outboundRequest) && imageFallbackGate()))) {
-      firstRejectionDetail = await readResponseText(upstream);
-    }
+    let imageRetried = false;
+    while (!upstream.ok && [400, 415, 422].includes(upstream.status)) {
+      const canCheckEffort = !effortRetried && injected !== null
+        && Object.hasOwn(outboundRequest, "reasoning_effort");
+      const canCheckImages = !imageRetried && requestHasImages(outboundRequest) && imageFallbackGate();
+      if (!canCheckEffort && !canCheckImages) break;
 
-    if (!upstream.ok && injected !== null) {
-      if (looksLikeEffortRejection(upstream.status, firstRejectionDetail ?? "")) {
-        upstreamFetch.releaseResponse?.(upstream);
+      const detail = await readResponseText(upstream);
+      let retryBody = null;
+
+      if (canCheckEffort && looksLikeEffortRejection(upstream.status, detail)) {
         efforts.noteRejected(providerId);
-        try {
-          upstream = await send(efforts.withoutEffort(outboundRequest));
-          effortRetried = true;
-        } catch (err) {
-          if (options.signal?.aborted) {
-            throw err;
-          }
-          return { status: 502, body: errorBody("api_error", "the upstream provider could not be reached") };
+        retryBody = efforts.withoutEffort(outboundRequest);
+        effortRetried = true;
+      } else if (canCheckImages && looksLikeTextOnlyRejection(upstream.status, detail)) {
+        const { body: stripped, count } = stripImages(outboundRequest);
+        if (count > 0) {
+          retryBody = stripped;
+          imageRetried = true;
+          noteImageFallback({ providerId, modelId, count, via: "fallback", logger });
         }
       }
-    }
 
-    // 图片降级兜底：漏判（模型纯文本但声明与名单都没说中）时，上游 4xx 的措辞
-    // 自证「只支持文本」，把图替换为占位标记重试一次，仍失败才按原错误透传。
-    // 顺序先 effort 后图片、各至多一次；重试基体取产出本次拒绝的请求——effort
-    // 重试已发生时用去 effort 体，不把刚被拒的参数再放回线上。
-    if (!upstream.ok && requestHasImages(outboundRequest) && imageFallbackGate()) {
-      const detail = effortRetried ? await readResponseText(upstream) : (firstRejectionDetail ?? "");
-      if (looksLikeTextOnlyRejection(upstream.status, detail)) {
-        const base = effortRetried ? efforts.withoutEffort(outboundRequest) : outboundRequest;
-        const { body: stripped, count } = stripImages(base);
-        if (count > 0) {
-          upstreamFetch.releaseResponse?.(upstream);
-          noteImageFallback({ providerId, modelId, count, via: "fallback", logger });
-          try {
-            upstream = await send(stripped);
-          } catch (err) {
-            if (options.signal?.aborted) {
-              throw err;
-            }
-            return { status: 502, body: errorBody("api_error", "the upstream provider could not be reached") };
-          }
+      if (retryBody === null) break;
+      upstreamFetch.releaseResponse?.(upstream);
+      outboundRequest = retryBody;
+      try {
+        upstream = await send(outboundRequest);
+      } catch (err) {
+        if (options.signal?.aborted) {
+          throw err;
         }
+        return { status: 502, body: errorBody("api_error", "the upstream provider could not be reached") };
       }
     }
 

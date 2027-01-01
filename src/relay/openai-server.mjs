@@ -15,6 +15,7 @@ import { isChainFailoverStatus, buildChainRuntime } from "../channels/chain-rout
 import { resolveModelMapping } from "../channels/model-routing.mjs";
 import { createLoadBalancer } from "../channels/pool-load-routing.mjs";
 import { sanitizeInstanceId, INSTANCE_ID_MAX_LEN } from "../agents/agent-metrics.mjs";
+import { anthropicUsageToOpenAI } from "../shared/token-usage.mjs";
 import { instanceIdFromSocket, bindLateSocketInstance, socketFallbackClientPid, SOCKET_OVERRIDE_AGENT_IDS, UNTRUSTED_INSTANCE_HEADER_AGENT_IDS } from "../agents/late-socket-instance.mjs";
 import { wireIdToStatModel, wireIdToTargetId } from "./wire-id.mjs";
 import { unpackChannelModelSlug, CHANNEL_MODEL_SEPARATOR } from "../channels/channel-model-slug.mjs";
@@ -178,14 +179,16 @@ function instanceIdForRequest(req, agentId, deps, preSocketPid) {
   return instanceIdFromSocket(req, id, deps, preSocketPid);
 }
 
-// codex 会话粒度的实例身份正源。codex 核心客户端（GUI app-server 与 CLI 共用）
-// 发往 Responses 端点的每个请求体都带 prompt_cache_key，值即会话 id——GUI 全部
-// 会话复用一个引擎进程、CLI 进程退出后 socket 兜底随之消失，进程粒度对 codex
-// 两头都不成立，会话 id 才是稳定身份。内部子会话（guardian/compact 内部调用）
-// 的值是 "{source}:{parent_thread_id}" 形状，冒号本就在实例 id 白名单内。
-// 清洗用与 sanitizeInstanceId 同一白名单字符集（非法字符折成 "-"），给
-// "codex-sess-" 前缀留位后截断，终审仍过 sanitizeInstanceId；洗不出有效字符或
-// 不是字符串时返回 null，归属回落到头/兜底，与今天完全一致。
+// Codex can share a cache key across threads or rotate it within a thread.
+// Keep the raw identity for history isolation and sanitize only the panel id.
+function codexThreadId(req, body) {
+  const meta = codexTurnMetadata(req, body);
+  const client = body?.client_metadata;
+  return [req.headers["thread-id"], meta?.thread_id, client?.thread_id,
+    req.headers["session-id"], meta?.session_id, client?.session_id]
+    .find(value => typeof value === "string" && value.trim().length > 0);
+}
+
 const CODEX_SESSION_PREFIX = "codex-sess-";
 // 会话 id → 会话行 id 的共用清洗：白名单字符集外的字符折成 "-"，给前缀留位后
 // 截断，终审仍过 sanitizeInstanceId（洗不出有效字符返回 null）。
@@ -195,10 +198,6 @@ function sessionRowId(prefix, raw) {
   if (cleaned.length === 0) return null;
   const value = cleaned.slice(0, INSTANCE_ID_MAX_LEN - prefix.length);
   return sanitizeInstanceId(prefix + value);
-}
-
-function codexSessionInstanceId(body) {
-  return sessionRowId(CODEX_SESSION_PREFIX, body?.prompt_cache_key);
 }
 
 // opencode 会话粒度的实例身份正源。opencode 2.x 把所有 TUI 的模型请求交给一个
@@ -503,19 +502,7 @@ function isLoopback(address) {
   return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
 }
 
-// Anthropic-shaped usage -> the OpenAI shape the aggregate tracker reads
-// (agent-metrics only looks at prompt_tokens/completion_tokens and the
-// cached fallback chain ending in cached_tokens). Mirrors the mapping the
-// streaming path already does in stream-pipe.mjs onTerminalResult.
-export function anthropicUsageToOpenAI(usage) {
-  if (!usage || typeof usage !== "object") return usage;
-  const mapped = {
-    prompt_tokens: usage.input_tokens,
-    completion_tokens: usage.output_tokens,
-  };
-  if (usage.cache_read_input_tokens !== undefined) mapped.cached_tokens = usage.cache_read_input_tokens;
-  return mapped;
-}
+export { anthropicUsageToOpenAI };
 
 // 渠道限定模型 slug（<channelId>~<modelId>，channel-model-slug.mjs）入口剥离：
 // codex 的模型目录把渠道编码进 slug（它的选择器是全局扁平命名空间、provider
@@ -741,7 +728,7 @@ export function createOpenAIRelayServer(deps) {
     // rail as /api/internal/agents: loopback + relay-token.
     // codexSessions rides along because codex's instance identity is
     // session-granular (codex-sess-<id> rows — process granularity does not
-    // hold for it, see the note above codexSessionInstanceId): the panel's
+    // hold for it, see codexThreadId): the panel's
     // pid-shaped join can never bind codex, so it bridges through these
     // session metas (row-id-shaped here with the same shaper the request
     // path uses, cwd + lastActive + originator for surface filtering). Served
@@ -1254,19 +1241,18 @@ export function createOpenAIRelayServer(deps) {
         if (openaiAgentId === null) logUnattributedRequest(deps, "openai responses", req, body?.model);
         // codex 后台/内部请求（记忆整理、guardian 审批、缓存预热等引擎自发的
         // 模型请求，分类口径见 isCodexBackgroundRequest）在面板上整体隔离：
-        // 实例身份三条通道（prompt_cache_key 派生、x-agent-instance 头、
+        // 实例身份三条通道（会话身份、x-agent-instance 头、
         // socket pid 兜底）显式全部跳过——实例 id 置 null 且迟绑定通道不挂，
         // netstat 快照再新也补不出幻影实例行；background 标记随 meta 传给
         // agent-metrics，失败结算时不上卡片报错面。用户流量
         // （turn/compaction/无标记/解析失败）走原路径，行为与今天完全一致。
         const codexBackground = openaiAgentId === "codex" && isCodexBackgroundRequest(req, body);
-        // 用户流量的实例身份优先级不变：prompt_cache_key 派生的会话 id
-        // （codex-sess-<会话 id>）> x-agent-instance 头 > socket pid 兜底；
-        // 会话 id 命中时迟绑定通道一并压住（视作 explicitId）。prompt_cache_key
-        // 的原始值只用于归属；翻译层仅把稳定摘要透给上游以保持缓存亲和。
-        const sessionInstanceId = codexBackground || openaiAgentId !== "codex" ? null : codexSessionInstanceId(body);
+        // Older Codex clients only supplied the session id in prompt_cache_key.
+        const thread = openaiAgentId === "codex" ? codexThreadId(req, body) : undefined;
+        const sessionInstanceId = codexBackground || openaiAgentId !== "codex"
+          ? null : sessionRowId(CODEX_SESSION_PREFIX, thread ?? body?.prompt_cache_key);
         const responsesCtx = responseState.prepare(body, {
-          presented: extractPresentedToken(req.headers), route: parsedRoute.providerId, agent: openaiAgentId, instance: req.headers["x-agent-instance"],
+          presented: extractPresentedToken(req.headers), route: parsedRoute.providerId, agent: openaiAgentId, instance: req.headers["x-agent-instance"], thread,
           compact: path.endsWith("/compact") || codexTurnMetadata(req, body)?.request_kind === "compaction",
         });
         // Both upstream protocols get the materialized history, never a local reference.

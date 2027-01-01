@@ -407,11 +407,7 @@ export function modelEffortSurface(rawId, { catalog, agent } = {}) {
  * Returns null exactly when modelEffortSurface does: nothing worth writing.
  */
 export function resolveEndpointEfforts(rawId, { catalog, agent, model, provider } = {}) {
-  if (modelDeclaresOwnEfforts(model, provider)) {
-    return clipEffortSurface(resolveDeclaredEfforts(rawId, { catalog, model, provider }), rawId, agent);
-  }
-  if (!catalog) return null;
-  return modelEffortSurface(rawId, { catalog, agent });
+  return clipEffortSurface(resolveDeclaredEfforts(rawId, { catalog, model, provider }), rawId, agent);
 }
 
 /**
@@ -427,6 +423,9 @@ export function resolveEndpointEfforts(rawId, { catalog, agent, model, provider 
  * so callers can treat "no levels" uniformly.
  */
 export function resolveDeclaredEfforts(rawId, { catalog, model, provider } = {}) {
+  if (model?.supportsReasoning === false) {
+    return { levels: [], default: null, wire: {}, thinkingFormat: null, kind: "reasoning", origin: "store", matchedKey: null };
+  }
   if (modelDeclaresOwnEfforts(model, provider)) {
     const declared = Array.isArray(model?.reasoningEffortLevels) && model.reasoningEffortLevels.length > 0
       ? model.reasoningEffortLevels

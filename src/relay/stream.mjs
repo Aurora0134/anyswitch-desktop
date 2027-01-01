@@ -6,13 +6,14 @@
 //
 //   message_start
 //   (content_block_start / content_block_delta* / content_block_stop)*
-//   message_delta   (carries stop_reason + output token usage)
+//   message_delta   (carries stop_reason + cumulative token usage)
 //   message_stop
 //
 // Text and tool_use blocks are indexed in first-seen order. Tool argument JSON
 // arrives as input_json_delta fragments, matching Anthropic's own wire shape.
 
 import { NARRATION_THINKING_SIGNATURE } from "../catalog/thinking-signature.mjs";
+import { chatUsageToAnthropic, mergeChatUsage } from "../shared/token-usage.mjs";
 
 const STOP_REASON = {
   stop: "end_turn",
@@ -54,11 +55,11 @@ export class StreamTranslator {
     // has been opened but not yet closed.
     this.toolBlocks = new Map();
     this.stopReason = "end_turn";
-    this.usage = { input_tokens: 0, output_tokens: 0 };
+    this.usage = null;
     // Per-attempt usage, kept field-wise (a chunk that omits a field keeps the
     // last value seen in this attempt) and then added onto carriedUsage.
-    this.segmentUsage = { input_tokens: 0, output_tokens: 0 };
-    this.carriedUsage = { input_tokens: 0, output_tokens: 0 };
+    this.segmentUsage = null;
+    this.carriedUsage = null;
     this.finished = false;
   }
 
@@ -66,8 +67,8 @@ export class StreamTranslator {
   // open on the client's side, so message_start must not repeat, and the
   // tokens already reported become the baseline for the continued segment.
   markContinuing() {
-    this.carriedUsage = { ...this.usage };
-    this.segmentUsage = { input_tokens: 0, output_tokens: 0 };
+    this.carriedUsage = this.usage;
+    this.segmentUsage = null;
   }
 
   // Emitted once, lazily, so upstream usage/id is available if it arrived.
@@ -84,29 +85,19 @@ export class StreamTranslator {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: this.usage,
+        usage: chatUsageToAnthropic(this.usage),
       },
     });
   }
 
   // Translate one parsed OpenAI chunk into zero or more Anthropic SSE events.
   chunk(parsed) {
-    let out = this.start(parsed);
-
     const usage = parsed?.usage;
     if (usage) {
-      this.segmentUsage = {
-        input_tokens: usage.prompt_tokens ?? this.segmentUsage.input_tokens,
-        output_tokens: usage.completion_tokens ?? this.segmentUsage.output_tokens,
-      };
-      // A resumed segment reports only its own tokens; the client must see the
-      // whole turn's total, so every segment adds onto the carried baseline.
-      this.usage = {
-        input_tokens: this.carriedUsage.input_tokens + this.segmentUsage.input_tokens,
-        output_tokens: this.carriedUsage.output_tokens + this.segmentUsage.output_tokens,
-      };
+      this.segmentUsage = mergeChatUsage(this.segmentUsage, usage);
+      this.usage = mergeChatUsage(this.carriedUsage, this.segmentUsage, { continuation: true });
     }
-
+    let out = this.start(parsed);
     const choice = parsed?.choices?.[0];
     if (!choice) return out;
 
@@ -239,7 +230,7 @@ export class StreamTranslator {
     out += sseEvent("message_delta", {
       type: "message_delta",
       delta: { stop_reason: this.stopReason, stop_sequence: null },
-      usage: { output_tokens: this.usage.output_tokens },
+      usage: chatUsageToAnthropic(this.usage),
     });
     out += sseEvent("message_stop", { type: "message_stop" });
     return out;

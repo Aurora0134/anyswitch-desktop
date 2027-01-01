@@ -6,9 +6,30 @@ function toolKey(namespace, name, kind) {
   return JSON.stringify([namespace, name, kind === "tool_search"]);
 }
 
+// Responses Lite carries declarations in the input prefix instead of tools.
+// Both directions need the same declaration order for namespace aliases.
+function toolDeclarations(request, input) {
+  const declared = [];
+  function collect(tools, path) {
+    if (!Array.isArray(tools)) return;
+    for (const [index, tool] of tools.entries()) {
+      if (tool?.type === "tool_search" && (tool.execution ?? "server") === "server") {
+        throw new ResponsesRequestError("Chat cannot execute server tool_search. Use client execution instead.", `${path}[${index}].execution`);
+      }
+      declared.push(tool);
+    }
+  }
+  collect(request.tools, "tools");
+  for (const [index, item] of input.entries()) {
+    if (item?.type === "additional_tools") collect(item.tools, `input[${index}].tools`);
+  }
+  return declared;
+}
+
 function toolEntries(request) {
   const entries = new Map();
-  const declared = Array.isArray(request.tools) ? request.tools : [];
+  const input = Array.isArray(request.input) ? request.input : [request.input];
+  const declared = toolDeclarations(request, input);
   const canSearch = declared.some(tool => tool?.type === "tool_search" && tool.execution === "client");
   function add(tool, group, discovered) {
     if (tool?.type === "namespace") {
@@ -26,7 +47,7 @@ function toolEntries(request) {
       kind = "function";
     } else if (tool?.type === "tool_search" && tool.execution === "client") {
       kind = name = "tool_search";
-    } else if (["custom", "web_search", "local_shell", "computer_use"].includes(tool?.type)) {
+    } else if (["custom", "local_shell", "computer_use"].includes(tool?.type)) {
       if (!namespace && !name) name = tool.type;
     } else {
       return;
@@ -49,7 +70,6 @@ function toolEntries(request) {
     entries.set(key, { tool, namespace, name, kind, deferred, groupDescription: group?.description });
   }
   for (const tool of declared) add(tool, null, false);
-  const input = Array.isArray(request.input) ? request.input : [request.input];
   for (const item of input) {
     if (item?.type !== "tool_search_output" || !Array.isArray(item.tools)) continue;
     for (const tool of item.tools) add(tool, null, true);
@@ -60,7 +80,11 @@ function toolEntries(request) {
     const selected = entries.get(toolKey(choice.namespace, choice.name, choice.kind));
     if (selected) selected.deferred = false;
   }
-  return [...entries.values()].filter(entry => !entry.deferred);
+  const active = [...entries.values()].filter(entry => !entry.deferred);
+  if (!active.length && request.tool_choice === "required" && declared.some(hostedWebSearch)) {
+    throw new ResponsesRequestError("Chat cannot execute hosted web_search.", "tool_choice");
+  }
+  return active;
 }
 
 // Reserve literal function names first, regardless of declaration order. The
@@ -109,12 +133,6 @@ function chatTool({ tool, kind, flatName, namespace, groupDescription }) {
 }
 
 export function prepareResponseTools(body) {
-  if (Array.isArray(body.tools)) {
-    const server = body.tools.findIndex(tool => tool?.type === "tool_search" && (tool.execution ?? "server") === "server");
-    if (server >= 0) {
-      throw new ResponsesRequestError("Chat cannot execute server tool_search. Use client execution instead.", `tools[${server}].execution`);
-    }
-  }
   const { entries, lookup } = toolMap(body);
   // Server-executed searches can omit call_id on both history items.
   const pendingSearches = [];
@@ -264,6 +282,10 @@ function allowedTools(choice) {
   return choice?.type === "allowed_tools" && Array.isArray(choice.tools) ? choice.tools : null;
 }
 
+function hostedWebSearch(tool) {
+  return tool?.type === "web_search" || tool?.type === "web_search_preview";
+}
+
 function choiceTarget(choice) {
   if (choice?.type === "tool_search") return { namespace: "", name: "tool_search", kind: "tool_search" };
   if (choice?.type !== "function" && choice?.type !== "custom") return null;
@@ -278,7 +300,13 @@ export function responsesToolChoiceToChat(toolChoice, lookup = flatToolName) {
     if (!target) return choice ?? undefined;
     return { type: "function", function: { name: lookup(target.namespace, target.name, target.kind) } };
   }
-  const allowed = allowedTools(toolChoice);
+  // Hosted search runs on the Responses server, not as a client tool. Keep
+  // any allowed client tools, never widen an empty allowlist to 'auto'.
+  const allowed = allowedTools(toolChoice)?.filter(tool => !hostedWebSearch(tool));
+  if (hostedWebSearch(toolChoice) || (allowed?.length === 0 && toolChoice.mode === "required")) {
+    throw new ResponsesRequestError("Chat cannot execute hosted web_search.", "tool_choice");
+  }
+  if (allowed?.length === 0) return "none";
   if (allowed) return { type: "allowed_tools", allowed_tools: { mode: toolChoice.mode, tools: allowed.map(convert) } };
   return convert(toolChoice);
 }

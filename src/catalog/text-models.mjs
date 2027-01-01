@@ -1,3 +1,5 @@
+import { rejectionDiagnostics } from "../shared/request-rejection.mjs";
+
 // Hub-owned text-only model knowledge (not an endpoint catalog).
 // Pure functions only. No IO, no DPAPI, no network.
 //
@@ -144,27 +146,6 @@ const UNSUPPORTED_WORDS = [
   "unable to process",
 ];
 
-// The upstream's own words: a JSON error body contributes its message field
-// (error.message / message / detail / a string error), anything else is
-// searched as raw text so a schema dump naming `image_url` still matches.
-function errorTextOf(rawText) {
-  const text = typeof rawText === "string" ? rawText : "";
-  if (text.length === 0) return "";
-  try {
-    const value = JSON.parse(text);
-    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      const candidates = [value.error?.message, value.message, value.detail, value.error];
-      for (const candidate of candidates) {
-        if (typeof candidate === "string" && candidate.length > 0) return candidate;
-      }
-      return JSON.stringify(value);
-    }
-  } catch {
-    /* not JSON: search the raw text */
-  }
-  return text;
-}
-
 /**
  * Whether an upstream error says this model only accepts text.
  *
@@ -176,9 +157,11 @@ function errorTextOf(rawText) {
  */
 export function looksLikeTextOnlyRejection(status, responseText) {
   if (!REJECTION_STATUSES.has(status)) return false;
-  const message = errorTextOf(responseText).toLowerCase();
-  if (message.length === 0) return false;
-  if (TEXT_ONLY_SELF_EVIDENT.some((hint) => message.includes(hint))) return true;
-  if (!IMAGE_MENTION_WORDS.some((word) => message.includes(word))) return false;
-  return UNSUPPORTED_WORDS.some((hint) => message.includes(hint));
+  return rejectionDiagnostics(responseText).some(({ message, param }) => {
+    const text = message.toLowerCase();
+    if (TEXT_ONLY_SELF_EVIDENT.some(hint => text.includes(hint))) return true;
+    if (param && !/image|vision|modal|media|attachment|content|messages|input|variant|model/i.test(param)) return false;
+    return IMAGE_MENTION_WORDS.some(word => text.includes(word))
+      && UNSUPPORTED_WORDS.some(hint => text.includes(hint));
+  });
 }

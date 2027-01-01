@@ -56,15 +56,17 @@ export function fallbackModalities(modelId) {
   };
 }
 
+// Codex and aliases that point to Astra share this fallback. Other endpoint
+// writers keep their own default when the store supplies no modalities.
+export function knownAudioInput(modelId) {
+  return modelId === "gpt-6.3-astra" ? ["text", "image", "audio"] : null;
+}
+
 export function modalitiesFromStoreModel(model, modelId) {
   const fallback = fallbackModalities(modelId);
-  const input =
-    model && Array.isArray(model.inputModalities) && model.inputModalities.length > 0
-      ? [...model.inputModalities]
-      : fallback.input;
-  const output =
-    model && Array.isArray(model.outputModalities) && model.outputModalities.length > 0
-      ? [...model.outputModalities]
-      : fallback.output;
+  // Only derived entries can have an empty intersection. A fallback here
+  // would reintroduce capabilities a member explicitly lacks.
+  const input = Array.isArray(model?.inputModalities) ? [...model.inputModalities] : fallback.input;
+  const output = Array.isArray(model?.outputModalities) ? [...model.outputModalities] : fallback.output;
   return { input, output };
 }

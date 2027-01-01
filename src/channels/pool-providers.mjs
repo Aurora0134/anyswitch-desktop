@@ -12,9 +12,9 @@
 //
 // Rules of the visible view:
 //   1. A pool surfaces as ONE channel whose id is the pool id. Its model list
-//      is the union of the members' models in pool member order — the first
-//      member to offer a model id also wins its metadata (displayName,
-//      contextWindow, ...). Merge modules point it at /openai/<poolId>/v1
+//      is the union of the members' models in pool member order. Keep the first
+//      display name but advertise only capabilities shared by routable members.
+//      Merge modules point it at /openai/<poolId>/v1
 //      exactly like a provider channel (pool-aware routing lives relay-side).
 //   2. Providers that are pool members are ABSORBED: they never surface as
 //      their own channel, whatever their id. A pool id may equal one of its
@@ -38,6 +38,7 @@
 // standalone channels are named.
 
 import { poolModelsUnion } from "./pool-routing.mjs";
+import { catalogTargets, commonModel } from "./model-capabilities.mjs";
 
 export function poolMemberIdSet(store) {
   const memberIds = new Set();
@@ -52,10 +53,11 @@ export function derivePoolPseudoProviders(store) {
   const pseudo = {};
   for (const [poolId, pool] of Object.entries(pools)) {
     const union = poolModelsUnion(store, pool);
-    // Clone so consumers can never mutate back into a loaded store object.
+    // Rebuild model metadata so consumers never mutate a loaded store.
     const models = {};
     for (const [modelId, model] of Object.entries(union)) {
-      models[modelId] = structuredClone(model);
+      const targets = catalogTargets(store, [{ node: poolId, model: modelId }]);
+      models[modelId] = commonModel(model?.displayName ?? modelId, targets);
     }
     // A pool whose members currently expose no models produces no channel,
     // matching how model-less providers are skipped by extractManagedProviders.

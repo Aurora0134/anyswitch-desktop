@@ -36,6 +36,7 @@
 // that wrote machine state into it would race the UI; losing one flag on restart
 // costs one retried request.
 
+import { rejectionDiagnostics } from "../shared/request-rejection.mjs";
 import {
   EFFORT_LEVELS_ORDER,
   getEffortCatalog,
@@ -50,21 +51,14 @@ import { loadSettings, defaultSettingsPath } from "../relay/relay-settings.mjs";
 export const EFFORT_REQUEST_FIELD = "reasoning_effort";
 const REJECTION_STATUSES = new Set([400, 422]);
 
-/**
- * Whether an upstream error names the thinking-depth parameter.
- *
- * Deliberately narrow on the status side (only the two "your request body is
- * wrong" codes) and wide on the wording side: gateways phrase the same
- * rejection as `Unsupported parameter: 'reasoning_effort'`, `unknown field
- * effort`, or a bare mention of the parameter inside a schema dump.
- */
+// A false positive also disables injection for future calls on this channel.
 export function looksLikeEffortRejection(status, responseText) {
   if (!REJECTION_STATUSES.has(status)) return false;
-  const text = typeof responseText === "string" ? responseText : "";
-  if (text.length === 0) return false;
-  if (/reasoning[_\s-]*effort/i.test(text)) return true;
-  return /\beffort\b/i.test(text)
-    && /(unsupported|unknown|unrecognized|unrecognised|invalid|unexpected|not allowed|not supported|extra field)/i.test(text);
+  return rejectionDiagnostics(responseText).some(({ param, message, code }) => {
+    if (param) return /^(?:reasoning[._-])?effort$/i.test(param);
+    return /\breasoning[_\s-]*effort\b/i.test(message)
+      && /unsupported|unknown|invalid|unexpected|not allowed|not supported|extra field/i.test(message + " " + code);
+  });
 }
 
 /**
@@ -190,7 +184,7 @@ export function createEffortInjector({
    */
   function inject({ providerId, body, clientEffort = null, model = null, provider = null }) {
     if (body === null || typeof body !== "object" || Array.isArray(body)) return { body, injected: null };
-    if (!enabled()) return { body, injected: null };
+    if (!enabled() || model?.supportsReasoning === false) return { body, injected: null };
     if (EFFORT_REQUEST_FIELD in body) return { body, injected: null };
     if (rejectedChannels.has(providerId)) return { body, injected: null };
     if (clientEffort?.stated) {

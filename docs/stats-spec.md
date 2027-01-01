@@ -7,7 +7,9 @@
 
 ## 1. 数据口径（每卡的来源 / 时间窗 / 单位）
 
-中继按请求记录缓存命中的输入 token。Chat Completions 取 `prompt_tokens_details.cached_tokens`，原生 Responses 取 `input_tokens_details.cached_tokens`。两者均已包含在输入总量内，不重复累加。见 `src/agents/agent-metrics.mjs` 的 `extractCachedTokens`。
+中继按请求记录输入总量、输出量和缓存命中量。Chat Completions 的 `prompt_tokens` 与 Responses 的 `input_tokens` 已含缓存读写。Anthropic Messages 的 `input_tokens` 只含未缓存输入，结算时加回 `cache_read_input_tokens` 与 `cache_creation_input_tokens`。缓存命中率仅以读取量为分子，写入只计入分母。
+
+`src/shared/token-usage.mjs` 的 `tokenUsage` 优先读取 `prompt_tokens_details.cached_tokens` 和 `input_tokens_details.cached_tokens`，兼容 `prompt_cache_hit_tokens`、`cache_read_input_tokens`、`cached_tokens` 与 `cached_input_tokens`。同一计数的别名取首个有效正值，忽略占位零，不重复相加。流式请求由 `mergeChatUsage` 逐字段采用同一段的最新值，缺省字段沿用已报值。断流续接时按段累加输入、输出与缓存读写，重试中已丢弃的生成不计入成功请求的用量。
 
 统计页合并中继日志与客户端会话用量。两者都保存在用户数据目录的 `usage/` 下，查询范围为含今天的 90 个本地自然日。中继继续按日写入 `requests-YYYY-MM-DD.jsonl` 和 `sessions-YYYY-MM-DD.jsonl`。面板在独立工作线程中维护 `session-usage.sqlite`，为统计页提供去重后的会话用量。虚拟终端可按当前会话补充本地指标。看板按 Agent 汇总本次运行的直连用量，与中继共用会话行、模型胶囊和全局汇总。直连会话行保留最近 5 分钟有记录的会话，较早的记录和缺少会话标识的记录仍计入全局汇总。四项指标只使用有对应测量的样本，不把轮次耗时当作逐请求耗时。状态检测、在途请求、重试和模型路由只使用中继数据。
 

@@ -2,6 +2,7 @@
 // All adapters emit inclusive input tokens, with cache hits as a subset.
 import { createHash } from "node:crypto";
 import { parseTimestampMs } from "../session-scan.mjs";
+import { tokenUsage } from "../../shared/token-usage.mjs";
 
 export const ACTIVITY_TTL = 5 * 60_000;
 
@@ -38,8 +39,9 @@ function tokens(input, output, read, write, fresh = true, total) {
   return { prompt, completion, cached: read == null ? null : Math.min(prompt, cached) };
 }
 
-function codexTokens(u) {
-  return tokens(u.input_tokens, u.output_tokens, u.cached_input_tokens, u.cache_write_input_tokens, false, u.total_tokens);
+function wireTokens(usage, fresh = false) {
+  const { prompt, completion, cached, written } = tokenUsage(usage);
+  return tokens(prompt, completion, cached, written, fresh, usage.total_tokens);
 }
 
 function millis(value) {
@@ -145,7 +147,7 @@ function codex(record, state, put, annotate) {
     // progress on its turn even if its start was already consumed.
     trackTurn(state, timestamp, !state.activity && !!p.turn_id, false, p.turn_id);
     if (state.activity && p.thread_id) state.activity.session = digest(p.thread_id);
-    const usage = codexTokens(p.usage);
+    const usage = wireTokens(p.usage);
     state.pending = digest(usage.prompt, usage.completion);
     if (state.forkTime && ts < state.forkTime) return;
     const model = label(p.model) ?? state.model;
@@ -157,7 +159,7 @@ function codex(record, state, put, annotate) {
   if (type !== "event_msg" || p.type !== "token_count" || !p.info) return;
   const { last_token_usage: last, total_token_usage: total } = p.info;
   const prev = state.total;
-  if (total) state.total = codexTokens(total);
+  if (total) state.total = wireTokens(total);
   // The same cumulative snapshot can be re-emitted with new rate limits or
   // an added last_token_usage. Only actual counter changes advance usage.
   const signature = total ? digest(state.total) : digest(ts, last);
@@ -165,7 +167,7 @@ function codex(record, state, put, annotate) {
   state.pending = null;
   if (signature === state.signature) return;
   state.signature = signature;
-  let usage = last && codexTokens(last);
+  let usage = last && wireTokens(last);
   if (!usage && total) {
     const current = state.total;
     if (paired || (!prev && state.forkTime)) return;
@@ -256,7 +258,7 @@ export function parseUsage(agent, r, state, emit, annotate) {
       timing.durationMs ??= elapsed(start, end);
       if (timing.durationMs != null) timing.endAt = end;
       const rid = put(m.id || r.requestId || r.uuid, r.timestamp, m.model,
-        tokens(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens), r.sessionId, timing);
+        wireTokens(u, true), r.sessionId, timing);
       state.turn = { rid, id: r.sessionId && digest(r.sessionId) };
       break;
     }
@@ -274,11 +276,11 @@ export function parseUsage(agent, r, state, emit, annotate) {
       const data = r.providerData;
       const u = data?.rawUsage;
       if (!u || !["message", "function_call"].includes(r.type) || r.role === "user") return;
-      const cacheFields = [u.prompt_tokens_details?.cached_tokens, u.prompt_cache_hit_tokens, u.cache_read_input_tokens, u.cached_tokens];
-      const cached = cacheFields.find(n => n > 0) ?? cacheFields.find(n => n === 0);
+      // WorkBuddy stores raw usage from both Messages and Responses.
+      const fresh = u.prompt_tokens == null && u.input_tokens_details == null
+        && (u.cache_read_input_tokens != null || u.cache_creation_input_tokens != null);
       put(r.id || data.messageId, r.timestamp, data.model || data.requestModelId,
-        tokens(u.prompt_tokens ?? u.input_tokens, u.completion_tokens ?? u.output_tokens,
-          cached, u.cache_creation_input_tokens, u.prompt_tokens == null, u.total_tokens), r.sessionId, responseTiming(data));
+        wireTokens(u, fresh), r.sessionId, responseTiming(data));
       break;
     }
     case "dsh": {

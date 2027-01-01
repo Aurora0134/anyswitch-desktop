@@ -134,7 +134,7 @@ function requireTarget(agentId) {
 // direct，launcher 拉起时改写成实例值、退出恢复——pi-merge-models.mjs），头照
 // 发——但 relay 侧把 pi 归进 socket override 集合（late-socket-instance.mjs），
 // 头值被忽略、身份以连接属主进程归一，随机标签不再拆出第二行。codex 不在列：它的实例身份正源是
-// prompt_cache_key 的会话 id（GUI 多会话复用一个引擎进程，进程粒度根本不成立），
+// 线程或会话 id（旧客户端回落到 prompt_cache_key，GUI 多会话复用一个引擎进程），
 // 标签只是该源缺失时的防撞车兜底，且 codex 不出进程占位行、拆不出第二行。
 const TERMINAL_INSTANCE_ID_FROM_SOCKET = new Set(["kimi", "grok", "opencode", "workbuddy"]);
 

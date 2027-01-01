@@ -516,13 +516,13 @@ export function createOpenAIHandler(deps) {
     // may validate cache affinity, effort, summary, images and system position
     // in any order.
     // Never replay a rejected field or relax the requested output schema.
-    while (!native && !upstream.ok && [400, 415, 422].includes(upstream.status)) {
-      const effort = EFFORT_REQUEST_FIELD in outboundBody;
-      const images = requestHasImages(outboundBody) && imageFallbackGate();
-      const translated = outboundBody[FROM_RESPONSES] && upstream.status !== 415;
-      if (!effort && !images && !translated) break;
+    while (!upstream.ok && [400, 415, 422].includes(upstream.status)) {
+      const effort = !native && EFFORT_REQUEST_FIELD in outboundBody;
+      const images = !native && requestHasImages(outboundBody) && imageFallbackGate();
+      const responses = upstream.status !== 415 && (outboundBody[FROM_RESPONSES] || (native && outboundBody.prompt_cache_key));
+      if (!effort && !images && !responses) break;
       const detail = await readResponseText(upstream);
-      let retry = translated ? responsesFallback(outboundBody, detail, logger) : null;
+      let retry = responses ? responsesFallback(outboundBody, detail, logger) : null;
       if (!retry && effort && looksLikeEffortRejection(upstream.status, detail)) {
         efforts.noteRejected(providerId);
         retry = efforts.withoutEffort(outboundBody);

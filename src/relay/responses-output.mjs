@@ -1,6 +1,7 @@
 import { isPlainObject, nonEmptyString, responsesArgumentsToChat } from "./responses-common.mjs";
 import { normalizeContext, responseToolTarget, responseToolCallItem } from "./responses-tools.mjs";
 import { sseEvent, REASONING_FIELDS } from "./stream.mjs";
+import { mergeChatUsage, setResponsesCacheDetails, tokenUsage } from "../shared/token-usage.mjs";
 
 const THINK_OPEN = "<think>";
 const THINK_CLOSE = "</think>";
@@ -33,17 +34,14 @@ function serverResponseId(ctx) {
 
 export function chatUsageToResponsesUsage(usage) {
   if (!isPlainObject(usage)) return defaultResponsesUsage();
-  const cachedTokens = num(usage.prompt_tokens_details?.cached_tokens)
-    ?? num(usage.input_tokens_details?.cached_tokens)
-    ?? num(usage.cache_read_input_tokens)
-    ?? 0;
+  const counts = tokenUsage(usage);
   // Cached tokens are a subset of the input, not a third token category.
-  const inputTokens = num(usage.prompt_tokens) ?? num(usage.input_tokens) ?? 0;
-  const outputTokens = num(usage.completion_tokens) ?? num(usage.output_tokens) ?? 0;
+  const inputTokens = counts.prompt ?? 0;
+  const outputTokens = counts.completion ?? 0;
   const totalTokens = inputTokens + outputTokens || num(usage.total_tokens) || 0;
 
   const result = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens };
-  if (cachedTokens > 0) result.input_tokens_details = { cached_tokens: cachedTokens };
+  setResponsesCacheDetails(result, counts);
   // codex parses output_tokens_details.reasoning_tokens as a required field;
   // upstreams omit the key (or the whole details object) when a response had
   // no reasoning, which fails response.completed parsing outright.
@@ -52,25 +50,6 @@ export function chatUsageToResponsesUsage(usage) {
   details.reasoning_tokens ??= 0;
   result.output_tokens_details = details;
   return result;
-}
-
-// Add a continued segment's tokens onto the baseline already reported. Used
-// only by the resume path: one logical response may be generated in several
-// upstream segments, and the client must see their sum, not the last one.
-function addResponsesUsage(base, segment) {
-  const sum = {
-    input_tokens: (base.input_tokens ?? 0) + (segment.input_tokens ?? 0),
-    output_tokens: (base.output_tokens ?? 0) + (segment.output_tokens ?? 0),
-    total_tokens: (base.total_tokens ?? 0) + (segment.total_tokens ?? 0),
-  };
-  const baseCached = base.input_tokens_details?.cached_tokens ?? 0;
-  const segCached = segment.input_tokens_details?.cached_tokens ?? 0;
-  if (baseCached + segCached > 0) sum.input_tokens_details = { cached_tokens: baseCached + segCached };
-  sum.output_tokens_details = {
-    reasoning_tokens:
-      (base.output_tokens_details?.reasoning_tokens ?? 0) + (segment.output_tokens_details?.reasoning_tokens ?? 0),
-  };
-  return sum;
 }
 
 function defaultResponsesUsage() {
@@ -256,6 +235,7 @@ export class ResponsesSseTranslator {
     this.priorTools = [];
     this.outputItems = []; // [outputIndex, item]
     this.latestUsage = null;
+    this.segmentUsage = null;
     // Token baseline carried in from the segments already reported: a resume
     // is the same logical response, so the client sees the turn's total.
     this.carriedUsage = null;
@@ -270,6 +250,7 @@ export class ResponsesSseTranslator {
   // not repeat, and the previously reported tokens become the baseline.
   markContinuing() {
     this.carriedUsage = this.latestUsage;
+    this.segmentUsage = null;
     // Chat tool indices restart at zero, but output indices span the response.
     for (const state of this.tools.values()) {
       state.incomplete = !!incompleteReason(this.finishReason) || !state.name;
@@ -315,8 +296,8 @@ export class ResponsesSseTranslator {
     }
 
     if (isPlainObject(parsed?.usage)) {
-      const segment = chatUsageToResponsesUsage(parsed.usage);
-      this.latestUsage = this.carriedUsage === null ? segment : addResponsesUsage(this.carriedUsage, segment);
+      this.segmentUsage = mergeChatUsage(this.segmentUsage, parsed.usage);
+      this.latestUsage = mergeChatUsage(this.carriedUsage, this.segmentUsage, { continuation: true });
     }
 
     const choice = Array.isArray(parsed?.choices) ? parsed.choices[0] : null;
@@ -601,7 +582,7 @@ export class ResponsesSseTranslator {
       status,
       model: this.model,
       output,
-      usage: this.latestUsage ?? defaultResponsesUsage(),
+      usage: chatUsageToResponsesUsage(this.latestUsage),
     };
   }
 

@@ -1,6 +1,7 @@
 import { exceedsStringBudget, isPlainObject, upstreamPromptCacheKey, ResponsesRequestError } from "./responses-common.mjs";
 import { DownstreamClosed, readStream, writeStream } from "./stream-flow.mjs";
 import { sseEvent } from "./stream.mjs";
+import { setResponsesCacheDetails, tokenUsage } from "../shared/token-usage.mjs";
 
 // The marker survives pool/mapping model replacement but cannot be set by JSON.
 export const NATIVE_RESPONSES = Symbol("native audio Responses");
@@ -12,7 +13,9 @@ function audioPart(part, param) {
   if (typeof url !== "string" || !/^data:audio\/[\w.+-]+;base64,[a-zA-Z0-9+/]+={0,2}$/i.test(url)) {
     throw new ResponsesRequestError("Expected inline base64 audio.", param);
   }
-  return { type: "input_audio", audio_url: url };
+  const audio = { type: "input_audio", audio_url: url };
+  if (part.prompt_cache_breakpoint) audio.prompt_cache_breakpoint = part.prompt_cache_breakpoint;
+  return audio;
 }
 
 export function audioRequest(request) {
@@ -36,7 +39,8 @@ export function audioRequest(request) {
   const promptCacheKey = upstreamPromptCacheKey(request.prompt_cache_key);
   if (promptCacheKey !== null) body.prompt_cache_key = promptCacheKey;
   for (const key of ["model", "instructions", "tools", "tool_choice", "parallel_tool_calls",
-    "reasoning", "include", "text", "max_output_tokens", "temperature", "top_p", "service_tier"]) {
+    "reasoning", "include", "text", "max_output_tokens", "temperature", "top_p", "service_tier",
+    "prompt_cache_options", "prompt_cache_retention"]) {
     if (request[key] !== undefined) body[key] = request[key];
   }
   return body;
@@ -116,6 +120,7 @@ export async function pipeNativeResponses(res, stream, ctx, { tracker, abortCont
         const event = JSON.parse(data);
         if (typeof event.type !== "string" || !/^response\.[a-z0-9_.]+$/.test(event.type) || event.type === "response.failed") throw new Error("Invalid response");
         const response = event.response;
+        if (isPlainObject(response?.usage)) setResponsesCacheDetails(response.usage, tokenUsage(response.usage));
         id ??= response?.id;
         if (response && id) response.id = id;
         if (event.response_id && id) event.response_id = id;

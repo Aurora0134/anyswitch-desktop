@@ -375,19 +375,19 @@ export function logChainDemote(logger, endpointId, hopIndex, nodes) {
 //   channel -> { kind: "channel", providerId, model }; the bound model is NOT
 //              checked against the channel's catalog (see the header note)
 //   unknown, disabled or pool with no eligible member -> null
-export function expandChainNode(store, entry) {
+export function expandChainNode(store, entry, { includeDisabled = false } = {}) {
   const nodeId = entry?.node;
   const model = entry?.model;
 
   const pool = resolvePool(store, nodeId);
   if (pool) {
-    const memberIds = poolMembersWithModel(store, pool, model).map((candidate) => candidate.memberId);
+    const memberIds = poolMembersWithModel(store, pool, model, { includeDisabled }).map((candidate) => candidate.memberId);
     if (!memberIds.length) return null;
     return { kind: "pool", poolId: nodeId, memberIds, model };
   }
 
   const provider = store?.providers?.[nodeId];
-  if (provider && !provider.disabled) {
+  if (provider && (includeDisabled || !provider.disabled)) {
     return { kind: "channel", providerId: nodeId, model };
   }
 

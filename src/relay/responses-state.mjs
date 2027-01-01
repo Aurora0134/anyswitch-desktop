@@ -94,10 +94,12 @@ export class ResponsesState {
     return { ...body, input };
   }
 
-  prepare(body, { presented, route, agent, instance, compact }) {
+  prepare(body, { presented, route, agent, instance, thread, compact }) {
     const referenced = body.previous_response_id != null || itemsOf(body.input).some(item => item?.type === "item_reference");
     if (!referenced && body.store === false) return { request: body };
-    const scope = createHash("sha256").update(JSON.stringify([presented, route, body.model, agent, instance, body.prompt_cache_key])).digest("hex");
+    const scope = createHash("sha256").update(JSON.stringify([
+      presented, route, body.model, agent, instance, thread, thread == null ? body.prompt_cache_key : null,
+    ])).digest("hex");
     const request = referenced ? this.resolve(body, scope, compact) : body;
     const ctx = { request };
     if (body.store !== false) {

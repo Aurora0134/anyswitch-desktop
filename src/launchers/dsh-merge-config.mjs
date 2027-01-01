@@ -71,11 +71,12 @@ export function resolveModelReasoningLevels(model, provider, knowledge, catalog 
   if (model?.supportsReasoning === false) {
     return { exempt: true, levels: null, wireValues: null, thinkingFormat: null, origin: null };
   }
-  if (Array.isArray(model?.reasoningEffortLevels) && model.reasoningEffortLevels.length > 0) {
-    return { exempt: false, levels: model.reasoningEffortLevels, wireValues: null, thinkingFormat: null, origin: "store" };
-  }
-  if (Array.isArray(provider?.reasoningVariants) && provider.reasoningVariants.length > 0) {
-    return { exempt: false, levels: provider.reasoningVariants, wireValues: null, thinkingFormat: null, origin: "provider" };
+  const declared = model?.reasoningEffortLevels?.length ? model.reasoningEffortLevels : provider?.reasoningVariants;
+  if (Array.isArray(declared) && declared.length > 0) {
+    // Mapped models can inherit richer vocabularies than DSH accepts.
+    const levels = intersectEffortVocabulary(declared, "dsh");
+    const origin = declared === model?.reasoningEffortLevels ? "store" : "provider";
+    return { exempt: !levels.length, levels, wireValues: null, thinkingFormat: null, origin };
   }
   // Tier 4: the pi-ai knowledge base entry for this model id — the same
   // database DSH's own dispatch reads, so wire spellings match exactly.

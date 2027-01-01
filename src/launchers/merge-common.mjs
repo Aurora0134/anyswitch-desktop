@@ -7,6 +7,8 @@
 // (fail-open) rather than failing the merge.
 //
 import { activeMappings } from "../channels/model-routing.mjs";
+import { catalogTargets, commonModel } from "../channels/model-capabilities.mjs";
+import { getEffortCatalog } from "../catalog/effort-catalog.mjs";
 
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -41,11 +43,13 @@ export const ANYSWITCH_CHANNEL_NAME = "Anyswitch";
 export function deriveAnyswitchChannel(store) {
   const mappings = activeMappings(store);
   if (!mappings.length) return null;
+  const catalog = getEffortCatalog();
   return {
     aggregatePlaceholder: true,
     channelName: ANYSWITCH_CHANNEL_NAME,
     baseUrlSegment: mappings[0].chain[0].node,
-    models: Object.fromEntries(mappings.map(({ name }) => [name, { displayName: name }])),
+    models: Object.fromEntries(mappings.map((mapping) =>
+      [mapping.name, commonModel(mapping.name, catalogTargets(store, mapping.chain), catalog)])),
   };
 }
 

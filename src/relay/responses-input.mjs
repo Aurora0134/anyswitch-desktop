@@ -47,7 +47,9 @@ function prepareItem(item, index) {
     if (!tool && item.role && item.role !== "user") {
       throw new ResponsesRequestError("Chat supports file inputs only on user messages and tool results.", param);
     }
-    return filePart(part, param);
+    const converted = filePart(part, param);
+    if (part.prompt_cache_breakpoint) converted.prompt_cache_breakpoint = part.prompt_cache_breakpoint;
+    return converted;
   });
   return { ...item, [key]: converted };
 }

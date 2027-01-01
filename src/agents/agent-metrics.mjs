@@ -28,6 +28,7 @@ import {
 } from "./claude-session-registry.mjs";
 // Ignore the placeholder that older relays sent before choosing a node.
 import { AUTO_MODEL } from "../channels/chain-routing.mjs";
+import { tokenUsage } from "../shared/token-usage.mjs";
 
 export const TTFT_THRESHOLDS = Object.freeze({
   GREEN_MAX_MS: 5000,
@@ -437,9 +438,8 @@ function workbuddySessionRowTitle(instId, sessionById) {
 // custom-tagged instances linger on the panel.
 const INSTANCE_IDLE_TTL_MS = 10 * 60 * 1000;
 
-// codex session rows (ids "codex-sess-<prompt_cache_key>", derived upstream
-// from the Responses request body's prompt_cache_key — the codex session id,
-// identical for the GUI and the CLI) declare no owning PID: every GUI
+// Codex session rows ("codex-sess-<thread id>", falling back to session id
+// or the legacy cache key) declare no owning PID: every GUI
 // conversation shares one app-server engine process and the CLI exits per
 // session, so process liveness cannot arbitrate them. They clear on the
 // first of two conditions: the whole codex process family is gone
@@ -7390,31 +7390,11 @@ export function createAgentMetricsCollector(options = {}) {
 // 上报快照的端点归属。
 // ---------------------------------------------------------------------------
 
-function extractCachedTokens(usage) {
-  if (!usage || typeof usage !== "object") return 0;
-  return Number(
-    usage.prompt_tokens_details?.cached_tokens ??
-      usage.input_tokens_details?.cached_tokens ??
-      usage.prompt_cache_hit_tokens ??
-      usage.cache_read_input_tokens ??
-      usage.cached_tokens ??
-      0,
-  ) || 0;
-}
-
-// usage 归一：OpenAI 形状（prompt_tokens/completion_tokens）与 Anthropic 形状
-// （input_tokens/output_tokens/cache_read_input_tokens）都能提出
-// {prompt, completion, cached}。上游两种形状都会原样到达记账口（stream-pipe
-// 的 Anthropic 上行、OpenAI 透传、会话 reporter），只认一种形状会让另一条
-// 渠道的 token 恒记 0。session reporter 的记账口直接调用本函数，两条路径
-// 共用同一份形状归一。
+// Chat and Responses include cache in the input total. Anthropic replies
+// are converted to inclusive counts by the relay before settlement.
 function normalizeUsageTokens(usage) {
-  if (!usage || typeof usage !== "object") return { prompt: 0, completion: 0, cached: 0 };
-  return {
-    prompt: Number(usage.prompt_tokens ?? usage.input_tokens) || 0,
-    completion: Number(usage.completion_tokens ?? usage.output_tokens) || 0,
-    cached: extractCachedTokens(usage),
-  };
+  const { prompt, completion, cached } = tokenUsage(usage);
+  return { prompt: prompt ?? 0, completion: completion ?? 0, cached: cached ?? 0 };
 }
 
 export function createSessionReporter({ token = null, reportUrl, journal = null, nowFn = Date.now, fetchFn = fetch, agentId = "claude", heartbeatIntervalMs = SESSION_REPORTER_HEARTBEAT_MS, logger = null }) {
@@ -7718,7 +7698,7 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
   // success rate on the 状态检测 card. Attempts carry no TTFT (they never
   // produced a first token) and zero latency, exactly like the resident side.
   function recordRetryCtx(ctx, { reason, attempt, maxRetries, usage, memberId } = {}) {
-    const u = usage && typeof usage === "object" ? usage : {};
+    const { prompt, cached } = normalizeUsageTokens(usage);
     const attr = resolvedAttributeFor(ctx, memberId ?? null);
     // 在途退避重试瞬态（与常驻聚合 tracker 的 markRetrying 同口径）：置位直到
     // 首个真内容落地或请求终结，快照据此刻画「重试中」。
@@ -7734,8 +7714,8 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
       model: attr?.model || ctx?.meta?.model || null,
       ok: false,
       latencyMs: 0,
-      prompt: Number(u.prompt_tokens ?? u.input_tokens) || 0,
-      cached: extractCachedTokens(u),
+      prompt,
+      cached,
       ttftMs: null,
       at: nowFn(),
     }, ctx.meta?.background === true);
@@ -7776,14 +7756,10 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
     // lastTtftMs is only ever set by recordFirstChunk: a failed request that
     // never produced a first token cannot fabricate a plausible TTFT.
 
-    if (usage && typeof usage === "object") {
-      // Anthropic-shaped usage (from openAIToAnthropic) uses input_tokens /
-      // output_tokens; OpenAI-shaped usage uses prompt_tokens / completion_tokens.
-      // Accept both so the reporter works regardless of which path fed it.
-      state.promptTokens += Number(usage.prompt_tokens ?? usage.input_tokens) || 0;
-      state.completionTokens += Number(usage.completion_tokens ?? usage.output_tokens) || 0;
-      state.cachedTokens += extractCachedTokens(usage);
-    }
+    const norm = normalizeUsageTokens(usage);
+    state.promptTokens += norm.prompt;
+    state.completionTokens += norm.completion;
+    state.cachedTokens += norm.cached;
 
     // Sparkline sample: successful requests only, same eligibility as the
     // aggregate collector's recentSamples (failures/aborts/empty completions
@@ -7792,7 +7768,6 @@ export function createSessionReporter({ token = null, reportUrl, journal = null,
     // (isMeasuredSample — a generation window under 200ms is a packet burst,
     // not a rate). The rule is window-based, never a tok/s cap.
     const reqDuration = Math.max(1, endTime - ctx.startTime);
-    const norm = normalizeUsageTokens(usage);
     if (!hadError && !aborted && ctx.meta?.background !== true) {
       if (norm.completion > 0) {
         pushSessionSample({

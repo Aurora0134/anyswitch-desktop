@@ -92,13 +92,14 @@ function responsesRoleToChatRole(role) {
   }
 }
 
-// Text-only parts join into a string. Images and files need a multipart array.
+// Keep content blocks intact when the client marked a cache boundary.
 function responsesContentToChatContent(content) {
   if (content === null || typeof content === "string") return content;
   if (!Array.isArray(content)) return content;
   const parts = [];
-  let hasNonTextPart = false;
+  let multipart = false;
   for (const part of content) {
+    const before = parts.length;
     switch (part?.type ?? "") {
       case "input_text":
       case "output_text":
@@ -111,7 +112,7 @@ function responsesContentToChatContent(content) {
       case "file":
         if (isFilePart(part)) {
           parts.push(part);
-          hasNonTextPart = true;
+          multipart = true;
         }
         break;
       case "input_image":
@@ -119,7 +120,7 @@ function responsesContentToChatContent(content) {
         const image = imagePartToChat(part);
         if (image) {
           parts.push(image);
-          hasNonTextPart = true;
+          multipart = true;
         } else {
           parts.push({ type: "text", text: "[Image unavailable]" });
         }
@@ -128,8 +129,12 @@ function responsesContentToChatContent(content) {
       default:
         break;
     }
+    if (part?.prompt_cache_breakpoint && parts.length > before) {
+      parts[before] = { ...parts[before], prompt_cache_breakpoint: part.prompt_cache_breakpoint };
+      multipart = true;
+    }
   }
-  if (!hasNonTextPart) return parts.map((part) => part.text).join("\n");
+  if (!multipart) return parts.map((part) => part.text).join("\n");
   return parts;
 }
 

@@ -41,11 +41,11 @@ export function resolvePool(store, poolId) {
 // materialized catalog (discovered ∩ modelFilter, plus manual entries — the
 // store's models map is already materialized) contains modelId. Missing
 // and disabled members are skipped here, never in the catalog union below.
-export function poolMembersWithModel(store, pool, modelId) {
+export function poolMembersWithModel(store, pool, modelId, { includeDisabled = false } = {}) {
   const candidates = [];
   for (const memberId of pool?.members ?? []) {
     const provider = store?.providers?.[memberId];
-    if (!provider || provider.disabled) continue;
+    if (!provider || (!includeDisabled && provider.disabled)) continue;
     if (provider.models?.[modelId] === undefined) continue;
     candidates.push({ memberId, provider });
   }

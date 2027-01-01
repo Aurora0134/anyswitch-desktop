@@ -18,11 +18,12 @@ const EXTRA_CHAT_PASSTHROUGH_FIELDS = [
   "metadata",
   "n",
   "presence_penalty",
+  "prompt_cache_options",
+  "prompt_cache_retention",
   "response_format",
   "seed",
   "service_tier",
   "stop",
-  "stream_options",
   "top_logprobs",
   "user",
 ];
@@ -77,10 +78,11 @@ export function translateResponsesRequest(body) {
   for (const key of ["temperature", "top_p", "stream"]) {
     if (body[key] !== undefined) result[key] = body[key];
   }
-  if (body.stream === true) {
-    // usage rides the terminal stream chunk; codex parses completed without
-    // it as a hard failure.
-    result.stream_options = { ...(isPlainObject(body.stream_options) ? body.stream_options : {}), include_usage: true };
+  if (body.stream === true || isPlainObject(body.stream_options)) {
+    const options = isPlainObject(body.stream_options) ? { ...body.stream_options } : {};
+    delete options.reasoning_summary_delivery; // Responses-only; strict Chat gateways reject it.
+    if (body.stream === true) options.include_usage = true;
+    if (Object.keys(options).length) result.stream_options = options;
   }
 
   // codex's reasoning.effort maps onto the relay's own reasoning_effort
@@ -110,7 +112,6 @@ export function translateResponsesRequest(body) {
   }
 
   for (const key of EXTRA_CHAT_PASSTHROUGH_FIELDS) {
-    if (key === "stream_options" && result.stream_options !== undefined) continue;
     if (body[key] !== undefined) result[key] = body[key];
   }
 

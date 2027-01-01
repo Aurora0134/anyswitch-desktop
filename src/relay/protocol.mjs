@@ -14,6 +14,7 @@
 import { REASONING_FIELDS } from "./stream.mjs";
 import { NARRATION_THINKING_SIGNATURE } from "../catalog/thinking-signature.mjs";
 import { midSystemRewriteEnabled } from "./relay-settings.mjs";
+import { chatUsageToAnthropic } from "../shared/token-usage.mjs";
 
 // ---------- Anthropic request -> OpenAI request ----------
 
@@ -98,10 +99,11 @@ function convertMessage(message, midSystemRewrite = false) {
   const plain = content.filter((b) => b && b.type !== "tool_use" && b.type !== "tool_result");
 
   const out = [];
+  const resultImages = [];
 
   // tool_result blocks become standalone role:"tool" messages and must precede
-  // any assistant content in the same turn. Images found inside follow each
-  // tool message as their own user message (see renderToolResultContent).
+  // any assistant content in the same turn. Collect their images after all
+  // tool messages so parallel results remain a contiguous Chat tool group.
   for (const result of toolResults) {
     const rendered = renderToolResultContent(result.content);
     out.push({
@@ -109,9 +111,13 @@ function convertMessage(message, midSystemRewrite = false) {
       tool_call_id: result.tool_use_id,
       content: rendered.text,
     });
-    if (rendered.images.length > 0) {
-      out.push({ role: "user", content: rendered.images });
+    if (rendered.images.length && toolResults.length > 1) {
+      resultImages.push({ type: "text", text: `Images from tool result (${result.tool_use_id}):` });
     }
+    resultImages.push(...rendered.images);
+  }
+  if (resultImages.length > 0) {
+    out.push({ role: "user", content: resultImages });
   }
 
   if (toolUses.length > 0) {
@@ -315,7 +321,6 @@ export function openAIToAnthropic(response, wireId) {
     });
   }
 
-  const usage = response?.usage ?? {};
   return {
     id: response?.id ?? "msg_relay",
     type: "message",
@@ -325,10 +330,7 @@ export function openAIToAnthropic(response, wireId) {
     content,
     stop_reason: STOP_REASON[choice.finish_reason] ?? "end_turn",
     stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens ?? 0,
-      output_tokens: usage.completion_tokens ?? 0,
-    },
+    usage: chatUsageToAnthropic(response?.usage),
   };
 }
 

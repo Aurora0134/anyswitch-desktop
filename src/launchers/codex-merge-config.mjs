@@ -87,6 +87,7 @@ import { resolvePool } from "../channels/pool-routing.mjs";
 import { AGGREGATE_ENTRY_SEGMENT } from "../relay/openai-path.mjs";
 import { guardedClientEnv } from "../shared/desktop-client-guardrail.mjs";
 import { requestModelIsTextOnly } from "../catalog/text-models.mjs";
+import { knownAudioInput } from "../catalog/modalities-fallback.mjs";
 import { imageHeuristicEnabled } from "../relay/relay-settings.mjs";
 import { fallbackContextWindow } from "../catalog/context-fallback.mjs";
 
@@ -236,10 +237,11 @@ export function buildCodexModelCatalog(models, template, catalog = null, imageHe
     entry.max_context_window = contextWindow;
     // Same lowercase text/image/audio alphabet on both sides (store-schema
     // ALLOWED_MODALITIES == codex's InputModality wire values).
-    if (Array.isArray(model?.inputModalities) && model.inputModalities.length > 0) {
-      entry.input_modalities = [...model.inputModalities];
-    } else if (modelId === "gpt-6.3-astra") {
-      entry.input_modalities = ["text", "image", "audio"];
+    const input = model?.inputModalities ?? knownAudioInput(modelId);
+    if (imageHeuristic && model?.textOnlyByHeuristic) {
+      entry.input_modalities = ["text"];
+    } else if (Array.isArray(input)) {
+      entry.input_modalities = [...input];
     } else if (requestModelIsTextOnly(model, modelId, imageHeuristic)) {
       entry.input_modalities = ["text"];
     }
@@ -256,8 +258,8 @@ export function buildCodexModelCatalog(models, template, catalog = null, imageHe
     // blank (codex reads reasoning support off this list, and an empty one
     // would remove the picker rather than restore a default).
     //
-    // One exception with the switch on: the library's non-text check naming
-    // the model means there is no thinking picker to offer at all, so both
+    // With supplementation on, an explicit exclusion, empty vocabulary
+    // intersection, or non-text model leaves no picker to offer, so both
     // fields are deleted from the entry instead of being left holding the
     // template's GPT set. Deleting is not blanking — the field goes away
     // entirely rather than stating an empty level list.
@@ -271,7 +273,7 @@ export function buildCodexModelCatalog(models, template, catalog = null, imageHe
           ?? `${level} reasoning effort`,
       }));
       entry.default_reasoning_level = efforts.default;
-    } else if (catalog && isNonTextModel(modelId)) {
+    } else if (catalog && (model?.supportsReasoning === false || model?.reasoningEffortLevels?.length || isNonTextModel(modelId))) {
       delete entry.supported_reasoning_levels;
       delete entry.default_reasoning_level;
     }

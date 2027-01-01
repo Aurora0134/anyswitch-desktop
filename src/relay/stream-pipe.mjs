@@ -27,6 +27,7 @@ import { computeRetryDelay } from "../shared/keepalive-backoff.mjs";
 import { resolveKeepAliveEnabled } from "./relay-settings.mjs";
 import { openAIError, buildResumeBody } from "./openai-handler.mjs";
 import { errorBody } from "./handler.mjs";
+import { anthropicUsageToOpenAI, mergeChatUsage } from "../shared/token-usage.mjs";
 
 const SSE_HEADERS = {
   "content-type": "text/event-stream",
@@ -141,6 +142,10 @@ export async function pipeGuardedStream(res, upstreamBody, {
   abortController ??= new AbortController();
   const isOpenAI = format === "openai";
   const isResponses = format === "responses";
+  let usageExtracted = null;
+  // Retry telemetry belongs to this attempt. Settlement also includes
+  // earlier segments already delivered to the client, never rejected retries.
+  const turnUsage = () => mergeChatUsage(resumeState?.usage, usageExtracted, { continuation: true });
   // A resume re-enters this function for the same logical response. The
   // translator carries the client's view across the seam: reusing it keeps
   // message_start / response.created from being emitted twice and lets a
@@ -153,7 +158,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
     responses: isResponses,
     retainedBytes: resumeState?.retainedBytes ?? 0,
     limits,
-    onUsage: isOpenAI || isResponses ? usage => { usageExtracted = usage; } : null,
+    onUsage: usage => { usageExtracted = mergeChatUsage(usageExtracted, usage); },
     onOutput,
     fillChunkEnvelope,
     envelopeSeed: resumeState?.envelope ?? null,
@@ -169,7 +174,6 @@ export async function pipeGuardedStream(res, upstreamBody, {
   const decoder = new TextDecoder();
   let committed = false; // real content bytes were sent (pings do not count)
   let firstChunkObserved = false;
-  let usageExtracted = null;
   let clientAborted = false;
   // Set when the verdict is "resume": the response stays open so the next
   // upstream attempt can append its output to the same SSE stream.
@@ -264,7 +268,6 @@ export async function pipeGuardedStream(res, upstreamBody, {
   const feed = async (text) => {
     if (!text) return;
     for (const parsed of parser.push(text)) {
-      if (parsed?.usage) usageExtracted = parsed.usage;
       const frames = isResponses ? translator.chunkFrames(parsed) : [translator.chunk(parsed)];
       for (const events of frames) {
         if (!events) continue;
@@ -303,7 +306,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
     if (isOpenAI && guard.partial.startsWith("data:") && guard.partial.includes('"usage"')) {
       try {
         const parsed = JSON.parse(guard.partial.slice(5));
-        if (parsed?.usage) usageExtracted = parsed.usage;
+        if (parsed?.usage) usageExtracted = mergeChatUsage(usageExtracted, parsed.usage);
       } catch {
         // An incomplete last line may contain no usable metrics.
       }
@@ -339,10 +342,11 @@ export async function pipeGuardedStream(res, upstreamBody, {
 
     // 3. Normal healthy stream completion
     if (verdict.action === "pass") {
+      const usage = turnUsage();
       if (isOpenAI) {
         commit();
         await emit(verdict.tail);
-        tracker?.recordEnd({ usage: usageExtracted });
+        tracker?.recordEnd({ usage });
       } else {
         const frames = isResponses ? translator.finishFrames() : [translator.finish()];
         for (const finalEvents of frames) {
@@ -351,7 +355,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
           await write(finalEvents);
         }
       }
-      return { outcome: "ok", committed, usage: usageExtracted };
+      return { outcome: "ok", committed, usage };
     }
 
     // Mid-response truncation. Two tiers:
@@ -386,7 +390,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
         // Everything the next attempt must inherit to look like the same
         // response: the translator (open content blocks, no second
         // message_start) and the guard's chunk envelope.
-        resumeState: { translator, envelope: guard.envelope, retainedBytes: guard.retainedBytes },
+        resumeState: { translator, envelope: guard.envelope, retainedBytes: guard.retainedBytes, usage: turnUsage() },
         usage: usageExtracted,
         // The verdict's three-slot error is unused while the resume succeeds,
         // but if the budget runs out it is what the client ends up reading.
@@ -498,7 +502,7 @@ export async function pipeGuardedStream(res, upstreamBody, {
         shadow: guard.resumeShadow(),
         // Everything the next attempt must inherit to look like the same
         // response, same as the verdict-path resume.
-        resumeState: { translator, envelope: guard.envelope, retainedBytes: guard.retainedBytes },
+        resumeState: { translator, envelope: guard.envelope, retainedBytes: guard.retainedBytes, usage: turnUsage() },
         usage: usageExtracted,
         // Only read if the budget runs out: the loop's exhaustion path swaps
         // in the resume-exhausted wording but keeps this frame's code (502).
@@ -907,7 +911,7 @@ export async function runStreamWithKeepAlive(res, channel) {
   tracker?.recordEnd?.({
     status: 502,
     error: { status: 502, message },
-    usage: lastOutcome?.usage,
+    usage: resumeState?.usage ?? lastOutcome?.usage,
     memberId: lastMember.memberId ?? undefined,
   });
   // The exhausted counter only latches when the retry budget was actually
@@ -1218,15 +1222,7 @@ export function anthropicStreamChannel({ res, tracker, abortController, deps, ag
       if (result.status >= 400) {
         tracker?.recordEnd({ status: result.status, error: { status: result.status, message: result.body?.error?.message || "Error" }, usage: result.body?.usage, memberId: member?.memberId ?? undefined });
       } else {
-        tracker?.recordEnd({
-          usage: result.body?.usage
-            ? {
-                prompt_tokens: result.body.usage.input_tokens,
-                completion_tokens: result.body.usage.output_tokens,
-                cache_read_input_tokens: result.body.usage.cache_read_input_tokens,
-              }
-            : undefined,
-        });
+        tracker?.recordEnd({ usage: anthropicUsageToOpenAI(result.body?.usage) });
       }
       if (res.headersSent) {
         // An earlier attempt already committed the SSE headers; the
